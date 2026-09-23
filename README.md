@@ -21,13 +21,20 @@ The extension works in **four places**:
      **AVIF/JXL** outputs and names given a **number suffix**; images shown or returned
      without a file (gallery previews when saving is off, API images) carry no infotext
      either. The API's JSON response still contains the prompt you sent.
+     The gallery's **Save** and **Zip** buttons make new copies later: they are saved without
+     metadata when the images come from one of the last 16 generations made with the checkbox
+     on since the web UI was started (an image made by the hires-fix *Upscale* button counts
+     as part of the generation it upscaled). The `log.csv` file these buttons write next to
+     their copies still holds the prompt: turn off its setting in *Settings → Saving
+     images/grids* (on by default) if you share that folder.
      With a **Wan** video model (Forge Neo) the generated **video** is rewritten without its
      metadata too, by a lossless stream copy with the web UI's own `ffmpeg`; the `.txt` the
      web UI's *save_txt* option writes next to a video is not removed.
      If a file cannot be cleaned, a warning appears **below the image gallery** (see
      *Security and robustness*).
 
-2. **Top "Metadata Removal" tab** (between **Extras** and **PNG Info**)
+2. **Top "Metadata Removal" tab** (can be placed between **Extras** and **PNG Info**, see
+   *Tab position*)
    Three *Extras*-style sub-tabs:
    - **Single Image** → clean an uploaded image and download it (with a preview);
    - **Batch Process** → clean several uploaded images and download them;
@@ -66,7 +73,8 @@ modes**:
   **dedicated folder** named after the extension **in the images root**, i.e. next to
   `txt2img-images`, `extras-images`, etc., and saves all cleaned images there; originals
   stay intact. *(default)*
-  Example: `F:\Stability_Matrix\Data\Images\Metadata Removal\`. The path adapts
+  Example: `outputs\Metadata Removal\` in the web UI folder (`output\` on Forge Neo), or
+  `Data\Images\Metadata Removal\` in the Stability Matrix folder. The path adapts
   automatically to wherever each user saves images (Stability Matrix *junctions* are
   resolved too). When *Batch from Directory* scans a folder that contains it (e.g. the
   images root), the dedicated folder itself is skipped, however the path is written
@@ -168,8 +176,9 @@ then **Install** and **fully restart Forge** ("Reload UI" is not enough for a ne
 (it must contain `scripts\metadata_stripper.py`), then fully restart Forge.
 
 After the restart you'll find the section in txt2img/img2img, the **Metadata Removal** tab
-at the top (between Extras and PNG Info) and the **Delete metadata** button in the Image
-Browser.
+at the top (by default among the other extensions' tabs, before *Settings*; to place it
+between Extras and PNG Info, set it once as described in *Tab position* below) and the
+**Delete metadata** button in the Image Browser.
 
 No extra dependencies are needed: it uses **Pillow**, already included in Forge (videos
 are rewritten with the `ffmpeg` the web UI itself needs to create them).

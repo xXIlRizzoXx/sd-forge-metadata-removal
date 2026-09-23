@@ -11,7 +11,7 @@ versioning follows [SemVer](https://semver.org/).
 - **Automatic cleaning** now also covers the **X/Y/Z plot grid**, PiD results and SD
   Upscale's *Save to Extras folder* image of a generation with the checkbox on (they kept
   the full prompt), and the images of such a generation saved with the gallery's *Save*
-  button while the web UI keeps running.
+  button while the web UI keeps running (for the last 16 such generations).
 - **Automatic cleaning**: the **JPG copy of large images** (*Save copies of large images
   as JPG*, on by default) no longer keeps the prompt in its EXIF: the web UI is now told
   to write no infotext at all when the checkbox is on.
@@ -170,6 +170,17 @@ versioning follows [SemVer](https://semver.org/).
   name without its extension.
 - The description at the top of the source file now lists the three save modes (with the
   dedicated folder as the default) and the PNG Info button.
+- Documentation: the automatic cleaning checkbox (the 1.0.0 note "every generated image is
+  saved without metadata") now says what it leaves with the prompt: the gallery's *Save* and
+  *Zip* buttons make clean copies only of the last 16 generations made with the checkbox on
+  since the web UI was started, and the `log.csv` these buttons write still holds the
+  prompt.
+- Documentation: the top tab does not appear between «Extras» and «PNG Info» by itself, as the
+  1.0.0 notes and the installation steps said: it comes before *Settings*, among the other
+  extensions' tabs, until it is added once in *Settings → UI Tab Order* (see *Tab position*
+  in the README).
+- Documentation: the example paths (the dedicated folder in the README, the *Batch from
+  Directory* placeholder) are generic.
 
 ## [1.0.0] — 2026-06-25
 

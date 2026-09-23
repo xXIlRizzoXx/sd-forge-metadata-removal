@@ -10,7 +10,10 @@ What it adds:
      also told to write no infotext at all, which covers the X/Y/Z plot grid,
      the JPG copy of large images ("export_for_4chan"), AVIF/JXL outputs,
      names given a number suffix and the images handed back without a file
-     (gallery previews, API images). The "save_txt" sidecar is not written
+     (gallery previews, API images). Copies made later by the gallery's Save
+     and Zip buttons are clean for the last 16 generations made with the
+     checkbox on since the web UI started; the log.csv those buttons write
+     keeps the prompt. The "save_txt" sidecar is not written
      (or kept, if the setting says so); any other .txt file with the same
      name (e.g. a training caption) is never touched. The videos of Wan models
      (Forge Neo) are rewritten without their metadata by a stream copy with the
@@ -1028,7 +1031,8 @@ class MetadataRemovalScript(scripts.Script):
                 "<div style='opacity:.7;font-size:.9em;line-height:1.4'>"
                 "When enabled, every image (and video) generated in this tab is saved without "
                 "prompt, parameters or any other data readable by «PNG Info» "
-                "(the file is cleaned in place). Leave it off to save normally.</div>"
+                "(the file is cleaned in place). Leave it off to save normally. "
+                "The log.csv written by the gallery's Save and Zip buttons still holds the prompt.</div>"
             )
         return [enabled]
 
@@ -1838,7 +1842,7 @@ def on_ui_tabs():
                 )
 
             with gr.TabItem("Batch from Directory", elem_id="mr_tab_dir"):
-                dir_in = gr.Textbox(label="Input directory", placeholder=r"e.g. F:\Stable-Diffusion\outputs\txt2img-images")
+                dir_in = gr.Textbox(label="Input directory", placeholder=r"e.g. <web UI folder>\outputs\txt2img-images")
                 dir_recursive = gr.Checkbox(value=False, label="Include subfolders")
                 gr.HTML(
                     "<div style='opacity:.7;font-size:.9em;line-height:1.4'>"

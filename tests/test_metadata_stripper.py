@@ -15,6 +15,7 @@ import inspect
 import io
 import os
 import random
+import re
 import shutil
 import sqlite3
 import stat
@@ -33,6 +34,7 @@ import forge_stubs
 
 SECRET = "SECRET-PROMPT-a-red-fox-in-the-snow"
 SECRET_B = SECRET.encode()
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 # --------------------------------------------------------------------------- helpers
@@ -204,6 +206,22 @@ def files_in(folder):
     for root, _dirs, names in os.walk(folder):
         found += [os.path.relpath(os.path.join(root, n), folder).replace(os.sep, "/") for n in names]
     return sorted(found)
+
+
+def repo_text(*parts):
+    """A text file of the repository (README.md, CHANGELOG.md, a source file)."""
+    with open(os.path.join(REPO, *parts), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def unreleased(changelog):
+    """The part of CHANGELOG.md above the first released version."""
+    return re.split(r"\n## \[\d", changelog)[0]
+
+
+def text_blocks(text):
+    """Paragraphs and list items of a Markdown text or a docstring."""
+    return re.split(r"\n\s*\n|\n(?=\s*(?:- |\d+[.)] ))", text)
 
 
 class HostP(types.SimpleNamespace):
@@ -2421,6 +2439,65 @@ class Settings(Base):
         self.mr = forge_stubs.load_extension(self.root)
         forge_stubs.CMD_OPTS.no_gradio_queue = True
         self.assertIn(self.mr.clean_directory, self.tab_handlers())
+
+
+# --------------------------------------------------------------------------- public texts
+class PublicTexts(Base):
+    """README.md, CHANGELOG.md and the extension's own texts say what the code does."""
+
+    def test_example_paths_are_generic(self):
+        # The README gave one install's own images folder (drive letter included) as the
+        # example of the dedicated folder, and the Batch from Directory placeholder a folder
+        # on a given drive. A bare drive root (the refused "C:\" examples) is fine.
+        drive_path = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]\w")
+        names = ["README.md", "CHANGELOG.md", "LICENSE"]
+        for folder in ("scripts", "tests"):
+            names += [os.path.join(folder, n) for n in sorted(os.listdir(os.path.join(REPO, folder)))
+                      if n.endswith(".py")]
+        found = [f"{name}:{n}" for name in names
+                 for n, line in enumerate(repo_text(name).splitlines(), 1) if drive_path.search(line)]
+        self.assertEqual(found, [])
+
+    def test_tab_placement_names_the_one_time_setting(self):
+        # The installation steps and the feature list said the tab appears between Extras and
+        # PNG Info: the web UI puts an extension tab there only once it is added to Settings ->
+        # UI Tab Order (README "Tab position"); until then it follows the web UI's own tabs.
+        placement = re.compile(r"between\W+Extras\W+and\W+PNG Info", re.I)
+        manual = re.compile(r"UI Tab Order|Tab position", re.I)
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        for name, text in texts:
+            for block in text_blocks(text):
+                if placement.search(block):
+                    self.assertTrue(manual.search(block), f"{name}: {' '.join(block.split())[:100]}")
+
+    def test_auto_clean_docs_name_what_keeps_the_prompt(self):
+        # The docs said every generated image is saved without metadata. The gallery's Save
+        # and Zip buttons make new copies later: clean only for the generations the extension
+        # still remembers (the last _MR_JOBS_MAX run with the checkbox on), and the log.csv
+        # those buttons write holds the prompt whatever the checkbox says.
+        script, state, first = self.mr.MetadataRemovalScript(), forge_stubs.STATE, None
+        for n in range(self.mr._MR_JOBS_MAX + 1):
+            state.job, state.job_timestamp, state.time_start = "task(1)", f"2026091912{n:04d}", float(n)
+            script.process(type("P", (), {})(), True)
+            first = first or state.job_timestamp
+        state.job = ""
+        for ts, kept in ((first, True), (state.job_timestamp, False)):
+            path = self.path("log", "images", f"{ts}.png")
+            ForgeSave(self.mr)(gradient(), path, types.SimpleNamespace(job_timestamp=ts))  # gallery Save
+            self.assertEqual(SECRET_B in raw(path), kept, ts)
+        start = len(forge_stubs.COMPONENTS)
+        script.ui(False)
+        accordion = " ".join(a for c in forge_stubs.COMPONENTS[start:] for a in c.args if isinstance(a, str))
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        limit = f"last {self.mr._MR_JOBS_MAX} "
+        for name, text in (("README point 1", readme[readme.index("1. **"):readme.index("2. **")]),
+                           ("module docstring item 1", doc[doc.index("1)"):doc.index("2)")]),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
+            text = " ".join(text.split())
+            self.assertTrue("log.csv" in text and limit in text, name)
+        self.assertTrue("log.csv" in accordion, "accordion text")
 
 
 if __name__ == "__main__":
