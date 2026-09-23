@@ -162,6 +162,47 @@ def add_jpeg_xmp(path, text=SECRET):
         fh.write(data[:2] + seg + data[2:])
 
 
+def remove_link(link):
+    """Remove a folder link itself, never what it points to."""
+    try:
+        (os.rmdir if os.name == "nt" else os.unlink)(link)
+    except OSError:
+        pass
+
+
+def dir_link(test, target, link, kind=None):
+    """Make `link` point to the folder `target` until the end of the test: a directory
+    symlink, or an NTFS junction (Windows). kind=None: a junction on Windows, else a symlink.
+    Skips the test when this system cannot make that link."""
+    kind = kind or ("junction" if os.name == "nt" else "symlink")
+    target = os.path.realpath(target)
+    try:
+        if kind == "junction":
+            import _winapi  # Windows only
+            _winapi.CreateJunction(target, link)
+        else:
+            os.symlink(target, link, target_is_directory=True)
+    except (ImportError, AttributeError, NotImplementedError, OSError) as e:
+        test.skipTest(f"cannot make a {kind} here: {e}")
+    test.addCleanup(remove_link, link)  # runs before the temp folder is removed
+    return link
+
+
+def whole_drive():
+    """The root of the drive that holds the temp folder (C:\\ on Windows, / elsewhere)."""
+    if os.name == "nt":
+        return os.path.splitdrive(os.path.realpath(tempfile.gettempdir()))[0] + os.sep
+    return os.sep
+
+
+def files_in(folder):
+    """Every file under folder, as sorted relative paths with "/"."""
+    found = []
+    for root, _dirs, names in os.walk(folder):
+        found += [os.path.relpath(os.path.join(root, n), folder).replace(os.sep, "/") for n in names]
+    return sorted(found)
+
+
 class HostP(types.SimpleNamespace):
     """The part of the hosts' StableDiffusionProcessing used here: p.comment() collects the
     lines that Processed(p, ...) shows under the image gallery."""
@@ -1243,6 +1284,215 @@ class BatchFromDirectory(Base):
         root = os.path.realpath(self.root)
         self.assertEqual(os.path.commonpath([os.path.realpath(out), root]), root)
 
+    # The dedicated folder lies inside the images root: scanning the root must skip it.
+    def rerun_through(self, typed):
+        """Two recursive runs on the images root typed as `typed`: the second report."""
+        gradient().save(self.path("outputs", "txt2img-images", "a.png"), pnginfo=png_info(parameters=SECRET))
+        self.mr.clean_directory(typed, True)
+        return self.mr.clean_directory(typed, True)
+
+    @unittest.skipUnless(os.name == "nt", "drive letters exist on Windows only")
+    def test_dedicated_folder_skipped_when_the_root_is_typed_in_another_case(self):
+        # The skip compared the typed path with the resolved one letter by letter: with a
+        # lowercase drive letter every run cleaned the earlier copies again (1, 2, 4, ... images).
+        real = os.path.realpath(self.root)
+        second = self.rerun_through(real[0].swapcase() + real[1:])
+        self.assertIn("Images found: 1 —", second)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal", "Metadata Removal")))
+
+    def test_dedicated_folder_skipped_when_the_root_is_reached_through_a_link(self):
+        link = dir_link(self, self.root, os.path.join(self.tmp, "root-link"))
+        second = self.rerun_through(link)
+        self.assertIn("Images found: 1 —", second)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal", "Metadata Removal")))
+
+    # Re-running Batch from Directory must not pile up identical copies.
+    def test_dedicated_folder_rerun_keeps_one_copy_of_each_image(self):
+        folder = self.make_folder()
+        out = os.path.join(self.root, "Metadata Removal")
+        self.mr.clean_directory(folder, True)
+        second = self.mr.clean_directory(folder, True)
+        self.assertEqual(files_in(out), ["a.png", "b.jpg", "sub/c.png"])  # no a_1.png, b_1.jpg, ...
+        self.assertIn("cleaned: 3", second)
+        self.assertIn("identical", second)
+        self.opts.mr_preserve_structure = False
+        self.mr.clean_directory(folder, True)
+        self.mr.clean_directory(folder, True)
+        self.assertEqual(files_in(out), ["a.png", "b.jpg", "c.png", "sub/c.png"])
+
+    def test_different_file_with_the_same_name_is_never_replaced(self):
+        out = os.path.join(self.root, "Metadata Removal")
+        os.makedirs(out)
+        noise(seed=9).save(os.path.join(out, "a.png"))
+        keep = raw(os.path.join(out, "a.png"))
+        noise(seed=1).save(self.path("album", "x", "a.png"), pnginfo=png_info(parameters=SECRET))
+        noise(seed=2).save(self.path("album", "y", "a.png"), pnginfo=png_info(parameters=SECRET))
+        self.opts.mr_preserve_structure = False
+        for _ in range(2):
+            self.assertIn("cleaned: 2", self.mr.clean_directory(os.path.join(self.tmp, "album"), True))
+        self.assertEqual(files_in(out), ["a.png", "a_1.png", "a_2.png"])  # no temp file left either
+        self.assertEqual(raw(os.path.join(out, "a.png")), keep)
+        self.assertNoSecret(os.path.join(out, "a_1.png"))
+        self.assertNoSecret(os.path.join(out, "a_2.png"))
+
+    # Junctions and directory symlinks inside the scanned folder.
+    def test_a_folder_reached_twice_through_a_link_is_cleaned_once(self):
+        # E.g. a package's output folder that is a junction into the images folder, both scanned
+        # from a common parent: every image was cleaned (a JPEG re-encoded) twice.
+        data = os.path.join(self.tmp, "Data")
+        gradient().save(self.path("Data", "Images", "Text2Img", "a.jpg"), exif=exif_bytes())
+        os.makedirs(os.path.join(data, "Packages", "Forge", "output"))
+        dir_link(self, os.path.join(data, "Images", "Text2Img"),
+                 os.path.join(data, "Packages", "Forge", "output", "txt2img-images"))
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        with mock.patch.object(self.mr, "strip_file", wraps=self.mr.strip_file) as spy:
+            report = self.mr.clean_directory(data, True)
+        self.assertIn("Images found: 1 —", report)
+        self.assertEqual(spy.call_count, 1)
+        self.assertNoSecret(os.path.join(data, "Images", "Text2Img", "a.jpg"))
+
+    def test_a_link_to_a_parent_folder_does_not_loop(self):
+        folder = os.path.dirname(self.path("imgs", "x.png"))
+        gradient().save(os.path.join(folder, "x.png"), pnginfo=png_info(parameters=SECRET))
+        dir_link(self, folder, os.path.join(folder, "loop"))
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(folder, True)
+        self.assertIn("Images found: 1 —", report)  # a junction loop gave 64
+
+    def test_subfolder_behind_a_directory_symlink_is_cleaned(self):
+        # os.walk does not enter directory symlinks (usual for output folders on Linux/macOS):
+        # their images kept the prompt while the summary looked complete.
+        lib = os.path.dirname(self.path("lib", "own.png"))
+        gradient().save(os.path.join(lib, "own.png"), pnginfo=png_info(parameters=SECRET))
+        real = os.path.dirname(self.path("real", "b.png"))
+        gradient().save(os.path.join(real, "b.png"), pnginfo=png_info(parameters=SECRET))
+        dir_link(self, real, os.path.join(lib, "linked"), kind="symlink")
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(lib, True)
+        self.assertIn("Images found: 2 —", report)
+        self.assertNoSecret(os.path.join(real, "b.png"))
+        self.assertNoSecret(os.path.join(lib, "own.png"))
+
+    def test_drive_root_reached_through_a_link_is_refused(self):
+        link = dir_link(self, whole_drive(), os.path.join(self.tmp, "whole-drive"))
+        scan = mock.patch.object(self.mr, "_collect_folder_files", side_effect=AssertionError("drive scanned"))
+        with scan:  # the drive is never walked, whatever happens
+            report = self.mr.clean_directory(link, True)
+        self.assertIn("Refusing", report)
+
+    def test_link_to_a_whole_drive_inside_the_folder_is_not_scanned(self):
+        folder = self.make_folder()
+        dir_link(self, whole_drive(), os.path.join(folder, "whole-drive"))
+        listed, real_scandir = [], os.scandir
+
+        def guarded_scandir(path="."):
+            resolved = os.path.realpath(os.fspath(path))
+            if os.path.dirname(resolved) == resolved:  # never list a drive in a test
+                listed.append(path)
+                raise PermissionError(13, "blocked by the test", path)
+            return real_scandir(path)
+
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        with mock.patch.object(os, "scandir", guarded_scandir):
+            report = self.mr.clean_directory(folder, True)
+        self.assertEqual(listed, [])
+        self.assertIn("cleaned: 3", report)
+        self.assertIn("whole-drive", report)
+
+    # Folders that cannot be listed, and images in formats that cannot be cleaned.
+    def blocked(self, *folders):
+        """os.scandir/os.listdir that fail for these folders like a folder without permission."""
+        blocked = {os.path.normcase(os.path.abspath(p)) for p in folders}
+        real_scandir, real_listdir = os.scandir, os.listdir
+
+        def check(path):
+            if os.path.normcase(os.path.abspath(os.fspath(path))) in blocked:
+                raise PermissionError(13, "Access is denied", os.fspath(path))
+
+        def scandir(path="."):
+            check(path)
+            return real_scandir(path)
+
+        def listdir(path="."):
+            check(path)
+            return real_listdir(path)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(os, "scandir", scandir))
+        stack.enter_context(mock.patch.object(os, "listdir", listdir))
+        return stack
+
+    def test_subfolder_that_cannot_be_read_is_reported(self):
+        # os.walk skips such a folder without a word: its images kept the prompt under a
+        # blue "errors: 0" summary.
+        folder = self.make_folder()
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_OVERWRITE):
+            with self.subTest(mode=mode):
+                self.opts.mr_output_mode = mode
+                with self.blocked(os.path.join(folder, "sub")):
+                    report = self.mr.clean_directory(folder, True)
+                self.assertIn("cleaned: 2", report)
+                self.assertIn("could not be scanned", report)
+                self.assertIn("sub", report)
+                self.assertNotIn("#3b82f6", report)  # not the all-good colour
+                self.assertIn(SECRET_B, raw(os.path.join(folder, "sub", "c.png")))
+
+    def test_input_folder_that_cannot_be_read_gives_the_same_error_with_subfolders(self):
+        folder = self.make_folder()
+        with self.blocked(folder):
+            deep = self.mr.clean_directory(folder, True)
+            flat = self.mr.clean_directory(folder, False)
+        self.assertIn("Cannot read the directory", flat)
+        self.assertIn("Cannot read the directory", deep)  # it said "No supported images found"
+
+    def test_images_in_formats_it_cannot_clean_are_listed(self):
+        # AVIF/JXL/HEIF files (Forge Neo can save them, with the prompt in their EXIF) were
+        # skipped without a word: the summary looked complete while they kept the prompt.
+        folder = self.make_folder()
+        with open(os.path.join(folder, "d.avif"), "wb") as fh:
+            fh.write(b"never decoded " + SECRET_B)
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("cleaned: 2", report)
+        self.assertIn("d.avif", report)
+        self.assertIn("#d97706", report)  # the warning colour, not the all-good one
+        self.assertNotIn("#3b82f6", report)
+        only = os.path.dirname(self.path("jxl-only", "e.jxl"))
+        with open(os.path.join(only, "e.jxl"), "wb") as fh:
+            fh.write(b"never decoded " + SECRET_B)
+        report = self.mr.clean_directory(only, False)
+        self.assertIn("e.jxl", report)
+        # Files inside the dedicated folder are skipped before any check.
+        self.opts.mr_output_mode = self.mr.MODE_FOLDER
+        with open(self.path("outputs", "Metadata Removal", "z.avif"), "wb") as fh:
+            fh.write(b"x")
+        self.assertNotIn("z.avif", self.mr.clean_directory(self.root, True))
+
+    # --hide-ui-dir-config: the web UI refuses to work on server folders from the UI.
+    def test_refused_when_the_web_ui_hides_folder_settings(self):
+        # The web UI's own batch-from-directory features refuse under this flag; this one copied
+        # or rewrote the images of any folder the server can reach.
+        server = os.path.join(self.tmp, "server")
+        src = self.path("server", "sub", "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        before = raw(src)
+        forge_stubs.CMD_OPTS.hide_ui_dir_config = True
+        for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER, self.mr.MODE_COPY):
+            self.opts.mr_output_mode = mode
+            self.assertIn("--hide-ui-dir-config", self.mr.clean_directory(server, True))
+        # No hint either whether a folder exists on the server.
+        self.assertIn("--hide-ui-dir-config", self.mr.clean_directory(os.path.join(self.tmp, "nope"), False))
+        self.assertEqual(raw(src), before)
+        self.assertEqual(files_in(server), ["sub/a.png"])
+        self.assertEqual(os.listdir(self.root), [])
+        forge_stubs.CMD_OPTS.hide_ui_dir_config = False
+        self.assertIn("cleaned: 1", self.mr.clean_directory(server, True))
+
+    def test_works_on_a_host_without_command_line_flags(self):
+        del forge_stubs.shared.cmd_opts
+        self.addCleanup(setattr, forge_stubs.shared, "cmd_opts", forge_stubs.CMD_OPTS)
+        self.assertIn("cleaned: 3", self.mr.clean_directory(self.make_folder(), True))
+
 
 class UploadsAndButtons(Base):
     def test_single_image_saved_in_dedicated_folder(self):
@@ -1283,6 +1533,23 @@ class UploadsAndButtons(Base):
         self.assertIsInstance(result, tuple)
         self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "00016-385795048.png"))
         self.assertEqual(raw(src), before)
+
+    def test_cleaning_the_same_image_again_keeps_one_copy(self):
+        # Every click wrote another byte-identical 00016-385795048_1.png, _2.png, ...
+        src = self.path("lib", "00016-385795048.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        out = os.path.join(self.root, "Metadata Removal")
+        self.mr.ib_delete_metadata(src)
+        _, status = self.mr.ib_delete_metadata(src)
+        self.assertEqual(files_in(out), ["00016-385795048.png"])
+        self.assertIn("00016-385795048.png", status)
+        upload = self.path("upload", "photo.png")
+        gradient().save(upload, pnginfo=png_info(parameters=SECRET))
+        for _ in range(2):
+            self.mr.clean_single(upload)
+            self.mr.clean_batch([upload])
+        self.assertEqual(files_in(out), ["00016-385795048.png", "photo.png"])
+        self.assertNoSecret(os.path.join(out, "photo.png"))
 
     def test_buttons_work_on_a_console_that_is_not_utf8(self):
         src = self.path("upload", "photo.png")

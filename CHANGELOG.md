@@ -77,6 +77,27 @@ versioning follows [SemVer](https://semver.org/).
 - A file whose **extension does not match its content** (e.g. a transparent PNG or an
   animated WebP saved as `.jpg`) keeps its real format: it was converted by its name,
   losing its transparency, its frames or colours.
+- **Batch from Directory** on a folder that contains the dedicated folder (e.g. the images
+  root) skips it also when the path is typed another way (a lowercase drive letter, through
+  a junction or a symlink): every run cleaned the earlier copies again, doubling them.
+- Cleaning the **same image again** into the dedicated folder (re-running *Batch from
+  Directory*, the Image Browser button, *Single Image*, *Batch Process*) keeps the identical
+  clean copy already there instead of adding a `_1`, `_2`, … duplicate on every run. A
+  different file with the same name still gets a numeric suffix and is never replaced.
+- **Batch from Directory** lists the images in a format it cannot clean (AVIF, JXL, HEIF,
+  which Forge Neo can save with the prompt inside) with a warning: they were skipped without
+  a word and the summary looked complete.
+- **Batch from Directory** with *Include subfolders*: a folder reached through a junction or
+  a symlink is scanned once (the same images were cleaned twice, up to 64 times with a link
+  to a parent folder), subfolders that are directory symlinks (usual on Linux/macOS) are
+  scanned too (their images kept the prompt), and a drive root is refused also through a
+  link (a link to a whole drive inside the folder is not followed).
+- **Batch from Directory**: subfolders that cannot be read (no permission, broken link,
+  disconnected drive) are listed with a warning (the summary said "errors: 0"), and an input
+  folder that cannot be read gives the same error with or without *Include subfolders*.
+- **Batch from Directory** is disabled when the web UI is launched with
+  `--hide-ui-dir-config`, like the web UI's own batch-from-directory features: it could copy
+  or rewrite the images of any folder the server can reach.
 
 ## [1.0.0] — 2026-06-25
 

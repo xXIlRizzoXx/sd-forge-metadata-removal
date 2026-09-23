@@ -3,7 +3,8 @@
 imported and exercised by the tests without starting the web UI.
 
 Only what scripts/metadata_stripper.py touches is modelled: settings (`shared.opts`
-+ `OptionInfo`), the job state (`shared.state`), the `Script` base class, callback
++ `OptionInfo`), the job state (`shared.state`), the command-line flags
+(`shared.cmd_opts`), the `Script` base class, callback
 registration, and the Gradio components/events used to build the UI (recorded,
 never rendered).
 """
@@ -110,11 +111,12 @@ class Script:
 
 OPTS = Options(_infos={})
 STATE = types.SimpleNamespace(job="", job_timestamp="0", job_count=0, time_start=None)
+CMD_OPTS = types.SimpleNamespace(hide_ui_dir_config=False)  # command-line flags (shared.cmd_opts)
 modules = types.ModuleType("modules")
 shared = types.ModuleType("modules.shared")
 scripts = types.ModuleType("modules.scripts")
 script_callbacks = types.ModuleType("modules.script_callbacks")
-shared.opts, shared.OptionInfo, shared.state = OPTS, OptionInfo, STATE
+shared.opts, shared.OptionInfo, shared.state, shared.cmd_opts = OPTS, OptionInfo, STATE, CMD_OPTS
 scripts.Script, scripts.AlwaysVisible = Script, object()
 script_callbacks.ImageSaveParams = ImageSaveParams
 for _cb in ("on_image_saved", "on_before_image_saved", "on_ui_tabs", "on_ui_settings",
@@ -139,6 +141,8 @@ def load_extension(images_root: str):
             delattr(OPTS, key)
     OPTS._infos.clear()
     STATE.job, STATE.job_timestamp, STATE.job_count, STATE.time_start = "", "0", 0, None
+    shared.cmd_opts = CMD_OPTS
+    CMD_OPTS.hide_ui_dir_config = False
     REGISTERED.clear()
     WARNINGS.clear()
     COMPONENTS.clear()

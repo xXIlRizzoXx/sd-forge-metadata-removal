@@ -32,7 +32,10 @@ The extension works in **four places**:
    - **Single Image** → clean an uploaded image and download it (with a preview);
    - **Batch Process** → clean several uploaded images and download them;
    - **Batch from Directory** → clean every image in a folder on disk
-     (with a progress bar; *Include subfolders* option).
+     (with a progress bar; *Include subfolders* option, which also enters subfolders
+     reached through a junction or a symlink, each folder once). Images in a format it
+     cannot clean (AVIF, JXL, HEIF) and folders it cannot read are listed in the summary.
+     It is not available when the web UI is launched with `--hide-ui-dir-config`.
 
 3. **"Delete metadata" button in the Image Browser**
    Next to the *Delete* button of the
@@ -55,7 +58,9 @@ modes**:
   stay intact. *(default)*
   Example: `F:\Stability_Matrix\Data\Images\Metadata Removal\`. The path adapts
   automatically to wherever each user saves images (Stability Matrix *junctions* are
-  resolved too).
+  resolved too). When *Batch from Directory* scans a folder that contains it (e.g. the
+  images root), the dedicated folder itself is skipped, however the path is written
+  (letter case, junction or symlink).
 - **Save a clean copy in the same folder** → creates a clean copy in the same folder as
   the original, with a suffix in the name (default `_clean`); the original stays intact.
   The suffix is **reserved** for clean copies: if a file with that name already exists it
@@ -67,8 +72,10 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 
 > **File names:** cleaned images keep the **same name** as the original (dedicated folder
 > and overwrite). If a file with that name already exists in the dedicated folder, a
-> **numeric suffix** (`_1`, `_2`, …) is added so nothing is ever overwritten. Only the
-> *«save a clean copy in the same folder»* mode uses the textual suffix (default `_clean`).
+> **numeric suffix** (`_1`, `_2`, …) is added so nothing is ever overwritten. Cleaning the
+> same image again (*Batch from Directory*, the Image Browser button, *Single Image*, *Batch
+> Process*) does not add duplicates: an identical clean copy already there is kept as it is.
+> Only the *«save a clean copy in the same folder»* mode uses the textual suffix (default `_clean`).
 > The **PNG Info** button also saves with the uploaded image's name (if Forge provides it;
 > otherwise `cleaned.png`).
 
@@ -170,7 +177,8 @@ Result: `txt2img · img2img · Extras · Metadata Removal · PNG Info · …`
 After cleaning, drag the image into the **PNG Info** tab: no parameter should appear. The
 extension also runs an automatic check and reports in the summary (and below the Image
 Browser button) any files where metadata might have remained, including a prompt hidden in
-the pixels.
+the pixels. *Batch from Directory* also lists the images it cannot clean (AVIF, JXL, HEIF)
+and any folder it could not read.
 
 ## Security and robustness
 
@@ -184,7 +192,10 @@ publication) and includes several protections:
   **still-cleaned** frame (the image never stays with its metadata).
 - **Paths**: the dedicated folder name is reduced to a simple name, so a wrong value in
   Settings cannot write outside the images root; with *Include subfolders* on, cleaning
-  from a drive root (e.g. `C:\`) is refused **in all modes**.
+  from a drive root (e.g. `C:\`) is refused **in all modes**, also through a link, and a
+  link to a whole drive inside the folder is not followed. When the web UI is launched with
+  `--hide-ui-dir-config`, *Batch from Directory* is disabled, like the web UI's own
+  batch-from-directory features.
 - **No accidental overwrites**: in the dedicated folder, names that already exist
   automatically get a numeric suffix, without deleting pre-existing files.
 - **Safe writing**: each file is written to a temporary file first and then replaced

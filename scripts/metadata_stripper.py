@@ -21,7 +21,11 @@ What it adds:
      with three Extras-style sub-tabs:
        - Single Image        → cleans a single uploaded image (download);
        - Batch Process       → cleans several uploaded images (download);
-       - Batch from Directory → cleans every image in a folder on disk.
+       - Batch from Directory → cleans every image in a folder on disk (with
+         subfolders: also those reached through a junction or a symlink, each
+         folder once). Images in a format it cannot clean (AVIF, JXL, HEIF) and
+         folders it cannot read are listed in the summary. Disabled when the web
+         UI is launched with --hide-ui-dir-config.
 
   3) A "Delete metadata" button inside the Image Browser extension
      (AlUlkesh/stable-diffusion-webui-images-browser), next to "Delete":
@@ -30,7 +34,9 @@ What it adds:
 Overwrite or copy? For ON-DISK operations (Batch from Directory and the Image
 Browser button) the behavior is decided by a single setting in
 Settings → Metadata Removal: "overwrite the original" or "save a clean copy
-in the same folder" (with a suffix in the name).
+in the same folder" (with a suffix in the name), or by default the dedicated
+«Metadata Removal» folder, where cleaning the same image again keeps the identical
+copy already there instead of adding a duplicate.
 
 What is removed (everything the "PNG Info" tab could read):
   - PNG : all text chunks (parameters, prompt, workflow, Comment,
@@ -111,6 +117,9 @@ def _log(msg: str) -> None:
 # ---------------------------------------------------------------------------
 SUPPORTED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".gif"}
 _IMG_TYPES = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".gif"]
+# Image formats the web UI can save (Forge Neo: AVIF, JXL, HEIF, with the prompt in the EXIF of
+# AVIF/JXL) that are not rewritten here: Batch from Directory lists them in its summary.
+_UNCLEANABLE_EXTS = {".avif", ".jxl", ".heif", ".heic"}
 
 # Keys that, if still present after cleaning, signal residual metadata.
 _LEAK_KEYS = (
@@ -1081,18 +1090,72 @@ def _on_image_saved(params):
 # ===========================================================================
 # 2) Top tab: batch cleaning (Extras-style)
 # ===========================================================================
-def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_dir=None):
+def _canon(path: str) -> str:
+    """The resolved, case-normalized form of a folder path: the same folder typed another way
+    (other letter case, through a junction, a symlink or a mapped drive) gives the same value."""
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _is_within(canon_path: str, canon_folder: str) -> bool:
+    """True if canon_path is canon_folder or lies inside it (both from _canon)."""
+    return (canon_path.rstrip(os.sep) + os.sep).startswith(canon_folder.rstrip(os.sep) + os.sep)
+
+
+def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_dir=None,
+                          skipped=None, unreadable=None):
     """List the supported images. Skip files with the suffix (copy mode) and files
-    inside skip_dir (the output folder, in dedicated-folder mode)."""
+    inside skip_dir (the output folder, in dedicated-folder mode).
+
+    Folders are compared by their resolved path: skip_dir is skipped however it is reached,
+    and a subfolder reached through a junction or a symlink is listed once (a folder already
+    listed, or a link back to a parent, is not listed again). Images in a format that cannot be
+    cleaned are added to `skipped`; subfolders that cannot be listed (or that are a link to a
+    whole drive) to `unreadable`, as (path, reason). An input folder that cannot be listed
+    raises, as without subfolders."""
     found = []
-    skip_abs = (os.path.abspath(skip_dir) + os.sep) if skip_dir else None
-    walker = os.walk(folder) if recursive else [(folder, [], os.listdir(folder))]
-    for root, _dirs, fnames in walker:
-        if skip_abs and (os.path.abspath(root) + os.sep).startswith(skip_abs):
-            continue
+    skip_c = _canon(skip_dir) if skip_dir else None
+    top_c = _canon(folder)
+    if skip_c and _is_within(top_c, skip_c):
+        return found
+    seen = {top_c}
+    listed = False
+
+    def not_listed(path, reason):
+        _log(f"Batch from Directory: folder not scanned: {path} ({reason})")
+        if unreadable is not None:
+            unreadable.append((path, reason))
+
+    def walk_error(err):
+        if not listed:
+            raise err  # the input folder itself
+        not_listed(getattr(err, "filename", None) or "?", err.strerror or str(err))
+
+    walker = (os.walk(folder, onerror=walk_error, followlinks=True) if recursive
+              else [(folder, [], os.listdir(folder))])
+    for root, dirs, fnames in walker:
+        listed = True
+        keep = []
+        for d in dirs:
+            sub = os.path.join(root, d)
+            try:
+                sub_c = _canon(sub)
+            except (OSError, ValueError) as e:
+                not_listed(sub, str(e))
+                continue
+            if (skip_c and _is_within(sub_c, skip_c)) or sub_c in seen:
+                continue  # the output folder, or a folder already listed (loop, second link)
+            if os.path.dirname(sub_c) == sub_c:
+                not_listed(sub, "a link to a whole drive")
+                continue
+            seen.add(sub_c)
+            keep.append(d)
+        dirs[:] = keep
         for fn in fnames:
             full = os.path.join(root, fn)
             if not (os.path.isfile(full) and _is_supported(full)):
+                if (skipped is not None and os.path.splitext(fn)[1].lower() in _UNCLEANABLE_EXTS
+                        and os.path.isfile(full)):
+                    skipped.append(full)
                 continue
             if skip_suffix and os.path.splitext(fn)[0].endswith(skip_suffix):
                 continue  # avoid re-cleaning (and re-suffixing) copies already created
@@ -1112,6 +1175,58 @@ def _unique_dst(out_dir, base, used):
     return dst
 
 
+def _same_bytes(a: str, b: str) -> bool:
+    """True if the two files hold exactly the same bytes (read every time: no cache)."""
+    try:
+        if os.path.getsize(a) != os.path.getsize(b):
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                chunk = fa.read(1 << 20)
+                if chunk != fb.read(1 << 20):
+                    return False
+                if not chunk:
+                    return True
+    except OSError:
+        return False
+
+
+def _clean_into(src: str, out_dir: str, base: str, used):
+    """Clean src into out_dir under `base` (a name, or a relative path when the folder
+    structure is kept); returns (path, reused).
+
+    Same name as the original, with a numeric suffix (_1, _2, …) when the name is taken, as
+    _unique_dst. But a file already there with exactly the same bytes (the clean copy made by
+    an earlier run) is kept and reused instead of adding a duplicate. A DIFFERENT file is
+    never replaced, and a name already used in this run is never reused."""
+    first = os.path.join(out_dir, base)
+    folder = os.path.dirname(first) or "."
+    os.makedirs(folder, exist_ok=True)
+    name, ext = os.path.splitext(base)
+    fd, tmp = _mkstemp(folder, ext or ".png")  # the clean file, before choosing its name
+    os.close(fd)
+    try:
+        strip_file(src, tmp)
+        dst, i = first, 1
+        while True:
+            if dst not in used:
+                if not os.path.lexists(dst):
+                    os.replace(tmp, dst)
+                    used.add(dst)
+                    return dst, False
+                if os.path.isfile(dst) and _same_bytes(tmp, dst):
+                    used.add(dst)
+                    return dst, True
+            dst = os.path.join(out_dir, f"{name}_{i}{ext}")
+            i += 1
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def clean_single(file_path, progress=gr.Progress()):
     """Single Image: clean an uploaded image and give a preview + download."""
     src = file_path if isinstance(file_path, str) else getattr(file_path, "name", None)
@@ -1122,10 +1237,10 @@ def clean_single(file_path, progress=gr.Progress()):
 
     progress(0.0, desc="Cleaning metadata")
     out_dir = _ensure_output_dir()
-    dst = _unique_dst(out_dir, os.path.basename(src), set())  # same name (+ suffix on collision)
     _log(f"Single Image: cleaning {os.path.basename(src)} → {out_dir}")
     try:
-        strip_file(src, dst)
+        # same name (+ suffix on collision; an identical earlier copy is reused)
+        dst, _ = _clean_into(src, out_dir, os.path.basename(src), set())
     except Exception as e:  # noqa: BLE001
         _log(f"Single Image: ERROR on {os.path.basename(src)}: {e}")
         return _msg(f"Error: {html.escape(str(e))}", "err"), gr.update(visible=False), gr.update(visible=False)
@@ -1157,9 +1272,9 @@ def clean_batch(file_paths, progress=gr.Progress()):
     _log(f"Batch Process: cleaning {n} uploaded image(s) → {out_dir}")
     for i, src in enumerate(_tqdm(paths, desc="[Metadata Removal] Batch", unit="img")):
         progress(i / n, desc=f"Cleaning metadata ({i + 1}/{n})")
-        dst = _unique_dst(out_dir, os.path.basename(src), used)  # same name (+ suffix on collision)
         try:
-            strip_file(src, dst)
+            # same name (+ suffix on collision; an identical earlier copy is reused)
+            dst, _ = _clean_into(src, out_dir, os.path.basename(src), used)
             outputs.append(dst)
             ok += 1
             if _residual_metadata(dst):
@@ -1180,6 +1295,12 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
 
     Overwrite or copy (in the same folder) depends on the Settings.
     """
+    # A web UI launched with --hide-ui-dir-config forbids working on the server's folders from
+    # the UI (its own batch-from-directory features refuse too). Checked first, so that not even
+    # the existence of a folder can be probed.
+    if getattr(getattr(shared, "cmd_opts", None), "hide_ui_dir_config", False):
+        return _msg("Batch from Directory is disabled: the web UI was launched with "
+                    "<code>--hide-ui-dir-config</code>.", "err")
     input_dir = (input_dir or "").strip().strip('"')
     if not input_dir:
         return _msg("Please enter an input directory.", "warn")
@@ -1190,10 +1311,11 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
 
     # Safety: with subfolders on, refuse a drive root (e.g. C:\) in ANY mode:
     # overwrite would rewrite every image on the system; dedicated-folder/copy would
-    # scan the whole drive creating a flood of copies.
+    # scan the whole drive creating a flood of copies. Also when a link leads there.
     if bool(recursive):
         norm = os.path.abspath(input_dir)
-        if os.path.dirname(norm) == norm:  # it is a drive root (C:\, D:\, /)
+        real = os.path.realpath(norm)
+        if os.path.dirname(norm) == norm or os.path.dirname(real) == real:  # a drive root (C:\, D:\, /)
             return _msg(
                 "Refusing to scan a whole drive root with subfolders. Choose a more "
                 "specific folder, or turn off «Include subfolders».", "err")
@@ -1201,14 +1323,19 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
     skip_suffix = suffix if mode == MODE_COPY else None
     skip_dir = _extension_dir() if mode == MODE_FOLDER else None
 
+    skipped, unreadable = [], []
     try:
-        files = _collect_folder_files(input_dir, bool(recursive), skip_suffix=skip_suffix, skip_dir=skip_dir)
+        files = _collect_folder_files(input_dir, bool(recursive), skip_suffix=skip_suffix, skip_dir=skip_dir,
+                                      skipped=skipped, unreadable=unreadable)
     except (OSError, ValueError, UnicodeError) as e:
         return _msg(
             "Cannot read the directory (permissions or unavailable path):"
             f"<br><code>{html.escape(str(e))}</code>", "err")
+    if skipped:
+        _log(f"Batch from Directory: {len(skipped)} image(s) in a format that cannot be cleaned (AVIF/JXL/HEIF), left as they are")
     if not files:
-        return _msg("No supported images found in this directory.", "warn")
+        return _msg("No supported images found in this directory."
+                    + _skipped_block(skipped) + _unreadable_block(unreadable, input_dir), "warn")
 
     # In dedicated-folder mode, if requested, recreate the source subfolder structure
     # inside the dedicated folder (instead of flattening everything).
@@ -1217,28 +1344,31 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
     input_abs = os.path.abspath(input_dir)
 
     used = set()
-    ok, errors, residual = 0, [], []
+    ok, reused, errors, residual = 0, 0, [], []
     n = len(files)
     _log(f"Batch from Directory: cleaning {n} image(s) from {input_dir} (mode: {mode}, preserve structure: {preserve})")
     for i, src in enumerate(_tqdm(files, desc="[Metadata Removal] Directory", unit="img")):
         progress(i / n, desc=f"Cleaning metadata ({i + 1}/{n})")
         try:
-            if preserve:
+            if mode == MODE_FOLDER:
                 # path relative to the input folder, recreated inside the dedicated folder
-                rel = os.path.relpath(os.path.abspath(src), input_abs)
-                dst = _unique_dst(ext_dir, rel, used)
+                # (or just the name, flat)
+                base = os.path.relpath(os.path.abspath(src), input_abs) if preserve else os.path.basename(src)
+                dst, same = _clean_into(src, ext_dir, base, used)
+                reused += same
             else:
                 dst = _disk_dst(src, mode, suffix, used)
-            strip_file(src, dst)
+                strip_file(src, dst)
             ok += 1
             if _residual_metadata(dst):
                 residual.append(dst)
         except Exception as e:  # noqa: BLE001
             errors.append((src, str(e)))
     progress(1.0, desc="Done")
-    _log(f"Batch from Directory: done — {ok}/{n} cleaned, {len(errors)} error(s).")
+    again = f" ({reused} already there)" if reused else ""
+    _log(f"Batch from Directory: done — {ok}/{n} cleaned{again}, {len(errors)} error(s).")
 
-    return _dir_report(ok, errors, residual, mode, suffix, len(files))
+    return _dir_report(ok, errors, residual, mode, suffix, len(files), reused, skipped, unreadable, input_dir)
 
 
 def pnginfo_clean(pil_image, fname=""):
@@ -1302,6 +1432,38 @@ def _residual_block(residual):
     )
 
 
+def _skipped_block(skipped):
+    if not skipped:
+        return ""
+    rows = "".join(f"<li><code>{html.escape(os.path.basename(p))}</code></li>" for p in skipped[:20])
+    extra = f"<li>… and {len(skipped) - 20} more</li>" if len(skipped) > 20 else ""
+    return (
+        f"<p>❗ Not cleaned, format not supported (AVIF, JXL, HEIF): any metadata in these "
+        f"files is still there ({len(skipped)}):</p><ul>{rows}{extra}</ul>"
+    )
+
+
+def _unreadable_block(unreadable, top):
+    if not unreadable:
+        return ""
+
+    def shown(path):  # relative to the input folder when it lies inside it
+        try:
+            rel = os.path.relpath(path, top)
+        except ValueError:
+            return path
+        return path if rel.startswith(os.pardir) else rel
+
+    rows = "".join(
+        f"<li><code>{html.escape(shown(p))}</code> — {html.escape(why)}</li>" for p, why in unreadable[:20]
+    )
+    extra = f"<li>… and {len(unreadable) - 20} more</li>" if len(unreadable) > 20 else ""
+    return (
+        f"<p>❗ Folders that could not be scanned, their images were not cleaned "
+        f"({len(unreadable)}):</p><ul>{rows}{extra}</ul>"
+    )
+
+
 def _batch_report(ok, errors, residual, total, out_dir):
     head = (
         f"<b>Done.</b><br>"
@@ -1312,7 +1474,7 @@ def _batch_report(ok, errors, residual, total, out_dir):
     return _msg(head + _residual_block(residual) + _errors_block(errors), kind)
 
 
-def _dir_report(ok, errors, residual, mode, suffix, total):
+def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(), unreadable=(), top=""):
     if mode == MODE_OVERWRITE:
         where = "overwriting the originals"
     elif mode == MODE_FOLDER:
@@ -1325,8 +1487,11 @@ def _dir_report(ok, errors, residual, mode, suffix, total):
         f"Images found: {total} — cleaned: {ok} — errors: {len(errors)}.<br>"
         f"Saved {where}."
     )
-    kind = "err" if errors else ("warn" if residual else "info")
-    return _msg(head + _residual_block(residual) + _errors_block(errors), kind)
+    if reused:
+        head += f"<br>Already there from an earlier run (identical copy kept, not saved again): {reused}."
+    kind = "err" if errors else ("warn" if residual or skipped or unreadable else "info")
+    return _msg(head + _residual_block(residual) + _skipped_block(list(skipped))
+                + _unreadable_block(list(unreadable), top) + _errors_block(errors), kind)
 
 
 # ---------------------------------------------------------------------------
@@ -1427,13 +1592,19 @@ def ib_delete_metadata(img_file_name):
             geninfo = _read_geninfo(path) if path else ""
             return geninfo, _msg("Select a supported image first.", "warn")
         mode, suffix = _output_settings()
-        dst = _disk_dst(path, mode, suffix, set())  # original name (+ suffix on collision)
-        strip_file(path, dst)
+        reused = False
+        if mode == MODE_FOLDER:
+            # original name (+ suffix on collision; an identical earlier copy is reused)
+            dst, reused = _clean_into(path, _extension_dir(), os.path.basename(path), set())
+        else:
+            dst = _disk_dst(path, mode, suffix, set())
+            strip_file(path, dst)
         _log(f"Image Browser: cleaned {os.path.basename(path)} → {os.path.basename(dst)} (mode: {mode})")
         if mode == MODE_OVERWRITE:
             note = "Metadata removed (original overwritten)."
         elif mode == MODE_FOLDER:
-            note = (f"Cleaned copy saved in <code>{html.escape(_extension_dir())}</code> "
+            saved = "Identical clean copy already" if reused else "Cleaned copy saved"
+            note = (f"{saved} in <code>{html.escape(_extension_dir())}</code> "
                     f"as <code>{html.escape(os.path.basename(dst))}</code>.")
         else:
             note = f"Clean copy saved as <code>{html.escape(os.path.basename(dst))}</code>."
