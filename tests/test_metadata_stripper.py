@@ -30,7 +30,7 @@ import unittest
 import zlib
 from unittest import mock
 
-from PIL import Image, ImageChops, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin
+from PIL import Image, ImageChops, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin
 
 import forge_stubs
 
@@ -1174,6 +1174,40 @@ class AutoClean(Base):
         img.save(png, format="PNG")
         for path in [xmp, png, self.path("bare", "missing.jpg")] + tails:
             self.assertFalse(bare(path), path)
+        # What strip_file writes for a CMYK JPEG, a lossy WEBP with transparency, an animation.
+        frames = [noise("RGBA", (32, 32), seed=s) for s in (1, 2)]
+        layouts = {"cmyk.jpg": (noise("CMYK", (32, 32)), {"quality": 85}),
+                   "alpha.webp": (frames[0], {"quality": 80}),
+                   "anim.webp": (frames[0], {"quality": 80, "save_all": True, "append_images": frames[1:]}),
+                   "anim-rgb.webp": (frames[0].convert("RGB"), {"quality": 80, "save_all": True,
+                                                                "append_images": [frames[1].convert("RGB")]})}
+        for name, (image, kwargs) in layouts.items():
+            for extra in ({}, {"exif": exif_bytes()}):
+                path = self.path("bare", ("exif-" if extra else "") + name)
+                image.save(path, **kwargs, **extra)
+                self.assertEqual(bare(path), not extra, path)
+        # Anything else is not bare: an unknown chunk (also inside a frame), data after the image,
+        # an Adobe segment longer than its fixed 12 bytes.
+        extra = b"PRMT" + struct.pack("<I", len(SECRET_B)) + SECRET_B + b"\0" * (len(SECRET_B) & 1)
+
+        def riff(chunks):
+            return b"RIFF" + struct.pack("<I", len(chunks) + 4) + b"WEBP" + chunks
+
+        alpha, anim, cmyk = (raw(self.path("bare", n)) for n in ("alpha.webp", "anim.webp", "cmyk.jpg"))
+        frame = anim.index(b"ANMF")
+        size = struct.unpack("<I", anim[frame + 4:frame + 8])[0]
+        adobe = cmyk.index(b"\xff\xee")
+        variants = {"chunk.webp": riff(alpha[12:] + extra), "tail.webp": alpha + SECRET_B,
+                    "flag.webp": anim[:20] + bytes([anim[20] | 0x08]) + anim[21:],  # says it has EXIF
+                    "frame.webp": riff(anim[12:frame + 4] + struct.pack("<I", size + len(extra))
+                                       + anim[frame + 8:frame + 8 + size] + extra + anim[frame + 8 + size:]),
+                    "adobe.jpg": (cmyk[:adobe + 2] + struct.pack(">H", 14 + len(SECRET_B)) + cmyk[adobe + 4:adobe + 16]
+                                  + SECRET_B + cmyk[adobe + 16:])}
+        for name, data in variants.items():
+            path = self.path("bare", name)
+            with open(path, "wb") as fh:
+                fh.write(data)
+            self.assertFalse(bare(path), name)
 
     # ---- formats the extension cannot rewrite (AVIF, JXL, ...)
     def plugin_or_skip(self, ext, module):
@@ -1707,6 +1741,39 @@ class BatchFromDirectory(Base):
         self.assertNotIn("No supported images found", report)
         self.assertNotIn("<code>a_clean.png</code>", report)
 
+    def test_copy_mode_checks_the_copies_without_their_original_without_decoding_them(self):
+        # Every run decoded each such copy twice before its progress bar started (about 30 ms for
+        # a 1024 x 1024 PNG: minutes of waiting for a folder of thousands, on every run).
+        folder = os.path.dirname(self.path("kept", "new.png"))
+        noise(seed=1).save(os.path.join(folder, "new.png"), pnginfo=png_info(parameters=SECRET))
+        for n in (1, 2):
+            noise(seed=n + 1).save(os.path.join(folder, f"x{n}_clean.png"))
+        noise(seed=4).save(os.path.join(folder, "d_clean.png"), pnginfo=png_info(parameters=SECRET))
+        late = os.path.join(folder, "t_clean.png")  # its text stored after the pixels
+        noise(seed=5).save(late)
+        data = raw(late)
+        with open(late, "wb") as fh:
+            fh.write(data[:-12] + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B) + data[-12:])
+        orphans = {"x1_clean.png", "x2_clean.png", "d_clean.png", "t_clean.png"}
+        decoded, real_load = [], ImageFile.ImageFile.load
+
+        def load(im, *args, **kwargs):
+            decoded.append(os.path.basename(getattr(im, "filename", "") or ""))
+            return real_load(im, *args, **kwargs)
+
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        with mock.patch.object(ImageFile.ImageFile, "load", load), \
+                mock.patch.object(self.mr, "_stealth_in_file", wraps=self.mr._stealth_in_file) as pixels:
+            report = self.mr.clean_directory(folder, False)
+        self.assertEqual(orphans & set(decoded), set())
+        self.assertEqual(orphans & {os.path.basename(c.args[0]) for c in pixels.call_args_list}, set())
+        self.assertIn("cleaned: 1 — errors: 0", report)
+        for name in ("d_clean.png", "t_clean.png"):  # still holding metadata: named
+            self.assertIn(f"<code>{name}</code>", report)
+        for name in ("x1_clean.png", "x2_clean.png"):
+            self.assertNotIn(f"<code>{name}</code>", report)
+        self.assertNoSecret(os.path.join(folder, "new_clean.png"))
+
     def test_dedicated_folder_as_input_is_explained(self):
         # Scanning the dedicated folder (or a folder inside it) said "No supported images
         # found in this directory" for folders full of images.
@@ -1827,6 +1894,29 @@ class BatchFromDirectory(Base):
         self.assertTrue(os.path.islink(link))
         self.assertNoSecret(target)
 
+    def test_overwrite_through_a_link_never_changes_the_format_of_the_file_it_points_to(self):
+        # A .png link to an AVIF (or HEIC, JXL, TGA) file: that file was rewritten as a PNG under
+        # its own name, under an all-good report, while such a file is otherwise left as it is.
+        try:
+            importlib.import_module("pillow_avif")  # AUTOMATIC1111 registers it at startup
+        except ImportError:
+            pass
+        Image.init()
+        targets = [("real.tga", {})] + ([("real.avif", {"exif": exif_bytes()})] if "AVIF" in Image.SAVE else [])
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        for n, (name, kwargs) in enumerate(targets):
+            with self.subTest(target=name):
+                target = self.path("pics", "library", name)
+                gradient("RGBA").save(target, **kwargs)
+                before = raw(target)
+                link = self.file_link(target, self.path("pics", f"favorites{n}", "s.png"))
+                report = self.mr.clean_directory(os.path.dirname(link), False)
+                self.assertIn("cleaned: 0 — errors: 1", report)
+                self.assertIn(name, report)
+                self.assertNotIn("Done.", self.mr.ib_delete_metadata(link)[1])
+                self.assertTrue(raw(target) == before, f"{name} was rewritten")
+                self.assertTrue(os.path.islink(link))
+
     def test_overwrite_mode_warns_about_other_hard_links(self):
         # A hard link is a second name of the same file: the rewrite gives this name a new file
         # and the other name keeps the old one, prompt included, under an all-good report. It
@@ -1853,6 +1943,39 @@ class BatchFromDirectory(Base):
         gradient().save(plain, pnginfo=png_info(parameters=SECRET))
         self.assertNotIn("hard link", self.mr.clean_directory(os.path.dirname(plain), False))
         self.assertNotIn("hard link", self.mr.ib_delete_metadata(plain)[1])
+
+    def test_overwrite_again_leaves_a_clean_jpeg_or_webp_as_it_is(self):
+        # A JPEG or lossy WEBP was encoded again at every cleaning: each new overwrite run (or
+        # Image Browser click) on a file already clean lost a little more detail, with nothing
+        # left to remove.
+        folder = os.path.dirname(self.path("lossy", "a.jpg"))
+        cases = {"a.jpg": ("RGB", {"quality": 85}), "g.jpg": ("L", {"quality": 85}),
+                 "c.jpg": ("CMYK", {"quality": 85}), "b.webp": ("RGB", {"quality": 80}),
+                 "t.webp": ("RGBA", {"quality": 80})}
+        for name, (mode, kwargs) in cases.items():
+            noise(mode, (64, 48)).save(os.path.join(folder, name), exif=exif_bytes(), **kwargs)
+        frames = [noise(size=(64, 48), seed=s) for s in (1, 2)]
+        frames[0].save(os.path.join(folder, "m.webp"), save_all=True, append_images=frames[1:], quality=80,
+                       exif=exif_bytes(), duration=100)
+        names = sorted(cases) + ["m.webp"]
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        self.assertIn(f"cleaned: {len(names)} — errors: 0", self.mr.clean_directory(folder, False))
+        first = {}
+        for name in names:
+            self.assertNoSecret(os.path.join(folder, name))
+            first[name] = raw(os.path.join(folder, name))
+        self.assertIn(f"cleaned: {len(names)} — errors: 0", self.mr.clean_directory(folder, False))
+        for name in names:
+            self.assertIn("Done.", self.mr.ib_delete_metadata(os.path.join(folder, name))[1])
+            self.assertTrue(raw(os.path.join(folder, name)) == first[name], f"{name} was encoded again")
+        # Nothing rewritten: another name (hard link) of such a file leads to the same clean file.
+        other = os.path.join(folder, "other-name.jpg")
+        try:
+            os.link(os.path.join(folder, "a.jpg"), other)
+        except (AttributeError, NotImplementedError, OSError):
+            return  # no hard links on this volume
+        self.assertNotIn("hard link", self.mr.ib_delete_metadata(other)[1])
+        self.assertNotIn("hard link", self.mr.clean_directory(folder, False))
 
     def test_every_failed_file_is_named_with_its_folder(self):
         # A file that fails keeps its prompt (overwrite mode): the console said only "22
@@ -1987,6 +2110,43 @@ class BatchFromDirectory(Base):
         second = self.rerun_through(real[0].swapcase() + real[1:])
         self.assertIn("Images found: 1 —", second)
         self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal", "Metadata Removal")))
+
+    @contextlib.contextmanager
+    def macos_paths(self):
+        """os.path as on macOS, whose usual volume ignores letter case like this one: normcase
+        keeps the case, and realpath keeps the case each folder is typed in (there are no links
+        in the tests that use it)."""
+        abspath = os.path.abspath
+        with mock.patch.object(os.path, "normcase", os.fspath), \
+                mock.patch.object(os.path, "realpath", lambda path, *a, **k: abspath(path)):
+            yield
+
+    def test_dedicated_folder_skipped_in_another_letter_case_on_macos(self):
+        # There the resolved path keeps the letter case as typed: the images root, the scanned
+        # folder or the folder name in Settings typed in another case than on disk missed the
+        # skip, and every run copied the earlier copies once more, one folder level deeper.
+        real = os.path.realpath(self.root)
+        typed = os.path.join(os.path.dirname(real), os.path.basename(real).swapcase())
+        if not os.path.isdir(typed):
+            self.skipTest("this volume tells letter cases apart")
+        self.opts.outdir_samples = real  # only the letter case differs from the paths typed below
+        out = os.path.join(self.root, "Metadata Removal")
+        with self.macos_paths():
+            second = self.rerun_through(typed)
+        self.assertIn("Images found: 1 —", second)
+        self.assertEqual(files_in(out), ["txt2img-images/a.png"])
+        self.opts.mr_folder_name = "metadata removal"  # on disk: "Metadata Removal"
+        with self.macos_paths():
+            reports = [self.mr.clean_directory(real, True) for _ in range(2)]
+            inside = self.mr.clean_directory(os.path.join(real, "METADATA REMOVAL"), True)
+        for report in reports:
+            self.assertIn("Images found: 1 —", report)
+        self.assertIn("inside the dedicated folder", inside)  # it was cleaned onto itself
+        self.assertEqual(files_in(out), ["txt2img-images/a.png"])
+        # Only the dedicated folder left under the scanned root: the summary says why.
+        os.remove(self.path("outputs", "txt2img-images", "a.png"))
+        with self.macos_paths():
+            self.assertIn("inside it is skipped", self.mr.clean_directory(typed, True))
 
     def test_dedicated_folder_skipped_when_the_root_is_reached_through_a_link(self):
         link = dir_link(self, self.root, os.path.join(self.tmp, "root-link"))
@@ -2208,6 +2368,31 @@ class BatchFromDirectory(Base):
         with open(self.path("outputs", "Metadata Removal", "z.avif"), "wb") as fh:
             fh.write(b"x")
         self.assertNotIn("z.avif", self.mr.clean_directory(self.root, True))
+
+    def test_videos_in_the_folder_are_listed(self):
+        # Forge Neo writes the videos of Wan models (.mp4 / .mkv, the prompt in the container's
+        # "description") into its output folder. Batch from Directory does not clean them and
+        # skipped them without a word: the summary looked complete while they kept the prompt.
+        folder = self.make_folder()
+        videos = [os.path.join(folder, "sub", "00000-1.mp4"), os.path.join(folder, "00001-1.MKV")]
+        for path in videos:
+            with open(path, "wb") as fh:
+                fh.write(b"never opened description=" + SECRET_B)
+        before = [raw(path) for path in videos]
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_OVERWRITE):
+            with self.subTest(mode=mode):
+                self.opts.mr_output_mode = mode
+                report = self.mr.clean_directory(folder, True)
+                self.assertIn("cleaned: 3 — errors: 0", report)
+                for path in videos:
+                    self.assertIn(f"<code>{os.path.basename(path)}</code>", report)
+                self.assertIn("#d97706", report)  # the warning colour, not the all-good one
+                self.assertNotIn("#3b82f6", report)
+                self.assertEqual([raw(path) for path in videos], before)  # never touched
+        only = os.path.dirname(self.path("videos", "00002-1.mp4"))
+        with open(os.path.join(only, "00002-1.mp4"), "wb") as fh:
+            fh.write(b"never opened")
+        self.assertIn("<code>00002-1.mp4</code>", self.mr.clean_directory(only, False))
 
     # --hide-ui-dir-config: the web UI refuses to work on server folders from the UI.
     def test_refused_when_the_web_ui_hides_folder_settings(self):
@@ -2808,6 +2993,28 @@ class StealthInfotext(Base):
         self.assertIn("still detected", status)
         _, status = self.mr.ib_delete_metadata(src)
         self.assertIn("still detected", status)
+
+    def test_copy_without_its_original_gets_no_rename_advice_for_a_prompt_in_its_pixels(self):
+        # Copy mode, the original deleted: its clean copy, whose only leftover is the prompt in
+        # its pixels, was listed with the advice to rename it to clean it. A new cleaning keeps
+        # the pixels: following the advice gave the same copy, listed again on the next run.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        _, src = self.stamped("a.png")
+        folder = os.path.dirname(src)
+        first = self.mr.clean_directory(folder, False)
+        self.assertIn("still detected", first)  # reported when the copy is made
+        self.assertIn("a_clean.png", first)
+        os.remove(src)
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("clean copies", report)
+        self.assertNotIn("rename them", report)
+        # A copy that also holds metadata a new cleaning removes is still named.
+        stealth(gradient("RGBA", (64, 64)), SECRET).save(os.path.join(folder, "b_clean.png"),
+                                                         pnginfo=png_info(parameters=SECRET))
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("<code>b_clean.png</code>", report)
+        self.assertIn("rename them", report)
+        self.assertNotIn("<code>a_clean.png</code>", report)
 
     def test_stealth_infotext_is_reported_by_auto_clean(self):
         p = types.SimpleNamespace()

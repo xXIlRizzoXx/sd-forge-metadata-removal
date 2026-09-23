@@ -31,10 +31,10 @@ What it adds:
          folder, also downloadable);
        - Batch from Directory → cleans every image in a folder on disk (with
          subfolders: also those reached through a junction or a symlink, each
-         folder once). Images in a format it cannot clean (AVIF, JXL, HEIF) and
-         folders it cannot read are listed in the summary, images that failed with
-         their subfolder (all of them in the console). Disabled when the web
-         UI is launched with --hide-ui-dir-config.
+         folder once). Images in a format it cannot clean (AVIF, JXL, HEIF), videos
+         (cleaned by auto-clean only) and folders it cannot read are listed in the
+         summary, images that failed with their subfolder (all of them in the
+         console). Disabled when the web UI is launched with --hide-ui-dir-config.
      The tab works with Gradio 3 (AUTOMATIC1111) and Gradio 4 (Forge Neo); on AUTOMATIC1111
      launched with --no-gradio-queue it has no progress bar.
 
@@ -59,13 +59,15 @@ three modes (an unknown value counts as the default):
     name.
   - "Save a clean copy in the same folder": the copy has a suffix in its name. Images
     whose name ends with the suffix are treated as clean copies (the summary counts them
-    and names any that still holds metadata without its original next to it).
+    and names any that still holds metadata a new cleaning would remove, without its
+    original next to it).
   - "Overwrite the original image": a <name>.txt next to an image that still holds the
     prompt (the web UI's "save_txt" file) is reported, never deleted; the image keeps
     its modification date (and on Windows its Hidden flag), a file symlink has the image
-    it points to rewritten, and an image with other names (hard links) is reported:
-    those names still lead to the old file. The Image Browser's own index of the
-    parameters (its EXIF keyword search and sorting) forgets the old ones.
+    it points to rewritten (a file in a format not written here, e.g. an AVIF, is
+    reported as an error and left as it is), and an image with other names (hard
+    links) is reported: those names still lead to the old file. The Image Browser's
+    own index of the parameters (its EXIF keyword search and sorting) forgets the old ones.
 Single Image, Batch Process and the PNG Info button work on uploads: they always save
 into the dedicated folder.
 
@@ -84,10 +86,10 @@ What is kept:
     in a 32-bit BMP.
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
     is lossless; JPEG keeps its own quality settings (quantization tables,
-    subsampling); lossy WebP is re-encoded at quality 95 (JPEG and lossy WebP lose a
-    little more at each new cleaning of the same file; auto-clean does not encode again
-    one the web UI wrote without any metadata); GIF animations without
-    transparency keep their colours (GIFs with transparency may shift slightly).
+    subsampling); lossy WebP is re-encoded at quality 95 (a JPEG or WebP that already
+    holds nothing but the image is not encoded again when it is cleaned in place, by the
+    overwrite mode or by auto-clean, so cleaning it again adds no loss); GIF animations
+    without transparency keep their colours (GIFs with transparency may shift slightly).
   - The orientation of photos: the EXIF Orientation is removed with the rest, so
     it is applied to the pixels (not in a 16-bit colour PNG, kept bit for bit: it
     displays as it is stored).
@@ -294,10 +296,25 @@ def _webp_is_lossless(path: str) -> bool:
         return False
 
 
+def _riff_chunks(fh, start: int, end: int):
+    """(type, start of its data, size) of each chunk of a RIFF file from start to end, or None
+    when the chunks do not fill exactly that part of the file."""
+    found, pos = [], start
+    while pos < end:
+        fh.seek(pos)
+        head = fh.read(8)
+        if len(head) < 8:
+            return None
+        size = int.from_bytes(head[4:], "little")
+        found.append((head[:4], pos + 8, size))
+        pos += 8 + size + (size & 1)
+    return found if pos == end else None
+
+
 def _bare_jpeg_or_webp(path: str) -> bool:
     """True for a JPEG or WebP file that holds the image and nothing else: no EXIF, XMP, ICC
     profile, comment or any other extra segment or chunk (as the web UI writes these formats
-    when it has no infotext). Anything unexpected gives False."""
+    when it has no infotext, and as strip_file writes them). Anything unexpected gives False."""
     try:
         with open(path, "rb") as fh:
             size = os.fstat(fh.fileno()).st_size
@@ -324,14 +341,30 @@ def _bare_jpeg_or_webp(path: str) -> bool:
                     if marker == 0xE0:  # JFIF header without a thumbnail
                         if body[:5] != b"JFIF\x00" or len(body) != 14:
                             return False
+                    elif marker == 0xEE:  # the colour transform of a CMYK JPEG: 12 fixed bytes
+                        if body[:5] != b"Adobe" or len(body) != 12:
+                            return False
                     elif marker not in (0xC0, 0xC1, 0xC4, 0xDB, 0xDD):  # frame, tables, restart
                         return False  # APPn (EXIF, XMP, ICC, IPTC, ...), COM, a progressive scan
-            if head[:4] == b"RIFF" and head[8:12] == b"WEBP":  # one image chunk, nothing else
-                chunk = fh.read(8)
-                n = int.from_bytes(chunk[4:], "little")
-                return (chunk[:4] in (b"VP8 ", b"VP8L") and 20 + n + (n & 1) == size
-                        and int.from_bytes(head[4:8], "little") + 8 == size)
-    except (OSError, ValueError):
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                chunks = _riff_chunks(fh, 12, size) if int.from_bytes(head[4:8], "little") + 8 == size else None
+                kinds = [kind for kind, _start, _n in chunks or ()]
+                if kinds in ([b"VP8 "], [b"VP8L"]):  # one image chunk, nothing else
+                    return True
+                if kinds[:1] != [b"VP8X"] or chunks[0][2] != 10:
+                    return False
+                fh.seek(chunks[0][1])
+                flags = fh.read(1)[0]  # alpha 0x10, animation 0x02 (ICC 0x20, EXIF 0x08, XMP 0x04)
+                if flags == 0x10:  # a still image with transparency
+                    return kinds[1:] == [b"ALPH", b"VP8 "]
+                if flags not in (0x02, 0x12) or kinds[1:2] != [b"ANIM"] or chunks[1][2] != 6 or len(kinds) < 3:
+                    return False
+                for kind, start, n in chunks[2:]:  # the frames: a 16-byte header, then the image
+                    frame = _riff_chunks(fh, start + 16, start + n) if kind == b"ANMF" and n > 16 else None
+                    if [k for k, _start, _n in frame or ()] not in ([b"VP8 "], [b"VP8L"], [b"ALPH", b"VP8 "]):
+                        return False
+                return True
+    except (OSError, ValueError, IndexError):
         pass
     return False
 
@@ -575,7 +608,7 @@ def _keep_file_dates(tmp: str, st) -> None:
             pass
 
 
-def strip_file(src_path: str, dst_path: str, ext: str = None) -> None:
+def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     """Read src_path, remove every metadata field and write to dst_path.
 
     Writes to a temporary file first and then replaces it, so an interruption
@@ -585,6 +618,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> None:
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
     not written here see `kind` below). A file rewritten in place keeps its dates. ext: the
     extension dst_path stands for, when it is a temporary name (default: its own).
+    Returns False when the file is left as it is: cleaned in place, a JPEG or WebP that holds
+    nothing but the image (as written here) is not encoded again, which would only lose detail.
     """
     ext = (ext or os.path.splitext(dst_path)[1]).lower()
     try:  # the same file (in place, or through a link): its dates are given back (_keep_file_dates)
@@ -592,9 +627,16 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> None:
         in_place = os.path.samestat(st, os.stat(dst_path))
     except OSError:
         st, in_place = None, False
+    if in_place and _bare_jpeg_or_webp(src_path):
+        return False
     text_free = _png_without_huge_text(src_path)  # None for almost every file
     with Image.open(src_path if text_free is None else io.BytesIO(text_free)) as im:
         _check_bomb(im.size)  # refuse oversized images (anti decompression-bomb)
+        if im.format not in _FORMAT_EXT and ext not in SUPPORTED_EXTS:
+            # Only through a file symlink (overwrite mode) to e.g. an AVIF, HEIC or TGA file: it
+            # is not rewritten in another format under its own name.
+            raise OSError(f"{os.path.basename(dst_path)} is in a format that cannot be cleaned here "
+                          f"({im.format or 'unknown'}): left as it is")
         im.load()
         src_format = im.format
         # Written in its real format: converting a mislabeled file by its name would drop
@@ -709,6 +751,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> None:
                 os.remove(tmp)
             except OSError:
                 pass
+    return True
 
 
 # "Stealth" infotext: a prompt hidden in the lowest bit of the pixel values (NovelAI images, the
@@ -781,6 +824,51 @@ def _residual_metadata(path: str):
         return []
     if _stealth_in_file(path):
         leftovers.append("stealth infotext (in the pixels)")
+    return leftovers
+
+
+def _png_text_keys(path: str):
+    """The keys of the text chunks of a PNG file ("exif" for an EXIF chunk), wherever they are
+    (also after the pixels), read from its list of chunks: nothing is decoded."""
+    keys = []
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(8) != _PNG_SIGNATURE:
+                return keys
+            pos = 8
+            while True:
+                head = fh.read(8)
+                if len(head) < 8:
+                    break
+                length, kind = struct.unpack(">I4s", head)
+                if kind in (b"tEXt", b"zTXt", b"iTXt"):
+                    keys.append(fh.read(min(length, 80)).partition(b"\0")[0].decode("latin-1"))
+                elif kind == b"eXIf":
+                    keys.append("exif")
+                elif kind == b"IEND":
+                    break
+                pos += 12 + length
+                fh.seek(pos)
+    except (OSError, ValueError):
+        pass
+    return keys
+
+
+def _removable_metadata(path: str):
+    """The metadata a new cleaning of the file would remove, found without decoding the image
+    (quick enough for every clean copy of a folder, checked before its progress bar starts): what
+    Pillow reads when it opens the file and, for a PNG, its text chunks wherever they are. A
+    prompt hidden in the pixels is not looked for: cleaning cannot remove it."""
+    try:
+        with Image.open(path) as im:
+            leftovers = [key for key in _LEAK_KEYS if key in im.info]
+            if im.format == "PNG":
+                leftovers += [key for key in _png_text_keys(path) if key not in leftovers]
+            tagv2 = getattr(im, "tag_v2", None)
+            if tagv2:  # the TIFF tags checked by _residual_metadata
+                leftovers += [f"tiff:{t}" for t in (270, 305, 315, 33432, 700, 33723, 37510) if t in tagv2]
+    except Exception:
+        return []
     return leftovers
 
 
@@ -976,6 +1064,9 @@ def _copy_original(copy_path: str, suffix: str) -> str:
 # infotext into the container's "description" tag.
 # ---------------------------------------------------------------------------
 _VIDEO_EXTS = (".mp4", ".mkv")
+# Listed in the summary of Batch from Directory, which cleans neither: images in a format not
+# rewritten here, and videos (only auto-clean rewrites a video, with the web UI's ffmpeg).
+_LISTED_EXTS = _UNCLEANABLE_EXTS | set(_VIDEO_EXTS)
 
 
 def _video_folder():
@@ -1402,13 +1493,36 @@ def _on_image_saved(params):
 # ===========================================================================
 def _canon(path: str) -> str:
     """The resolved, case-normalized form of a folder path: the same folder typed another way
-    (other letter case, through a junction, a symlink or a mapped drive) gives the same value."""
+    (other letter case on Windows, through a junction, a symlink or a mapped drive) gives the
+    same value. On macOS the letter case stays as typed: see _in_folder."""
     return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
 
 def _is_within(canon_path: str, canon_folder: str) -> bool:
     """True if canon_path is canon_folder or lies inside it (both from _canon)."""
     return (canon_path.rstrip(os.sep) + os.sep).startswith(canon_folder.rstrip(os.sep) + os.sep)
+
+
+def _dir_id(path: str):
+    """(device, inode) of a folder on disk: the same whatever the letter case its path is typed
+    in. None when unknown (a missing folder, a filesystem without inode numbers)."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+def _in_folder(canon_path: str, canon_folder: str, folder_id) -> bool:
+    """_is_within, also where the letter case of a path is kept as typed on a volume that ignores
+    it (macOS): the part of canon_path as deep as canon_folder is then compared with that folder
+    on disk (folder_id, from _dir_id)."""
+    if _is_within(canon_path, canon_folder):
+        return True
+    depth = len(canon_folder.rstrip(os.sep).split(os.sep))
+    parts = canon_path.rstrip(os.sep).split(os.sep)
+    return (folder_id is not None and depth > 1 and len(parts) >= depth
+            and _dir_id(os.sep.join(parts[:depth])) == folder_id)
 
 
 def _dangling_folder_link(path: str) -> bool:
@@ -1432,14 +1546,15 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
     Folders are compared by their resolved path: skip_dir is skipped however it is reached,
     and the images of a subfolder reached through a junction or a symlink are listed once
     (also when one of its links cannot be listed; a link back to a parent is not followed).
-    Images in a format that cannot be cleaned are added to `skipped`; subfolders that cannot
-    be listed (or that are a link to a whole drive, or a link that leads nowhere) to
-    `unreadable`, as (path, reason). An input folder that cannot be listed raises, as without
-    subfolders."""
+    Images in a format that cannot be cleaned here, and videos, are added to `skipped`;
+    subfolders that cannot be listed (or that are a link to a whole drive, or a link that leads
+    nowhere) to `unreadable`, as (path, reason). An input folder that cannot be listed raises,
+    as without subfolders."""
     found = []
     skip_c = _canon(skip_dir) if skip_dir else None
+    skip_id = _dir_id(skip_dir) if skip_dir else None
     top_c = _canon(folder)
-    if skip_c and _is_within(top_c, skip_c):
+    if skip_c and _in_folder(top_c, skip_c, skip_id):
         return found
     seen = {top_c}  # resolved paths of the folders listed so far
     pending = {}  # subfolder path -> its resolved path, until os.walk lists it
@@ -1472,7 +1587,7 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
             except (OSError, ValueError) as e:
                 not_listed(sub, str(e))
                 continue
-            if (skip_c and _is_within(sub_c, skip_c)) or sub_c in seen:
+            if (skip_c and _in_folder(sub_c, skip_c, skip_id)) or sub_c in seen:
                 continue  # the output folder, or a folder already listed (loop, second link)
             if os.path.dirname(sub_c) == sub_c:
                 not_listed(sub, "a link to a whole drive")
@@ -1487,7 +1602,7 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
             if not (os.path.isfile(full) and _is_supported(full)):
                 if recursive and _dangling_folder_link(full):
                     not_listed(full, "the link leads nowhere (missing target or disconnected drive)")
-                elif (skipped is not None and os.path.splitext(fn)[1].lower() in _UNCLEANABLE_EXTS
+                elif (skipped is not None and os.path.splitext(fn)[1].lower() in _LISTED_EXTS
                         and os.path.isfile(full)):
                     skipped.append(full)
                 continue
@@ -1700,18 +1815,19 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
         return _msg(
             "Cannot read the directory (permissions or unavailable path):"
             f"<br><code>{html.escape(str(e))}</code>", "err")
-    if skip_c and _is_within(input_c, skip_c):
+    if skip_c and _in_folder(input_c, skip_c, _dir_id(skip_dir)):
         return _msg(
             f"This folder is inside the dedicated folder <code>{html.escape(skip_dir)}</code>, where the "
             "clean copies are saved: its images are not cleaned again (that would only add more copies). "
             "To clean the images of this folder in place, choose «Overwrite the original image» in "
             "Settings → Metadata Removal.", "warn")
     if skipped:
-        _log(f"Batch from Directory: {len(skipped)} image(s) in a format that cannot be cleaned (AVIF/JXL/HEIF), left as they are")
+        _log(f"Batch from Directory: {len(skipped)} file(s) in a format that cannot be cleaned here "
+             "(AVIF/JXL/HEIF/video), left as they are")
     # Names ending with the copy suffix are the clean copies of earlier runs. One without its
-    # original next to it that still holds metadata is not: it is named in the summary (and not
-    # cleaned, so that a re-run never copies the copies).
-    dirty = [c for c in copies if not os.path.isfile(_copy_original(c, suffix)) and _residual_metadata(c)]
+    # original next to it that still holds metadata a new cleaning would remove is not: it is
+    # named in the summary (and not cleaned, so that a re-run never copies the copies).
+    dirty = [c for c in copies if not os.path.isfile(_copy_original(c, suffix)) and _removable_metadata(c)]
     if dirty:
         _log(f"Batch from Directory: {len(dirty)} image(s) named like clean copies still hold metadata, left as they are")
     if not files:
@@ -1720,7 +1836,8 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                     f"<code>{html.escape(suffix)}</code>, so they are treated as clean copies made by this extension.")
         else:
             head = "No supported images found in this directory."
-            if skip_c and bool(recursive) and os.path.isdir(skip_dir) and _is_within(skip_c, input_c):
+            if (skip_c and bool(recursive) and os.path.isdir(skip_dir)
+                    and _in_folder(skip_c, input_c, _dir_id(input_dir))):
                 head += (f" The dedicated folder <code>{html.escape(skip_dir)}</code> inside it is skipped: "
                          "it holds the clean copies.")
         return _msg(head + _copies_block(dirty, suffix) + _skipped_block(skipped)
@@ -1754,9 +1871,9 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                 real = _canon(dst) if mode == MODE_OVERWRITE else dst
                 if real not in used:
                     shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
-                    strip_file(src, dst)
+                    rewrote = strip_file(src, dst) is not False  # False: left as it is (clean already)
                     used.add(real)
-                    if shared_file:
+                    if shared_file and rewrote:
                         linked.append(src)
                     if mode == MODE_OVERWRITE:
                         rewritten.append((src, dst))
@@ -1858,8 +1975,9 @@ def _skipped_block(skipped):
     rows = "".join(f"<li><code>{html.escape(os.path.basename(p))}</code></li>" for p in skipped[:20])
     extra = f"<li>… and {len(skipped) - 20} more</li>" if len(skipped) > 20 else ""
     return (
-        f"<p>❗ Not cleaned, format not supported (AVIF, JXL, HEIF): any metadata in these "
-        f"files is still there ({len(skipped)}):</p><ul>{rows}{extra}</ul>"
+        f"<p>❗ Not cleaned, format not supported here (AVIF, JXL, HEIF; a video is cleaned only by "
+        f"automatic cleaning): any metadata in these files is still there ({len(skipped)}):</p>"
+        f"<ul>{rows}{extra}</ul>"
     )
 
 
@@ -2084,8 +2202,8 @@ def ib_delete_metadata(img_file_name):
         else:
             dst = _disk_dst(path, mode, suffix, set())
             shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
-            strip_file(path, dst)
-            linked = [path] if shared_file else []
+            rewrote = strip_file(path, dst) is not False  # False: left as it is (clean already)
+            linked = [path] if shared_file and rewrote else []
         _log(f"Image Browser: cleaned {os.path.basename(path)} → {os.path.basename(dst)} (mode: {mode})")
         sidecar = []
         if mode == MODE_OVERWRITE:

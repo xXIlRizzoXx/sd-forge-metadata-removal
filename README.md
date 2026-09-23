@@ -42,7 +42,8 @@ The extension works in **four places**:
    - **Batch from Directory** → clean every image in a folder on disk
      (with a progress bar; *Include subfolders* option, which also enters subfolders
      reached through a junction or a symlink, each folder once). Images in a format it
-     cannot clean (AVIF, JXL, HEIF) and folders it cannot read are listed in the summary;
+     cannot clean (AVIF, JXL, HEIF), videos (only automatic cleaning cleans them) and
+     folders it cannot read are listed in the summary;
      images that could not be cleaned are named with their subfolder (the console lists all
      of them). It is not available when the web UI is launched with `--hide-ui-dir-config`.
 
@@ -87,12 +88,15 @@ modes**:
   The suffix is **reserved** for clean copies: if a file with that name already exists it
   is replaced (so re-cleaning updates the copy, without creating duplicates). Images whose
   name already ends with the suffix are skipped as clean copies: the summary counts them
-  and names any that still holds metadata while its original is not next to it.
+  and names any that still holds metadata a new cleaning would remove while its original is
+  not next to it (a prompt hidden in the pixels, which cleaning cannot remove, is reported
+  when the copy is made).
 - **Overwrite the original image** → rewrites the file directly, no copies. The file keeps
   its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
-  Through a file symlink, the image it points to is rewritten and the link stays; an image
-  that also has other names (hard links) is reported, because those names still lead to the
-  old file with its metadata. A `.txt` file
+  Through a file symlink, the image it points to is rewritten and the link stays (a link to a
+  file in a format the extension does not write, e.g. an AVIF, is reported as an error and
+  that file is left as it is); an image that also has other names (hard links) is reported,
+  because those names still lead to the old file with its metadata. A `.txt` file
   with the same name that holds the prompt (written by the web UI's *save_txt* option) is
   left as it is: the summary and the Image Browser button warn about it. The Image Browser's
   own index (its *EXIF keyword search* and the sorting by parameters) forgets the old
@@ -144,10 +148,10 @@ Image Browser button and, for automatic cleaning, below the image gallery).
 - The **pixels**: for PNG (16-bit colour PNG included), lossless WEBP and TIFF the rewrite
   is **lossless**; JPEG is re-encoded with its **original quality settings** (quantization
   tables and chroma subsampling), so it does not grow; lossy WEBP is re-encoded at quality
-  95. A JPEG or lossy WEBP is re-encoded at every cleaning, so cleaning the same file again
-  (e.g. the overwrite mode run twice on a folder) adds a little loss each time. Automatic
-  cleaning does not re-encode a JPEG or WEBP at all when the web UI already wrote it without
-  any metadata (the usual case with the checkbox on): the file stays exactly as saved. GIF
+  95. A JPEG or WEBP that already holds nothing but the image is not re-encoded when it is
+  cleaned in place, so cleaning it again (e.g. the overwrite mode run twice on a folder) adds
+  no loss, and automatic cleaning leaves a JPEG or WEBP the web UI wrote without any metadata
+  (the usual case with the checkbox on) exactly as saved. GIF
   animations without transparency keep their colours; a GIF with transparency may
   shift slightly in colour (the GIF encoder reduces its colours again).
 - The **orientation** of photos (e.g. from a phone): the EXIF orientation is removed with
@@ -227,10 +231,11 @@ Result: `txt2img · img2img · Extras · Metadata Removal · PNG Info · …`
 After cleaning, drag the image into the **PNG Info** tab: no parameter should appear. The
 extension also runs an automatic check and reports in the summary (and below the Image
 Browser button) any files where metadata might have remained, including a prompt hidden in
-the pixels. *Batch from Directory* also lists the images it cannot clean (AVIF, JXL, HEIF)
-and any folder it could not read. In overwrite mode, the summary and the Image Browser
-button also list the `.txt` files next to the images that still hold the prompt, and the
-images whose other names (hard links) still lead to the old file.
+the pixels. *Batch from Directory* also lists the images it cannot clean (AVIF, JXL, HEIF),
+the videos (only automatic cleaning cleans them) and any folder it could not read. In
+overwrite mode, the summary and the Image Browser button also list the `.txt` files next to
+the images that still hold the prompt, and the images whose other names (hard links) still
+lead to the old file.
 
 ## Security and robustness
 

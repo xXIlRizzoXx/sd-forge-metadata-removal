@@ -113,10 +113,11 @@ versioning follows [SemVer](https://semver.org/).
   `\..\x`, `/x`, `:x`) now falls back to `_clean`: the copies were written into another
   folder, even outside the images root, all onto the same file.
 - **Copy mode**: images whose name ends with the copy suffix, skipped as clean copies, are
-  now counted in the summary, and one that still holds metadata while its original is not
-  next to it is named (it was never mentioned); a folder holding only such images no longer
-  says "No supported images found". Pointing *Batch from Directory* at the dedicated folder
-  (or a folder inside it) now explains why nothing is cleaned there.
+  now counted in the summary, and one that still holds metadata a new cleaning would remove
+  while its original is not next to it is named (it was never mentioned); a folder holding
+  only such images no longer says "No supported images found". Pointing *Batch from
+  Directory* at the dedicated folder (or a folder inside it) now explains why nothing is
+  cleaned there.
 - A **dedicated folder name** Windows cannot create (e.g. `AI:clean`, `clean?`, `NUL`) now
   falls back to `Metadata Removal`, and a space left before a trailing `/` is dropped: every
   *Batch from Directory* file and Image Browser click failed, and each upload went to a new
@@ -226,6 +227,30 @@ versioning follows [SemVer](https://semver.org/).
 - **Batch from Directory** with *Include subfolders*: a directory symlink whose target is
   missing (a removed folder, a drive that is not connected) is listed with the folders that
   could not be scanned: it was dropped without a word under an "errors: 0" summary.
+- **Batch from Directory** on **macOS** (whose usual volume ignores letter case): the dedicated
+  folder is skipped also when the images root, the scanned folder or the folder name in
+  Settings is typed in another letter case than on disk. Every run copied the earlier copies
+  again, one folder level deeper each time, and the dedicated folder itself was cleaned instead
+  of being refused.
+- **Batch from Directory** also lists the **videos** it finds (`.mp4`, `.mkv`: Forge Neo's Wan
+  videos keep the prompt in their metadata), with a warning: it does not clean them (automatic
+  cleaning does) and skipped them without a word, under a summary that looked complete.
+- **Copy mode**: the clean copies whose original is no longer next to them are checked without
+  decoding their pixels. Each one was decoded twice on every *Batch from Directory* run before
+  its progress bar started (about 30 ms for a 1024 × 1024 PNG: minutes of waiting for a folder
+  of thousands).
+- **Copy mode**: such a copy whose only leftover is a prompt hidden in its pixels is no longer
+  listed with the advice to rename it to clean it: a new cleaning keeps the pixels, so the
+  advice could never work (the prompt is reported when the copy is made).
+- **Overwrite mode** (*Batch from Directory*, the Image Browser button): a **JPEG** or **WEBP**
+  that already holds nothing but the image (e.g. cleaned by an earlier run) is left as it is:
+  it was encoded again on every run or click, losing a little more detail each time with
+  nothing left to remove. Automatic cleaning now also leaves as it is a CMYK JPEG, a WEBP with
+  transparency and an animated WEBP written without any metadata.
+- **Overwrite mode** through a **file symlink** to a file in a format the extension does not
+  write (e.g. an AVIF, HEIC, JXL or TGA file behind a `.png` link): that file is reported as an
+  error and left as it is. It was rewritten as a PNG under its own name (an AVIF holding PNG
+  data), under a report saying all was done.
 
 ## [1.0.0] — 2026-06-25
 
