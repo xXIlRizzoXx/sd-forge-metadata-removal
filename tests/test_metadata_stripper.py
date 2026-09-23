@@ -24,6 +24,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import tracemalloc
 import types
 import unittest
 import zlib
@@ -597,6 +598,32 @@ class CoreCleaning(Base):
                 self.assertEqual(out.mode, "RGBA", dst)
                 self.assertTrue(out.tobytes() == img.tobytes(), dst)
 
+    def test_colour_key_of_a_low_depth_grey_png_is_kept(self):
+        # Optimized icons are often 1-, 2- or 4-bit greyscale PNG files with a colour key. Pillow
+        # holds their pixels as 8-bit values but keeps the key as stored: copied as it was, it
+        # matched no pixel any more (the transparent areas became opaque), and Pillow 12 wrote
+        # the key 255 into a 1-bit file, out of that bit depth's range.
+        for depth, key, other in ((1, 1, 0), (1, 0, 1), (2, 3, 1), (2, 1, 2), (4, 15, 3), (4, 5, 9)):
+            bits = "".join(format(v, f"0{depth}b") for v in [key] * 4 + [other] * 4)
+            row = b"\x00" + int(bits, 2).to_bytes(depth, "big")  # filter 0, 8 packed samples
+            src = self.path("in", f"icon-{depth}-{key}.png")
+            with open(src, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 2, depth, 0, 0, 0, 0))
+                         + png_chunk(b"tRNS", struct.pack(">H", key))
+                         + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B)
+                         + png_chunk(b"IDAT", zlib.compress(row * 2)) + png_chunk(b"IEND", b""))
+            for dst in (self.path("out", os.path.basename(src)), src):  # a copy, then in place
+                with self.subTest(dst=dst):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    chunks = dict(png_chunks(dst))
+                    out_depth, (out_key,) = chunks[b"IHDR"][8], struct.unpack(">H", chunks[b"tRNS"])
+                    top = (1 << out_depth) - 1
+                    self.assertLessEqual(out_key, top, "colour key out of the bit depth's range")
+                    with Image.open(dst) as out:  # Pillow reads mode "1" as 0/255, "L" as it is
+                        keyed = [out.getpixel((x, y)) == out_key * (255 // top) for y in range(2) for x in range(8)]
+                    self.assertEqual(keyed, ([True] * 4 + [False] * 4) * 2, "the colour key marks other pixels")
+
     def test_16bit_colour_png_keeps_its_16_bits(self):
         # Pillow holds 16-bit RGB, RGBA and grey+alpha only with 8 bits per sample: the low
         # byte of every sample was lost, although the PNG rewrite is documented as lossless.
@@ -621,6 +648,30 @@ class CoreCleaning(Base):
                 self.assertEqual([d for k, d in chunks if k == b"tRNS"], [key] if key else [], dst)
                 with Image.open(dst) as out:
                     out.load()
+
+    def test_16bit_colour_png_with_an_orientation_keeps_its_samples_as_stored(self):
+        # Pillow cannot turn 16-bit colour pixels losslessly: such a file keeps every sample bit
+        # for bit and loses its orientation tag with the rest, so it displays as stored (the docs
+        # name this exception, see PublicTexts).
+        rows = png16_rows(6, 3, 6, 0, random.Random(5))
+        ihdr = struct.pack(">IIBBBBB", 6, 3, 16, 2, 0, 0, 0)
+        exif = Image.Exif()
+        exif[0x0112], exif[0x010E] = 6, SECRET
+        src = self.path("in", "deep-o6.png")
+        with open(src, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"eXIf", exif.tobytes()[6:])
+                     + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+        with Image.open(src) as im:
+            self.assertEqual(im.getexif().get(0x0112), 6)
+        for dst in (self.path("out", "deep-o6.png"), src):  # a copy, then in place
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            chunks = png_chunks(dst)
+            self.assertEqual([k for k, _ in chunks], [b"IHDR", b"IDAT", b"IEND"], dst)
+            self.assertEqual(chunks[0], (b"IHDR", ihdr), dst)  # 16 bits, stored size
+            self.assertTrue(zlib.decompress(chunks[1][1]) == rows, dst)
+            with Image.open(dst) as out:
+                self.assertNotIn(0x0112, out.getexif(), dst)
 
     def test_png_with_huge_compressed_text_is_cleaned(self):
         # Pillow refuses a compressed text chunk larger than 1 MiB once inflated (e.g. a big
@@ -656,6 +707,28 @@ class CoreCleaning(Base):
                 self.assertEqual([k for k, _ in png_chunks(dst) if k in (b"tEXt", b"zTXt", b"iTXt")], [], name)
                 self.assertTrue(pages(dst) == [("RGBA", f.size, f.tobytes()) for f in frames], name)
 
+    def test_png_chunk_longer_than_the_file_is_not_read_into_memory(self):
+        # The check for huge text chunks read as many bytes as a chunk header declares: a crafted
+        # PNG of about 100 bytes whose zTXt claims 4 GiB made it reserve 4 GiB of memory (or fail
+        # with an empty MemoryError on a machine short of it). Here the claim is 64 MiB.
+        good = io.BytesIO()
+        gradient().save(good, format="PNG")
+        src = self.path("in", "crafted.png")
+        with open(src, "wb") as fh:  # signature + IHDR, then a zTXt that says it is 64 MiB long
+            fh.write(good.getvalue()[:33] + struct.pack(">I", 64 * 1024 * 1024) + b"zTXt"
+                     + b"workflow\x00\x00" + zlib.compress(SECRET_B)[:40])
+        tracemalloc.start()
+        try:
+            self.assertIsNone(self.mr._png_without_huge_text(src))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 8 * 1024 * 1024)
+        dst = self.path("out", "crafted.png")
+        with self.assertRaises(OSError):  # the file cannot be read (Pillow: truncated), no MemoryError
+            self.mr.strip_file(src, dst)
+        self.assertEqual(os.listdir(os.path.dirname(dst)), [])
+
     def test_mislabeled_file_keeps_its_real_format(self):
         # The output format followed the name, not the content: a transparent PNG saved as .jpg
         # (e.g. a download) became an opaque JPEG showing the hidden colours, an animation
@@ -684,6 +757,38 @@ class CoreCleaning(Base):
                     with Image.open(dst) as out:
                         self.assertEqual(out.format, fmt)
                     self.assertTrue(pages(dst, "RGBA") == expected, f"{dst}: pixels, frames or transparency changed")
+
+    def test_mislabeled_file_in_a_format_not_written_here_keeps_alpha_and_frames(self):
+        # A file in a format the extension does not write (e.g. an AVIF, HEIC, ICO or TGA image
+        # saved as .jpg) followed its name: a transparent one became an opaque JPEG, an animation
+        # kept one frame. Such a file becomes a PNG under the same name; an opaque one still
+        # follows its name.
+        sticker = Image.new("RGBA", (16, 16), (3, 0, 4, 0))
+        sticker.paste((200, 10, 10, 255), (4, 4, 12, 12))
+        cases = [("sticker.jpg", "TGA", [sticker], {"id_section": SECRET_B}, "PNG"),
+                 ("icon.jpeg", "ICO", [sticker], {}, "PNG"),
+                 ("photo.jpg", "TGA", [noise()], {"id_section": SECRET_B}, "JPEG")]
+        Image.init()
+        if "AVIF" in Image.SAVE:  # Pillow 12 (Forge Neo)
+            frames = [sticker, sticker.copy()]
+            frames[1].paste((10, 10, 200, 255), (0, 0, 6, 6))
+            cases.append(("anim.jpg", "AVIF", frames, {"exif": exif_bytes(), "duration": 100}, "PNG"))
+            cases.append(("clip.bmp", "AVIF", [noise(seed=1), noise(seed=2)], {"exif": exif_bytes()}, "PNG"))
+        for name, fmt, imgs, kwargs, out_fmt in cases:
+            src = self.path("in", name)
+            if len(imgs) > 1:
+                kwargs = dict(kwargs, save_all=True, append_images=imgs[1:])
+            imgs[0].save(src, format=fmt, **kwargs)
+            expected = pages(src, "RGBA")
+            self.assertEqual(len(expected), len(imgs))
+            for dst in (self.path("out", name), src):  # a copy, then in place (overwrite mode)
+                with self.subTest(dst):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    with Image.open(dst) as out:
+                        self.assertEqual(out.format, out_fmt)
+                    if out_fmt == "PNG":
+                        self.assertTrue(pages(dst, "RGBA") == expected, f"{dst}: pixels, frames or transparency changed")
 
     def test_in_place_rewrite_keeps_no_temp_files(self):
         src = self.path("in", "a.png")
@@ -2020,6 +2125,59 @@ class BatchFromDirectory(Base):
                 self.assertNotIn("#3b82f6", report)  # not the all-good colour
                 self.assertIn(SECRET_B, raw(os.path.join(folder, "sub", "c.png")))
 
+    def test_a_link_that_cannot_be_listed_does_not_hide_its_real_folder(self):
+        # A Windows user profile holds links that refuse to be listed while the folders they
+        # point to can be ("Application Data" -> AppData\Roaming; on Italian Windows "Documenti"
+        # -> Documents). Such a link counted its folder as scanned before it failed: the real
+        # folder was then skipped and its images kept the prompt.
+        prof = os.path.join(self.tmp, "prof")
+        images = (self.path("prof", "AppData", "Roaming", "a.png"), self.path("prof", "Documents", "b.png"))
+        for p in images:
+            gradient().save(p, pnginfo=png_info(parameters=SECRET))
+        links = (dir_link(self, os.path.join(prof, "AppData", "Roaming"), os.path.join(prof, "Application Data")),
+                 dir_link(self, os.path.join(prof, "Documents"), os.path.join(prof, "Documenti")))
+        out = os.path.join(self.root, "Metadata Removal")
+        for mode, cleaned in ((self.mr.MODE_FOLDER, [os.path.join(out, os.path.relpath(p, prof)) for p in images]),
+                              (self.mr.MODE_OVERWRITE, images)):
+            with self.subTest(mode=mode):
+                self.opts.mr_output_mode = mode
+                with self.blocked(*links):
+                    report = self.mr.clean_directory(prof, True)
+                self.assertIn("cleaned: 2", report)
+                self.assertNotIn("could not be scanned", report)  # the folders behind them were scanned
+                for p in cleaned:
+                    self.assertNoSecret(p)
+        report = self.mr.clean_directory(prof, True)  # links that can be listed: each folder once
+        self.assertIn("Images found: 2 —", report)
+
+    def test_a_link_that_leads_nowhere_is_reported(self):
+        # os.walk puts a directory symlink whose target is missing (a removed folder, a drive
+        # that is not connected) among the files: it was dropped without a word under a blue
+        # "errors: 0", although the summary lists the folders it cannot read.
+        folder = self.make_folder()
+        gone = os.path.dirname(self.path("gone", "x"))
+        dir_link(self, gone, os.path.join(folder, "gone-link"), kind="symlink")
+        os.rmdir(gone)
+        offline = os.path.join(folder, "offline-link")
+        try:
+            os.symlink(os.path.join(self.tmp, "not-connected", "photos"), offline, target_is_directory=True)
+        except OSError as e:
+            self.skipTest(f"cannot make a symlink here: {e}")
+        self.addCleanup(remove_link, offline)
+        if os.name == "nt":  # a link to a missing FILE is no folder: Windows tells them apart
+            os.symlink(os.path.join(self.tmp, "lost.png"), os.path.join(folder, "lost.png"))
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_OVERWRITE):
+            with self.subTest(mode=mode):
+                self.opts.mr_output_mode = mode
+                report = self.mr.clean_directory(folder, True)
+                self.assertIn("cleaned: 3", report)
+                self.assertIn("could not be scanned", report)
+                self.assertIn("gone-link", report)
+                self.assertIn("offline-link", report)
+                self.assertNotIn("lost.png", report)
+                self.assertNotIn("#3b82f6", report)  # not the all-good colour
+        self.assertNotIn("offline-link", self.mr.clean_directory(folder, False))  # no subfolders: not entered
+
     def test_input_folder_that_cannot_be_read_gives_the_same_error_with_subfolders(self):
         folder = self.make_folder()
         with self.blocked(folder):
@@ -2807,6 +2965,22 @@ class PublicTexts(Base):
             text = " ".join(text.split())
             self.assertTrue("log.csv" in text and limit in text, name)
         self.assertTrue("log.csv" in accordion, "accordion text")
+
+    def test_orientation_docs_name_the_16bit_png_exception(self):
+        # The docs said without exception that the EXIF orientation is applied to the pixels: a
+        # 16-bit colour PNG is kept bit for bit instead and displays as stored (see
+        # test_16bit_colour_png_with_an_orientation_keeps_its_samples_as_stored).
+        applied = re.compile(r"orientation.*applied to the pixels", re.I | re.S)
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        found = 0
+        for name, text in texts:
+            for block in text_blocks(text):
+                if applied.search(block):
+                    found += 1
+                    self.assertTrue("16-bit colour PNG" in " ".join(block.split()), f"{name}: {' '.join(block.split())[:100]}")
+        self.assertEqual(found, 3)
 
 
 if __name__ == "__main__":

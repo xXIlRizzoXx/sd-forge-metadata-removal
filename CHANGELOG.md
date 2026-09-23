@@ -43,7 +43,9 @@ versioning follows [SemVer](https://semver.org/).
   only the first page was kept, converted to RGBA, and 16-bit pages turned white.
 - **Photos with an EXIF orientation** (e.g. from a phone, also JPEGs with a second MPF
   image) stay upright: the orientation tag is removed with the rest of the metadata, so
-  it is now applied to the pixels (the cleaned image displayed sideways or upside down).
+  it is now applied to the pixels (the cleaned image displayed sideways or upside down). A
+  16-bit colour PNG is kept bit for bit instead: its tag is removed but its pixels are not
+  turned, so it displays as it is stored.
 - **Transparency** stored as a PNG colour key (common for optimized logos and icons) and
   the alpha channel of 32-bit BMP files are kept (the transparent areas became opaque).
 - **16-bit colour PNG** files (RGB, RGBA, grey + alpha) keep their 16 bits per sample:
@@ -203,6 +205,27 @@ versioning follows [SemVer](https://semver.org/).
   opaque pixels of that same colour (e.g. a black outline) no longer become transparent in
   the cleaned copy. AUTOMATIC1111 hands the image over without its transparency, so that copy
   has an opaque background.
+- **Transparency** of 1-, 2- and 4-bit greyscale PNG files with a colour key (optimized
+  icons) is kept: the key was copied unscaled into the rewritten 8-bit file, so it matched no
+  pixel and the transparent areas became opaque, and on Forge Neo a 1-bit file got a key out
+  of its range.
+- A crafted or damaged **PNG whose text chunk claims to be huge** (e.g. 4 GiB in a file of
+  about 100 bytes) no longer makes the extension reserve that much memory before failing
+  (or fail with an empty error message on a machine short of memory): it is refused as an
+  unreadable file, as before the check for large compressed text.
+- A file in a **format the extension does not write** under the name of one it does (e.g. a
+  transparent or animated AVIF, HEIC, ICO or TGA image saved as `.jpg`) is rewritten as a
+  PNG under the same name when the format of its name would lose its transparency or its
+  frames: it became an opaque JPEG with only the first frame. An opaque one still follows
+  its name.
+- **Batch from Directory** with *Include subfolders*: a link that cannot be listed (e.g. the
+  *Application Data* junction of a Windows user profile, which points to `AppData\Roaming`)
+  no longer hides the folder it points to. That folder was skipped without a word and its
+  images kept the prompt, while the summary blamed only the link; now it is scanned, and
+  such a link is not listed as unreadable.
+- **Batch from Directory** with *Include subfolders*: a directory symlink whose target is
+  missing (a removed folder, a drive that is not connected) is listed with the folders that
+  could not be scanned: it was dropped without a word under an "errors: 0" summary.
 
 ## [1.0.0] — 2026-06-25
 

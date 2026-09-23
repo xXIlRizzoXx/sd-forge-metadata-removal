@@ -89,11 +89,14 @@ What is kept:
     one the web UI wrote without any metadata); GIF animations without
     transparency keep their colours (GIFs with transparency may shift slightly).
   - The orientation of photos: the EXIF Orientation is removed with the rest, so
-    it is applied to the pixels.
+    it is applied to the pixels (not in a 16-bit colour PNG, kept bit for bit: it
+    displays as it is stored).
   - Every frame of an animation (with its timings and loop) and every page of a
     multi-page TIFF (the PNG Info button: the first frame, see 4).
-  - The real format of a file whose name says otherwise (e.g. a PNG named .jpg), and on
-    Linux/macOS the permissions of a file that is rewritten.
+  - The real format of a file whose name says otherwise (e.g. a PNG named .jpg; one in a
+    format not written here, e.g. an AVIF or ICO named .jpg, follows its name, or becomes a
+    PNG where that would lose its transparency or frames), and on Linux/macOS the
+    permissions of a file that is rewritten.
 
 Dependencies: only Pillow, already included in Forge. No extra install (videos
 use the ffmpeg the web UI itself needs to write them).
@@ -354,6 +357,18 @@ def _png16_colour(path: str):
     return w, h, ctype, interlace
 
 
+def _png_grey_depth(path: str) -> int:
+    """Bit depth of a greyscale PNG without alpha (colour type 0), else 0."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(26)
+    except OSError:
+        return 0
+    if len(head) < 26 or head[:8] != _PNG_SIGNATURE or head[12:16] != b"IHDR" or head[25] != 0:
+        return 0
+    return head[24]
+
+
 def _text_too_big(kind: bytes, body: bytes, limit: int) -> bool:
     """True if Pillow refuses to read this zTXt / iTXt chunk: compressed text that inflates
     beyond limit (Pillow's own test; nothing beyond limit is ever inflated)."""
@@ -385,13 +400,16 @@ def _png_without_huge_text(path: str):
         with open(path, "rb") as fh:
             if fh.read(8) != _PNG_SIGNATURE:
                 return None
-            pos = 8
+            size, pos = os.fstat(fh.fileno()).st_size, 8
             while True:
                 head = fh.read(8)
                 if len(head) < 8:
                     break
                 length, kind = struct.unpack(">I4s", head)
-                if kind in (b"zTXt", b"iTXt") and _text_too_big(kind, fh.read(length), limit):
+                # Never more than the file holds: read(n) reserves n bytes first, and a crafted
+                # header can declare 4 GiB.
+                body = min(length, max(0, size - pos - 8))
+                if kind in (b"zTXt", b"iTXt") and _text_too_big(kind, fh.read(body), limit):
                     drop.append((pos, pos + 12 + length))
                 elif kind == b"IEND":
                     break
@@ -564,9 +582,9 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> None:
     never leaves a corrupted file in place of the original.
     Animated images (GIF/WEBP/APNG) keep all frames, timings and the loop;
     for PNG the rewrite is lossless. A multi-page TIFF keeps every page. The file keeps
-    its real format, also when its name says otherwise (e.g. a PNG named .jpg). A file
-    rewritten in place keeps its dates. ext: the extension dst_path stands for, when it is a
-    temporary name (default: its own).
+    its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
+    not written here see `kind` below). A file rewritten in place keeps its dates. ext: the
+    extension dst_path stands for, when it is a temporary name (default: its own).
     """
     ext = (ext or os.path.splitext(dst_path)[1]).lower()
     try:  # the same file (in place, or through a link): its dates are given back (_keep_file_dates)
@@ -580,8 +598,14 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> None:
         im.load()
         src_format = im.format
         # Written in its real format: converting a mislabeled file by its name would drop
-        # its transparency or animation. Other formats (e.g. AVIF) follow the name.
-        kind = _FORMAT_EXT.get(src_format, ext)
+        # its transparency or animation. A format not written here (e.g. an AVIF, HEIC or ICO
+        # named .jpg) follows the name, or becomes a PNG where that format would drop them.
+        kind = _FORMAT_EXT.get(src_format)
+        if kind is None:
+            see_through = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
+            animated = getattr(im, "n_frames", 1) > 1
+            kind = ".png" if ((see_through and ext in (".jpg", ".jpeg"))
+                              or (animated and ext in (".jpg", ".jpeg", ".bmp"))) else ext
         # A JPEG keeps its own quantization tables and subsampling (no bigger file, no
         # added loss from a different quality).
         qtables = getattr(im, "quantization", None) if src_format in ("JPEG", "MPO") else None
@@ -596,6 +620,13 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> None:
             frames, durations = _clean_frames(im, keep_mode=kind in (".tiff", ".tif"))
         else:
             clean = _build_clean_static(im)
+            key = clean.info.get("transparency")
+            depth = _png_grey_depth(src_path) if src_format == "PNG" and isinstance(key, int) else 0
+            if depth in (1, 2, 4):
+                # Pillow holds 1/2/4-bit grey as 8-bit values (0/255 in mode "1") but keeps the
+                # colour key as stored: scaled like the pixels, it still marks the same ones.
+                top = (1 << depth) - 1
+                clean.info["transparency"] = (key & top) * (1 if clean.mode == "1" else 255 // top)
             turn = _orientation_turn(im)
             if turn is not None:
                 clean = clean.transpose(turn)
@@ -1380,29 +1411,43 @@ def _is_within(canon_path: str, canon_folder: str) -> bool:
     return (canon_path.rstrip(os.sep) + os.sep).startswith(canon_folder.rstrip(os.sep) + os.sep)
 
 
+def _dangling_folder_link(path: str) -> bool:
+    """True for a symlink whose target is missing (a removed folder, a drive that is not
+    connected): os.walk lists it among the files. On Windows a link to a missing file is not
+    one (the link itself says whether it is a folder); elsewhere every such link counts."""
+    try:
+        if not os.path.islink(path) or os.path.exists(path):
+            return False
+        attrs = getattr(os.lstat(path), "st_file_attributes", None)  # Windows only
+    except OSError:
+        return False
+    return attrs is None or bool(attrs & 0x10)  # FILE_ATTRIBUTE_DIRECTORY
+
+
 def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_dir=None,
                           skipped=None, unreadable=None, copies=None):
     """List the supported images. Skip files with the suffix (copy mode; they are added to
     `copies`) and files inside skip_dir (the output folder, in dedicated-folder mode).
 
     Folders are compared by their resolved path: skip_dir is skipped however it is reached,
-    and a subfolder reached through a junction or a symlink is listed once (a folder already
-    listed, or a link back to a parent, is not listed again). Images in a format that cannot be
-    cleaned are added to `skipped`; subfolders that cannot be listed (or that are a link to a
-    whole drive) to `unreadable`, as (path, reason). An input folder that cannot be listed
-    raises, as without subfolders."""
+    and the images of a subfolder reached through a junction or a symlink are listed once
+    (also when one of its links cannot be listed; a link back to a parent is not followed).
+    Images in a format that cannot be cleaned are added to `skipped`; subfolders that cannot
+    be listed (or that are a link to a whole drive, or a link that leads nowhere) to
+    `unreadable`, as (path, reason). An input folder that cannot be listed raises, as without
+    subfolders."""
     found = []
     skip_c = _canon(skip_dir) if skip_dir else None
     top_c = _canon(folder)
     if skip_c and _is_within(top_c, skip_c):
         return found
-    seen = {top_c}
+    seen = {top_c}  # resolved paths of the folders listed so far
+    pending = {}  # subfolder path -> its resolved path, until os.walk lists it
+    failed = []
     listed = False
 
     def not_listed(path, reason):
-        _log(f"Batch from Directory: folder not scanned: {path} ({reason})")
-        if unreadable is not None:
-            unreadable.append((path, reason))
+        failed.append((path, reason))  # reported at the end (see below)
 
     def walk_error(err):
         if not listed:
@@ -1412,6 +1457,12 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
     walker = (os.walk(folder, onerror=walk_error, followlinks=True) if recursive
               else [(folder, [], os.listdir(folder))])
     for root, dirs, fnames in walker:
+        root_c = pending.pop(root, None)  # None: the input folder
+        if root_c is not None:
+            if root_c in seen:  # reached again through a second link: listed already
+                dirs[:] = []
+                continue
+            seen.add(root_c)
         listed = True
         keep = []
         for d in dirs:
@@ -1426,13 +1477,17 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
             if os.path.dirname(sub_c) == sub_c:
                 not_listed(sub, "a link to a whole drive")
                 continue
-            seen.add(sub_c)
+            # Seen only once listed: a link that cannot be listed (e.g. the "Application Data"
+            # junction of a Windows profile) must not hide the folder it points to.
+            pending[sub] = sub_c
             keep.append(d)
         dirs[:] = keep
         for fn in fnames:
             full = os.path.join(root, fn)
             if not (os.path.isfile(full) and _is_supported(full)):
-                if (skipped is not None and os.path.splitext(fn)[1].lower() in _UNCLEANABLE_EXTS
+                if recursive and _dangling_folder_link(full):
+                    not_listed(full, "the link leads nowhere (missing target or disconnected drive)")
+                elif (skipped is not None and os.path.splitext(fn)[1].lower() in _UNCLEANABLE_EXTS
                         and os.path.isfile(full)):
                     skipped.append(full)
                 continue
@@ -1441,6 +1496,12 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
                     copies.append(full)
                 continue  # avoid re-cleaning (and re-suffixing) copies already created
             found.append(full)
+    for path, reason in failed:
+        if pending.get(path) in seen:
+            continue  # a link that cannot be listed, to a folder listed through another path
+        _log(f"Batch from Directory: folder not scanned: {path} ({reason})")
+        if unreadable is not None:
+            unreadable.append((path, reason))
     return found
 
 

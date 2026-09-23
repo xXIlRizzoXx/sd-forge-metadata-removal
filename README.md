@@ -151,14 +151,19 @@ Image Browser button and, for automatic cleaning, below the image gallery).
   animations without transparency keep their colours; a GIF with transparency may
   shift slightly in colour (the GIF encoder reduces its colours again).
 - The **orientation** of photos (e.g. from a phone): the EXIF orientation is removed with
-  the rest of the metadata, so it is applied to the pixels and the image stays upright.
+  the rest of the metadata, so it is applied to the pixels and the image stays upright. The
+  exception is a 16-bit colour PNG, which is kept bit for bit: its orientation tag is removed
+  too, but its pixels are not turned, so it displays as it is stored.
 - **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop (a GIF
   that plays once still plays once, an APNG's still image for viewers without animation
   support stays out of the animation); **multi-page TIFF** files keep every page and its
   bit depth (e.g. 16-bit). The PNG Info button is the exception: it saves a PNG of the
   first frame (see point 4).
 - The **real format** of each file, also when its name says otherwise (e.g. a transparent
-  PNG saved as `.jpg`): it is rewritten in its own format under the same name.
+  PNG saved as `.jpg`): it is rewritten in its own format under the same name. A file in a
+  format the extension does not write (e.g. an AVIF, HEIC or ICO image saved as `.jpg`) is
+  rewritten in the format of its name, or as a PNG under the same name when that format
+  would lose its transparency or its frames (a JPEG name, or a BMP name for an animation).
 - On **Linux/macOS**, the **file permissions** of a file that is rewritten; new files get
   the usual ones, as when the web UI saves an image.
 
