@@ -11,10 +11,12 @@ import contextlib
 import gzip
 import html
 import importlib
+import inspect
 import io
 import os
 import random
 import shutil
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -1901,6 +1903,24 @@ class UploadsAndButtons(Base):
         self.assertEqual(os.path.basename(dst), "00061-332599617.png")
         self.assertNoSecret(dst)
 
+    def test_pnginfo_button_saves_a_still_png_as_documented(self):
+        # The docs said it worked "like Single Image", keeping every frame of an animation: the
+        # web UI hands it one decoded frame (a GIF still open), and it always saves a PNG of it.
+        src = self.path("upload", "anim.gif")
+        frames = [Image.new("RGB", (16, 16), colour) for colour in ("red", "lime", "blue")]
+        frames[0].save(src, save_all=True, append_images=frames[1:], duration=100, loop=0, comment=SECRET_B)
+        with Image.open(src) as im:
+            download, _ = self.mr.pnginfo_clean(im, "anim.gif")
+        dst = download.get("value")
+        self.assertEqual(os.path.basename(dst), "anim.png")
+        with Image.open(dst) as out:
+            self.assertEqual((out.format, getattr(out, "n_frames", 1)), ("PNG", 1))
+        self.assertNoSecret(dst)
+        download, _ = self.mr.pnginfo_clean(gradient("RGBA"), "photo.jpg")  # a JPEG, as Gradio 4 hands it over
+        self.assertEqual(os.path.basename(download.get("value")), "photo.png")
+        doc = " ".join(self.mr.__doc__.split())
+        self.assertTrue("PNG of the first frame" in doc, "module docstring")
+
     def test_image_browser_button_default_mode_keeps_original(self):
         src = self.path("lib", "00016-385795048.png")
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
@@ -1909,6 +1929,162 @@ class UploadsAndButtons(Base):
         self.assertIsInstance(result, tuple)
         self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "00016-385795048.png"))
         self.assertEqual(raw(src), before)
+
+    def test_image_browser_button_says_an_unsupported_image_was_not_cleaned(self):
+        # The Image Browser also lists formats this extension does not rewrite (.avif, .svg,
+        # videos): a selected file in such a format got "Select a supported image first.", as
+        # if nothing were selected, while it kept its prompt.
+        for name in ("logo.svg", "00009-1.mp4", "PHOTO.SVG"):
+            src = self.path("lib", name)
+            with open(src, "wb") as fh:
+                fh.write(b"never decoded " + SECRET_B)
+            box, status = self.mr.ib_delete_metadata(src)
+            self.assertEqual(box, {"__type__": "update"}, name)  # the box keeps what the Image Browser read
+            self.assertNotIn("Select", status)
+            self.assertIn("NOT cleaned", status)
+            self.assertIn(f"<code>{os.path.splitext(name)[1]}</code>", status)
+            self.assertEqual(raw(src), b"never decoded " + SECRET_B)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal")))
+        # The format is named escaped (it comes from a file name).
+        odd = self.path("lib", "x.a&b")
+        with open(odd, "wb") as fh:
+            fh.write(b"never decoded")
+        self.assertIn("<code>.a&amp;b</code>", self.mr.ib_delete_metadata(odd)[1])
+        # Nothing selected, or a file that is gone: still asked to select an image.
+        for selected in ("", None, self.path("lib", "gone.png")):
+            box, status = self.mr.ib_delete_metadata(selected)
+            self.assertEqual(box, {"__type__": "update"})
+            self.assertIn("Select a supported image first.", status)
+
+    def image_browser_tab(self):
+        """The components the Image Browser creates for one of its tabs, in its order, handed to
+        the extension's after_component hook: (Delete metadata button, its status, Generation
+        Info, File Name)."""
+        gr = forge_stubs.gradio
+        self.mr._on_after_component(gr.Button("Delete", elem_id="t_image_browser_del_img_btn"))
+        info = gr.Textbox(label="Generation Info")
+        self.mr._on_after_component(info)
+        name = gr.Textbox(label="File Name")
+        self.mr._on_after_component(name)
+        entry = self.mr._IB["pending"]["t"]
+        return entry["button"], entry["status"], info, name
+
+    def test_image_browser_message_belongs_to_the_image_it_names(self):
+        # Overwrite mode said only "Metadata removed (original overwritten)." and the message
+        # stayed under every image selected afterwards, which had not been cleaned.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        src = self.path("lib", "a&b.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        box, status = self.mr.ib_delete_metadata(src)
+        self.assertEqual(box, "")
+        self.assertIn("<code>a&amp;b.png</code>", status)
+        button, status_html, info, name = self.image_browser_tab()
+        cleared = [ev for ev in name.events if ev.kind == "change"]
+        self.assertEqual(len(cleared), 1)
+        self.assertEqual(cleared[0].calls[0]["outputs"], [status_html])
+        self.assertEqual(cleared[0].calls[0]["fn"](), "")  # another image selected: no old message
+        # A result arriving after another image was selected does not replace that image's info.
+        chain = button.events[0].calls
+        self.assertEqual(chain[0]["outputs"], [status_html])
+        state = chain[1]["outputs"][0]
+        self.assertEqual(chain[1]["inputs"], [name])
+        self.assertEqual(chain[1]["outputs"], [state, status_html])
+        self.assertEqual(chain[2]["inputs"], [name, state])
+        self.assertEqual(chain[2]["outputs"], [info])
+        other = self.path("lib", "other.png")
+        gradient().save(other, pnginfo=png_info(parameters=SECRET))
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        result, status = chain[1]["fn"](src)
+        self.assertIn("Done.", status)
+        self.assertEqual(chain[2]["fn"](other, result), {"__type__": "update"})
+        self.assertEqual(chain[2]["fn"](src, result), "")
+        self.assertEqual(chain[2]["fn"](src, None), {"__type__": "update"})
+
+    def test_pnginfo_message_and_download_go_when_another_image_is_loaded(self):
+        image = forge_stubs.gradio.Image(elem_id="pnginfo_image")
+        self.mr._on_after_component(image)
+        click = next(c for c in forge_stubs.COMPONENTS if c.elem_id == "metadata_removal_pnginfo_btn").events[0]
+        download, status_html = click.calls[0]["outputs"]
+        cleared = [ev for ev in image.events if ev.kind == "change"]
+        self.assertEqual(len(cleared), 1)
+        self.assertEqual(cleared[0].calls[0]["outputs"], [download, status_html])
+        hidden, message = cleared[0].calls[0]["fn"]()
+        self.assertEqual((hidden.get("visible"), message), (False, ""))
+
+    def fake_image_browser(self, indexed):
+        """A loaded images-browser script as the extension finds it: its in-memory index of the
+        parameters of every image it listed (exif_cache, aes_cache) and its database
+        (wib_db.transaction(), table exif_data), filled with `indexed` {path: parameters}."""
+        db_file = os.path.join(self.tmp, "wib.sqlite3")
+
+        @contextlib.contextmanager
+        def transaction():
+            conn = sqlite3.connect(db_file)
+            try:
+                conn.isolation_level = None
+                cursor = conn.cursor()
+                cursor.execute("BEGIN")
+                yield cursor
+                cursor.execute("COMMIT")
+            finally:
+                conn.close()
+
+        with transaction() as cursor:
+            cursor.execute("CREATE TABLE exif_data (file TEXT, key TEXT, value TEXT, PRIMARY KEY (file, key))")
+            for path, text in indexed.items():
+                cursor.executemany("INSERT INTO exif_data VALUES (?, ?, ?)",
+                                   [(path, "prompt", text), (path, "aesthetic_score", "6.5")])
+        browser = types.SimpleNamespace(exif_cache=dict(indexed), aes_cache={p: "6.5" for p in indexed},
+                                        wib_db=types.SimpleNamespace(transaction=transaction))
+        forge_stubs.script_loading.loaded_scripts["extensions/images-browser/scripts/image_browser.py"] = browser
+
+        def rows():
+            with transaction() as cursor:
+                return sorted(cursor.execute("SELECT file, key FROM exif_data").fetchall())
+        return browser, rows
+
+    def test_image_browser_forgets_the_old_parameters_of_an_overwritten_image(self):
+        # The Image Browser reads the parameters of an image once and keeps them (its EXIF
+        # keyword search and sorting, its database): after an overwrite clean the image was
+        # still found by its old prompt, also after a restart.
+        a = self.path("lib", "00001-1.png")
+        b = self.path("lib", "00002-2.png")
+        same_name = self.path("other", "00001-1.png")
+        for p in (a, b, same_name):
+            gradient().save(p, pnginfo=png_info(parameters=SECRET))
+        browser, rows = self.fake_image_browser({a: SECRET, b: SECRET, same_name: SECRET})
+        self.mr.ib_delete_metadata(a)  # default mode: a clean copy, the original keeps its prompt
+        self.assertEqual(browser.exif_cache[a], SECRET)
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        self.assertIn("Done.", self.mr.ib_delete_metadata(a)[1])
+        self.assertEqual((browser.exif_cache[a], browser.aes_cache[a]), ("0", "0"))
+        self.assertEqual(rows(), sorted((p, k) for p in (b, same_name) for k in ("prompt", "aesthetic_score")))
+        self.assertEqual((browser.exif_cache[b], browser.exif_cache[same_name]), (SECRET, SECRET))
+        # Batch from Directory, also when the Image Browser lists the folder under another spelling.
+        listed = os.path.join(os.path.dirname(b).upper() if os.name == "nt" else os.path.dirname(b),
+                              os.path.basename(b))
+        browser.exif_cache[listed] = browser.exif_cache.pop(b)
+        self.assertIn("cleaned: 2", self.mr.clean_directory(os.path.dirname(a), False))
+        self.assertEqual(browser.exif_cache[listed], "0")
+        self.assertEqual(browser.exif_cache[same_name], SECRET)  # not cleaned: its index stays
+        # A prompt still hidden in the pixels: the file is not clean, its index is left as it is.
+        hidden = self.path("lib", "00003-3.png")
+        stealth(gradient("RGBA", (64, 64)), SECRET).save(hidden, pnginfo=png_info(parameters=SECRET))
+        browser.exif_cache[hidden] = SECRET
+        self.assertIn("still detected", self.mr.ib_delete_metadata(hidden)[1])
+        self.assertIn("still detected", self.mr.clean_directory(os.path.dirname(a), False))
+        self.assertEqual(browser.exif_cache[hidden], SECRET)
+        os.remove(hidden)
+        # Without the Image Browser, or with a database that cannot be written: cleaned all the same.
+        gradient().save(a, pnginfo=png_info(parameters=SECRET))
+        browser.wib_db.transaction = mock.Mock(side_effect=OSError("database is locked"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIn("Done.", self.mr.ib_delete_metadata(a)[1])
+        self.assertNoSecret(a)
+        forge_stubs.script_loading.loaded_scripts.clear()
+        gradient().save(a, pnginfo=png_info(parameters=SECRET))
+        self.assertIn("Done.", self.mr.ib_delete_metadata(a)[1])
+        self.assertNoSecret(a)
 
     def test_image_browser_info_box_is_emptied_only_when_the_original_is_clean(self):
         # The box shows what the Image Browser read from the selected file (the EXIF of a JPEG
@@ -2182,9 +2358,69 @@ class Settings(Base):
         self.assertEqual(self.mr.MODE_COPY, "Save a clean copy in the same folder")
         self.assertEqual(self.mr.MODE_OVERWRITE, "Overwrite the original image")
 
+    def test_module_docstring_describes_every_save_mode_and_button(self):
+        # The published source said on-disk operations either overwrite or save a copy next to
+        # the original, and listed three places: the default dedicated folder and the PNG Info
+        # button (which writes into it too) were missing.
+        doc = " ".join(self.mr.__doc__.split())
+        for text in (f'"{self.mr.MODE_FOLDER}" (default)', self.mr.MODE_COPY, self.mr.MODE_OVERWRITE,
+                     '4) A "Remove metadata" button in the PNG Info tab'):
+            self.assertTrue(text in doc, text)
+        self.assertIn("dedicated folder", " ".join(self.mr.clean_directory.__doc__.split()))
+
     def test_ui_builds(self):
         tabs = self.mr.on_ui_tabs()
         self.assertEqual(tabs[0][1], "Metadata Removal")
+
+    def tab_handlers(self):
+        """Every function the top tab wires to an event."""
+        start = len(forge_stubs.COMPONENTS)
+        tabs = self.mr.on_ui_tabs()
+        self.assertEqual(tabs[0][1], "Metadata Removal")
+        return [call["fn"] for c in forge_stubs.COMPONENTS[start:] for ev in c.events for call in ev.calls]
+
+    def test_ui_builds_on_gradio_3_and_4(self):
+        # AUTOMATIC1111 1.10 runs Gradio 3.41: gr.File(type="filepath") raised there, so the
+        # whole tab was missing, and the PNG Info button's js= argument raised too (swallowed:
+        # the button showed and did nothing).
+        for version, js_name in (("3.41.2", "_js"), ("4.40.0", "js")):
+            with self.subTest(gradio=version):
+                self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
+                handlers = self.tab_handlers()
+                self.assertIn(self.mr.clean_single, handlers)  # with its progress bar
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.mr._on_after_component(forge_stubs.gradio.Image(elem_id="pnginfo_image"))
+                self.assertEqual(err.getvalue(), "")
+                button = next(c for c in forge_stubs.COMPONENTS if c.elem_id == "metadata_removal_pnginfo_btn")
+                self.assertEqual([ev.kind for ev in button.events], ["click"])
+                self.assertIn("pnginfo_image", button.events[0].calls[0][js_name])
+        # Gradio 3 hands the uploads over as file objects (their .name is the path).
+        src = self.path("upload", "photo.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        _, _, download = self.mr.clean_single(types.SimpleNamespace(name=src))
+        self.assertNoSecret(download.get("value"))
+        _, files = self.mr.clean_batch([types.SimpleNamespace(name=src)])
+        self.assertEqual(files.get("value"), [download.get("value")])
+
+    def test_ui_on_gradio_3_without_its_queue(self):
+        # AUTOMATIC1111 --no-gradio-queue: Gradio 3 refuses to start the whole web UI when an
+        # event handler takes a gr.Progress, so the tab's handlers are wired without it there.
+        def takes_progress(fn):
+            return any(isinstance(p.default, forge_stubs.Progress) for p in inspect.signature(fn).parameters.values())
+
+        self.mr = forge_stubs.load_extension(self.root, gradio_version="3.41.2")
+        forge_stubs.CMD_OPTS.no_gradio_queue = True
+        handlers = self.tab_handlers()
+        self.assertEqual([fn for fn in handlers if takes_progress(fn)], [])
+        folder = os.path.dirname(self.path("in", "a.png"))
+        gradient().save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=SECRET))
+        clean_dir = handlers[-1]  # Batch from Directory, the last step of the last button
+        self.assertIn("cleaned: 1", clean_dir(folder, False))
+        self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "a.png"))
+        # Gradio 4 (Forge Neo) has no such check: the progress bar stays.
+        self.mr = forge_stubs.load_extension(self.root)
+        forge_stubs.CMD_OPTS.no_gradio_queue = True
+        self.assertIn(self.mr.clean_directory, self.tab_handlers())
 
 
 if __name__ == "__main__":

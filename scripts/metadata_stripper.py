@@ -17,35 +17,51 @@ What it adds:
      web UI's own ffmpeg. A file that could not be cleaned is reported below the
      image gallery (and in the console).
 
-  2) A top-level "Metadata Removal" tab (placed between «Extras» and «PNG Info»)
-     with three Extras-style sub-tabs:
-       - Single Image        → cleans a single uploaded image (download);
-       - Batch Process       → cleans several uploaded images (download);
+  2) A top-level "Metadata Removal" tab (between «Extras» and «PNG Info» once it is placed
+     there in Settings → UI Tab Order) with three Extras-style sub-tabs:
+       - Single Image        → cleans a single uploaded image (saved into the dedicated
+         folder, also downloadable);
+       - Batch Process       → cleans several uploaded images (saved into the dedicated
+         folder, also downloadable);
        - Batch from Directory → cleans every image in a folder on disk (with
          subfolders: also those reached through a junction or a symlink, each
          folder once). Images in a format it cannot clean (AVIF, JXL, HEIF) and
          folders it cannot read are listed in the summary, images that failed with
          their subfolder (all of them in the console). Disabled when the web
          UI is launched with --hide-ui-dir-config.
+     The tab works with Gradio 3 (AUTOMATIC1111) and Gradio 4 (Forge Neo); on AUTOMATIC1111
+     launched with --no-gradio-queue it has no progress bar.
 
   3) A "Delete metadata" button inside the Image Browser extension
      (AlUlkesh/stable-diffusion-webui-images-browser), next to "Delete":
-     it cleans the currently selected image.
+     it cleans the currently selected image (one in a format it cannot clean, e.g. AVIF,
+     is left as it is and the message says so). The message names the image and goes
+     when another image is selected.
 
-Overwrite or copy? For ON-DISK operations (Batch from Directory and the Image
-Browser button) the behavior is decided by a single setting in
-Settings → Metadata Removal: "overwrite the original" or "save a clean copy
-in the same folder" (with a suffix in the name), or by default the dedicated
-«Metadata Removal» folder, where cleaning the same image again keeps the identical
-copy already there instead of adding a duplicate, and two operations running at
-the same time never take the same name. An unknown value of that setting counts as
-the default. In copy mode, images whose name ends with the suffix are treated as
-clean copies (the summary counts them and names any that still holds metadata
-without its original next to it). When overwriting, a <name>.txt next to an image
-that still holds the prompt (the web UI's "save_txt" file) is reported, never deleted;
-the image keeps its modification date (and on Windows its Hidden flag), a file symlink
-has the image it points to rewritten, and an image with other names (hard links) is
-reported: those names still lead to the old file.
+  4) A "Remove metadata" button in the PNG Info tab, below the source image: it saves
+     a PNG of the first frame of the uploaded image (the web UI hands over one decoded
+     frame), under the uploaded name with the .png extension, into the dedicated folder,
+     and offers it for download. Single Image keeps the format and every frame.
+
+Where are cleaned images saved? For ON-DISK operations (Batch from Directory and the
+Image Browser button) a single setting in Settings → Metadata Removal chooses one of
+three modes (an unknown value counts as the default):
+  - "Save to the «Metadata Removal» folder (in the images root)" (default): a dedicated
+    folder next to txt2img-images, extras-images, ...; the originals stay intact.
+    Cleaning the same image again keeps the identical copy already there instead of
+    adding a duplicate, and two operations running at the same time never take the same
+    name.
+  - "Save a clean copy in the same folder": the copy has a suffix in its name. Images
+    whose name ends with the suffix are treated as clean copies (the summary counts them
+    and names any that still holds metadata without its original next to it).
+  - "Overwrite the original image": a <name>.txt next to an image that still holds the
+    prompt (the web UI's "save_txt" file) is reported, never deleted; the image keeps
+    its modification date (and on Windows its Hidden flag), a file symlink has the image
+    it points to rewritten, and an image with other names (hard links) is reported:
+    those names still lead to the old file. The Image Browser's own index of the
+    parameters (its EXIF keyword search and sorting) forgets the old ones.
+Single Image, Batch Process and the PNG Info button work on uploads: they always save
+into the dedicated folder.
 
 What is removed (everything the "PNG Info" tab could read):
   - PNG : all text chunks (parameters, prompt, workflow, Comment,
@@ -68,7 +84,7 @@ What is kept:
   - The orientation of photos: the EXIF Orientation is removed with the rest, so
     it is applied to the pixels.
   - Every frame of an animation (with its timings and loop) and every page of a
-    multi-page TIFF.
+    multi-page TIFF (the PNG Info button: the first frame, see 4).
   - The real format of a file whose name says otherwise (e.g. a PNG named .jpg), and on
     Linux/macOS the permissions of a file that is rewritten.
 
@@ -714,6 +730,37 @@ def _has_other_names(path: str) -> bool:
         return os.stat(path).st_nlink > 1
     except (OSError, AttributeError):
         return False
+
+
+def _image_browser_forget(paths) -> None:
+    """After an overwrite: make the Image Browser (images-browser extension) forget the old
+    parameters of these files. It reads the parameters of each image it lists once and keeps them,
+    in memory and in its database, for its EXIF keyword search and sorting: an image overwritten
+    clean was still found by its old prompt. Its entries for them get its own value for an image
+    without parameters, and their database rows are removed (after a restart it reads the files
+    again). Best effort: nothing happens without that extension, and it never raises."""
+    try:
+        wanted = {_canon(p) for p in paths}
+        names = {os.path.normcase(os.path.basename(p)) for p in paths}
+        loaded = getattr(sys.modules.get("modules.script_loading"), "loaded_scripts", None) or {}
+        for module in list(loaded.values()):
+            cache, db = getattr(module, "exif_cache", None), getattr(module, "wib_db", None)
+            if not isinstance(cache, dict) or not hasattr(db, "transaction"):
+                continue
+            # Its entries under any spelling of these paths (same name first: only those are resolved).
+            keys = [k for k in list(cache) if isinstance(k, str)
+                    and os.path.normcase(os.path.basename(k)) in names and _canon(k) in wanted]
+            if not keys:
+                continue
+            aes = getattr(module, "aes_cache", None)
+            for key in keys:
+                cache[key] = "0"  # assigned, not removed: a listing running meanwhile still finds the key
+                if isinstance(aes, dict) and key in aes:
+                    aes[key] = "0"
+            with db.transaction() as cursor:
+                cursor.executemany("DELETE FROM exif_data WHERE file = ?", [(k,) for k in keys])
+    except Exception as e:  # noqa: BLE001
+        _log(f"Image Browser: could not update its index of the old parameters ({e})")
 
 
 # Name shown for the section, the tab and the Settings submenu.
@@ -1415,7 +1462,8 @@ def clean_batch(file_paths, progress=gr.Progress()):
 def clean_directory(input_dir, recursive, progress=gr.Progress()):
     """Batch from Directory: clean every image in a folder on disk.
 
-    Overwrite or copy (in the same folder) depends on the Settings.
+    Where the cleaned files go (the dedicated folder, a clean copy in the same folder, or the
+    original overwritten) depends on the Settings.
     """
     # A web UI launched with --hide-ui-dir-config forbids working on the server's folders from
     # the UI (its own batch-from-directory features refuse too). Checked first, so that not even
@@ -1496,6 +1544,7 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
     ok, reused, errors, residual = 0, 0, [], []
     sidecars = []  # overwrite mode: <name>.txt files next to the images that still hold the prompt
     linked = []  # overwrite mode: images with other names (hard links) that still lead to the old file
+    rewritten = []  # overwrite mode: (image, file rewritten: the image or the file its link leads to)
     n = len(files)
     _log(f"Batch from Directory: cleaning {n} image(s) from {input_abs} (mode: {mode}, preserve structure: {preserve})")
     for i, src in enumerate(_tqdm(files, desc="[Metadata Removal] Directory", unit="img")):
@@ -1517,6 +1566,8 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                     used.add(real)
                     if shared_file:
                         linked.append(src)
+                    if mode == MODE_OVERWRITE:
+                        rewritten.append((src, dst))
                 txt = _params_txt(src) if mode == MODE_OVERWRITE else None
                 if txt:
                     sidecars.append(txt)
@@ -1532,6 +1583,10 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                 shown = src
             errors.append((shown, str(e)))
             _log(f"Batch from Directory: ERROR on {src}: {e}")
+    still = set(residual)
+    forget = [p for src, dst in rewritten if dst not in still for p in (src, dst)]
+    if forget:
+        _image_browser_forget(forget)
     progress(1.0, desc="Done")
     again = f" ({reused} already there)" if reused else ""
     _log(f"Batch from Directory: done — {ok}/{n} cleaned{again}, {len(errors)} error(s).")
@@ -1712,6 +1767,23 @@ def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(),
 # ---------------------------------------------------------------------------
 # Top tab UI (Extras-style: Single Image / Batch Process / Batch from Directory)
 # ---------------------------------------------------------------------------
+# Gradio 3 (AUTOMATIC1111 1.10) and Gradio 4 (Forge Neo) name some arguments differently.
+try:
+    _GRADIO_MAJOR = int(str(getattr(gr, "__version__", "4")).split(".")[0])
+except ValueError:
+    _GRADIO_MAJOR = 4
+_JS_ARG = "js" if _GRADIO_MAJOR >= 4 else "_js"  # the JavaScript run before an event handler
+
+
+def _ui_fn(fn):
+    """The handler to wire to a button of the tab. Gradio 3 without its queue (AUTOMATIC1111
+    launched with --no-gradio-queue) refuses to start the web UI when a handler takes a
+    gr.Progress: there the handler is wired without it (the same cleaning, no progress bar)."""
+    if _GRADIO_MAJOR < 4 and getattr(getattr(shared, "cmd_opts", None), "no_gradio_queue", False):
+        return lambda *args: fn(*args)
+    return fn
+
+
 def on_ui_tabs():
     with gr.Blocks(analytics_enabled=False) as ui_tab:
         gr.HTML(
@@ -1725,11 +1797,12 @@ def on_ui_tabs():
             with gr.TabItem("Single Image", elem_id="mr_tab_single"):
                 with gr.Row():
                     with gr.Column():
+                        # No `type`: each Gradio's default hands over the upload's path (a string on
+                        # Gradio 4, a file object with .name on Gradio 3, which refuses "filepath").
                         single_in = gr.File(
                             label="Image",
                             file_count="single",
                             file_types=_IMG_TYPES,
-                            type="filepath",
                         )
                         single_btn = gr.Button("Clean metadata", variant="primary")
                     with gr.Column():
@@ -1740,7 +1813,7 @@ def on_ui_tabs():
                     fn=lambda: ("", gr.update(visible=False), gr.update(visible=False)),
                     outputs=[single_status, single_preview, single_download],
                 ).then(
-                    fn=clean_single,
+                    fn=_ui_fn(clean_single),
                     inputs=[single_in],
                     outputs=[single_status, single_preview, single_download],
                 )
@@ -1750,7 +1823,6 @@ def on_ui_tabs():
                     label="Images (drop here or click to choose)",
                     file_count="multiple",
                     file_types=_IMG_TYPES,
-                    type="filepath",
                     height=320,
                 )
                 batch_btn = gr.Button("Clean metadata", variant="primary")
@@ -1760,7 +1832,7 @@ def on_ui_tabs():
                     fn=lambda: ("", gr.update(visible=False)),
                     outputs=[batch_status, batch_download],
                 ).then(
-                    fn=clean_batch,
+                    fn=_ui_fn(clean_batch),
                     inputs=[batch_in],
                     outputs=[batch_status, batch_download],
                 )
@@ -1782,7 +1854,7 @@ def on_ui_tabs():
                     fn=lambda: _msg("⏳ Cleaning metadata… please wait.", "info"),
                     outputs=[dir_status],
                 ).then(
-                    fn=clean_directory,
+                    fn=_ui_fn(clean_directory),
                     inputs=[dir_in, dir_recursive],
                     outputs=[dir_status],
                 )
@@ -1805,8 +1877,13 @@ def ib_delete_metadata(img_file_name):
     intact (e.g. dedicated-folder mode)."""
     try:
         path = img_file_name
-        if not path or not os.path.isfile(path) or not _is_supported(path):
+        if not path or not os.path.isfile(path):
             return gr.update(), _msg("Select a supported image first.", "warn")
+        if not _is_supported(path):
+            # The Image Browser also lists formats this extension does not rewrite (AVIF, SVG, videos).
+            ext = os.path.splitext(path)[1] or "(none)"
+            return gr.update(), _msg(f"Not a supported image format (<code>{html.escape(ext)}</code>): this "
+                                     "image was NOT cleaned, any metadata in it is still there.", "warn")
         mode, suffix = _output_settings()
         reused, linked = False, []
         if mode == MODE_FOLDER:
@@ -1820,7 +1897,7 @@ def ib_delete_metadata(img_file_name):
         _log(f"Image Browser: cleaned {os.path.basename(path)} → {os.path.basename(dst)} (mode: {mode})")
         sidecar = []
         if mode == MODE_OVERWRITE:
-            note = "Metadata removed (original overwritten)."
+            note = f"Metadata removed from <code>{html.escape(os.path.basename(path))}</code> (original overwritten)."
             txt = _params_txt(path)
             sidecar = [txt] if txt else []
         elif mode == MODE_FOLDER:
@@ -1830,6 +1907,8 @@ def ib_delete_metadata(img_file_name):
         else:
             note = f"Clean copy saved as <code>{html.escape(os.path.basename(dst))}</code>."
         residual = [dst] if _residual_metadata(dst) else []
+        if mode == MODE_OVERWRITE and not residual:
+            _image_browser_forget([path, dst])
         box = _read_geninfo(path) if mode == MODE_OVERWRITE else gr.update()
         return box, _msg("<b>Done.</b> " + note + _residual_block(residual) + _sidecar_block(sidecar)
                          + _hardlink_block(linked), "warn" if residual or sidecar or linked else "info")
@@ -1837,6 +1916,22 @@ def ib_delete_metadata(img_file_name):
         _log(f"ERROR cleaning from Image Browser: {img_file_name}")
         traceback.print_exc()
         return gr.update(), _msg("Error while cleaning (see console).", "err")
+
+
+def _ib_clean(img_file_name):
+    """Image Browser button, cleaning step: the message, and the new «Generation Info» together
+    with the file it belongs to (kept for the last step)."""
+    box, msg = ib_delete_metadata(img_file_name)
+    return [img_file_name, box], msg
+
+
+def _ib_show_info(current, result):
+    """Image Browser button, last step: the new «Generation Info», only while the cleaned image is
+    still the selected one (another image selected meanwhile keeps the info the Image Browser
+    loaded for it)."""
+    if isinstance(result, (list, tuple)) and len(result) == 2 and result[0] == current:
+        return result[1]
+    return gr.update()
 
 
 # State to hook the Image Browser components as they are created.
@@ -1883,7 +1978,10 @@ def _on_after_component(component, **kwargs):
               } catch (e) { return [img, '']; }
             }"""
             mr_btn.click(fn=pnginfo_clean, inputs=[component, mr_fname],
-                         outputs=[mr_download, mr_status], js=grab_name_js)
+                         outputs=[mr_download, mr_status], **{_JS_ARG: grab_name_js})
+            # Another image loaded (or the image removed): the result of the previous one goes.
+            component.change(fn=lambda: (gr.update(visible=False), ""), outputs=[mr_download, mr_status],
+                             show_progress="hidden")
             return
 
         if eid.endswith(_DEL_SUFFIX):
@@ -1907,16 +2005,24 @@ def _on_after_component(component, **kwargs):
         elif isinstance(component, gr.Textbox) and label == "File Name":
             # "File Name" is the last of the three: now we wire the button.
             if entry["button"] is not None and entry["info"] is not None:
+                result = gr.State(None)  # [cleaned file, its new «Generation Info»] of the last click
                 entry["button"].click(
                     # Immediate "in progress" feedback: the box becomes visible and Gradio
                     # draws the loading animation on it while it works.
                     fn=lambda: _msg("⏳ Cleaning metadata…", "info"),
                     outputs=[entry["status"]],
                 ).then(
-                    fn=ib_delete_metadata,
+                    fn=_ib_clean,
                     inputs=[component],
-                    outputs=[entry["info"], entry["status"]],
+                    outputs=[result, entry["status"]],
+                ).then(
+                    # Reads «File Name» again: the user may have selected another image meanwhile.
+                    fn=_ib_show_info,
+                    inputs=[component, result],
+                    outputs=[entry["info"]],
                 )
+                # Another image selected: the message about the previous one goes.
+                component.change(fn=lambda: "", outputs=[entry["status"]], show_progress="hidden")
             _IB["last_base"] = None  # close the matching window for this tab
     except Exception:
         traceback.print_exc()

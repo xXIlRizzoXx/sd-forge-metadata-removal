@@ -38,15 +38,23 @@ The extension works in **four places**:
      images that could not be cleaned are named with their subfolder (the console lists all
      of them). It is not available when the web UI is launched with `--hide-ui-dir-config`.
 
+   On AUTOMATIC1111 launched with `--no-gradio-queue` the tab works without its progress bar.
+
 3. **"Delete metadata" button in the Image Browser**
    Next to the *Delete* button of the
    [images-browser](https://github.com/AlUlkesh/stable-diffusion-webui-images-browser)
    extension: cleans the currently selected image while you browse your library. Its
    *Generation Info* box is emptied only when the selected file itself was overwritten clean.
+   The message below the button names the image it refers to and goes when you select
+   another one; an image in a format it cannot clean (e.g. AVIF) is left as it is, and the
+   message says so.
 
 4. **"Remove metadata" button in the PNG Info tab**
    Below the *Source* image: cleans the uploaded image and offers it as a **clean
-   downloadable copy** (like *Single Image*, because the image is an upload).
+   downloadable copy**. It always saves a **PNG of the first frame** (the web UI hands the
+   image over already decoded, one frame): use *Single Image* to keep the original format
+   and every frame of an animation. The message and the download go when another image is
+   loaded.
 
 ## Where cleaned images are saved (a single setting)
 
@@ -77,7 +85,9 @@ modes**:
   that also has other names (hard links) is reported, because those names still lead to the
   old file with its metadata. A `.txt` file
   with the same name that holds the prompt (written by the web UI's *save_txt* option) is
-  left as it is: the summary and the Image Browser button warn about it.
+  left as it is: the summary and the Image Browser button warn about it. The Image Browser's
+  own index (its *EXIF keyword search* and the sorting by parameters) forgets the old
+  parameters of the rewritten images.
 
 The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 (default: `Metadata Removal`).
@@ -90,8 +100,9 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > same image again (*Batch from Directory*, the Image Browser button, *Single Image*, *Batch
 > Process*) does not add duplicates: an identical clean copy already there is kept as it is.
 > Only the *«save a clean copy in the same folder»* mode uses the textual suffix (default `_clean`).
-> The **PNG Info** button also saves with the uploaded image's name (if Forge provides it;
-> otherwise `cleaned.png`).
+> The **PNG Info** button also saves with the uploaded image's name, always with the `.png`
+> extension (e.g. `photo.jpg` → `photo.png`; `cleaned.png` if the web UI does not provide the
+> name).
 
 > Note: automatic cleaning after generation (point 1) always cleans the freshly created
 > file **in place**, regardless of this setting.
@@ -133,7 +144,8 @@ Image Browser button and, for automatic cleaning, below the image gallery).
 - **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop (a GIF
   that plays once still plays once, an APNG's still image for viewers without animation
   support stays out of the animation); **multi-page TIFF** files keep every page and its
-  bit depth (e.g. 16-bit).
+  bit depth (e.g. 16-bit). The PNG Info button is the exception: it saves a PNG of the
+  first frame (see point 4).
 - The **real format** of each file, also when its name says otherwise (e.g. a transparent
   PNG saved as `.jpg`): it is rewritten in its own format under the same name.
 - On **Linux/macOS**, the **file permissions** of a file that is rewritten; new files get

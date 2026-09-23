@@ -148,6 +148,28 @@ versioning follows [SemVer](https://semver.org/).
   the selected file was not rewritten (dedicated-folder or copy mode, an error, an unsupported
   image): a JPEG, WEBP or GIF original that still held its prompt looked clean, and the box is
   what the Image Browser's *Send to* buttons paste.
+- **AUTOMATIC1111** (Gradio 3): the **Metadata Removal** tab was missing (an error at startup)
+  and the PNG Info **Remove metadata** button did nothing; both work now. When AUTOMATIC1111 is
+  launched with `--no-gradio-queue` the tab works without its progress bar (with one, Gradio 3
+  would refuse to start the web UI).
+- The Image Browser **Delete metadata** button on an image in a format it does not clean (e.g.
+  AVIF, SVG, a video) now says the image was NOT cleaned: it answered "Select a supported image
+  first.", as if nothing were selected.
+- The Image Browser **Delete metadata** message now names the image in overwrite mode too and
+  goes when another image is selected: "Metadata removed (original overwritten)." stayed under
+  every image selected afterwards, which had not been cleaned. A result that arrives after
+  another image was selected no longer replaces that image's *Generation Info*. The **PNG
+  Info** button's message and download go when another image is loaded.
+- **Overwrite mode** (the Image Browser button, *Batch from Directory*): the Image Browser's own
+  index forgets the old parameters of the rewritten images. Its *EXIF keyword search* still
+  found them by their old prompt, its sorting used their old parameters, and its database kept
+  the prompt, also after a restart.
+- Documentation: the PNG Info **Remove metadata** button saves a PNG of the first frame (e.g.
+  `photo.jpg` becomes `photo.png`, an animation becomes a still image), not the original format
+  with every frame "like Single Image"; the 1.0.0 note "keeping its original name" holds for the
+  name without its extension.
+- The description at the top of the source file now lists the three save modes (with the
+  dedicated folder as the default) and the PNG Info button.
 
 ## [1.0.0] — 2026-06-25
 

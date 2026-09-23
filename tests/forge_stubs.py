@@ -5,8 +5,15 @@ imported and exercised by the tests without starting the web UI.
 Only what scripts/metadata_stripper.py touches is modelled: settings (`shared.opts`
 + `OptionInfo`), the job state (`shared.state`), the command-line flags
 (`shared.cmd_opts`), the `Script` base class, callback
-registration, and the Gradio components/events used to build the UI (recorded,
-never rendered).
+registration, the modules of the loaded extension scripts
+(`script_loading.loaded_scripts`, empty: a test adds the ones it needs), and the
+Gradio components/events used to build the UI (recorded, never rendered).
+
+The fake gradio emulates one Gradio version (`load_extension(..., gradio_version=...)`,
+Gradio 4 by default, as Forge Neo; "3.41.2" as AUTOMATIC1111 1.10) where the two differ in
+arguments the extension passes: the `type` values gr.File accepts, and the name of the
+JavaScript argument of the event listeners (`_js` on Gradio 3, `js` on Gradio 4; plain
+Gradio, without the alias some web UIs add).
 """
 from __future__ import annotations
 
@@ -24,6 +31,17 @@ COMPONENTS: list = []  # every UI component created, in creation order
 
 
 # --------------------------------------------------------------------------- gradio
+def _gradio_major() -> int:
+    return int(gradio.__version__.split(".")[0])
+
+
+def _check_listener(kw):
+    """Gradio 3 event listeners take `_js` and no **kwargs; Gradio 4 ones take `js`."""
+    wrong = "js" if _gradio_major() < 4 else "_js"
+    if wrong in kw:
+        raise TypeError(f"got an unexpected keyword argument '{wrong}'")
+
+
 class _Event:
     """One event chain: the first listener plus every .then() step, as kwargs."""
 
@@ -32,6 +50,7 @@ class _Event:
         self.calls = [first_call]
 
     def then(self, **kw):
+        _check_listener(kw)
         self.calls.append(kw)
         return self
 
@@ -52,6 +71,7 @@ class Component:
         return False
 
     def _listen(self, kind, kw):
+        _check_listener(kw)
         ev = _Event(kind, kw)
         self.events.append(ev)
         return ev
@@ -74,11 +94,21 @@ class Progress:
         self.calls.append((args, kw))
 
 
+class File(Component):
+    def __init__(self, *args, **kw):
+        valid = ("file", "binary", "bytes") if _gradio_major() < 4 else ("filepath", "binary")
+        if "type" in kw and kw["type"] not in valid:
+            raise ValueError(f"Invalid value for parameter `type`: {kw['type']}. Please choose from one of: {list(valid)}")
+        super().__init__(*args, **kw)
+
+
 gradio = types.ModuleType("gradio")
+gradio.__version__ = "4.40.0"
 for _name in ("Blocks", "Tabs", "TabItem", "Row", "Column", "Accordion", "Checkbox", "HTML",
-              "File", "Button", "Image", "Textbox", "Radio", "Gallery", "Number", "State",
+              "Button", "Image", "Textbox", "Radio", "Gallery", "Number", "State",
               "Markdown", "Dropdown", "Slider"):
     setattr(gradio, _name, type(_name, (Component,), {}))
+gradio.File = File
 gradio.Progress = Progress
 gradio.update = lambda **kw: dict(kw, __type__="update")
 gradio.Warning = WARNINGS.append
@@ -111,11 +141,13 @@ class Script:
 
 OPTS = Options(_infos={})
 STATE = types.SimpleNamespace(job="", job_timestamp="0", job_count=0, time_start=None)
-CMD_OPTS = types.SimpleNamespace(hide_ui_dir_config=False)  # command-line flags (shared.cmd_opts)
+CMD_OPTS = types.SimpleNamespace(hide_ui_dir_config=False, no_gradio_queue=False)  # command-line flags (shared.cmd_opts)
 modules = types.ModuleType("modules")
 shared = types.ModuleType("modules.shared")
 scripts = types.ModuleType("modules.scripts")
 script_callbacks = types.ModuleType("modules.script_callbacks")
+script_loading = types.ModuleType("modules.script_loading")
+script_loading.loaded_scripts = {}  # script path -> module of every script the web UI loaded
 shared.opts, shared.OptionInfo, shared.state, shared.cmd_opts = OPTS, OptionInfo, STATE, CMD_OPTS
 scripts.Script, scripts.AlwaysVisible = Script, object()
 script_callbacks.ImageSaveParams = ImageSaveParams
@@ -124,17 +156,19 @@ for _cb in ("on_image_saved", "on_before_image_saved", "on_ui_tabs", "on_ui_sett
     setattr(script_callbacks, _cb,
             (lambda name: lambda fn: REGISTERED.setdefault(name, []).append(fn))(_cb))
 modules.shared, modules.scripts, modules.script_callbacks = shared, scripts, script_callbacks
+modules.script_loading = script_loading
 
 
-def load_extension(images_root: str):
+def load_extension(images_root: str, gradio_version: str = "4.40.0"):
     """Import a fresh copy of the extension with default settings and the given
-    images root. Returns the module."""
+    images root, on the given (emulated) Gradio version. Returns the module."""
     sys.modules.update({
         "gradio": gradio,
         "modules": modules,
         "modules.shared": shared,
         "modules.scripts": scripts,
         "modules.script_callbacks": script_callbacks,
+        "modules.script_loading": script_loading,
     })
     for key in list(vars(OPTS)):
         if key != "_infos":
@@ -142,7 +176,9 @@ def load_extension(images_root: str):
     OPTS._infos.clear()
     STATE.job, STATE.job_timestamp, STATE.job_count, STATE.time_start = "", "0", 0, None
     shared.cmd_opts = CMD_OPTS
-    CMD_OPTS.hide_ui_dir_config = False
+    CMD_OPTS.hide_ui_dir_config = CMD_OPTS.no_gradio_queue = False
+    gradio.__version__ = gradio_version
+    script_loading.loaded_scripts.clear()
     REGISTERED.clear()
     WARNINGS.clear()
     COMPONENTS.clear()
