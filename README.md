@@ -92,12 +92,19 @@ Everything that would appear in **PNG Info**:
 
 ## What is kept
 
-- The **transparency (alpha) channel**, when present.
-- The **pixels**: for PNG, lossless WEBP and TIFF the rewrite is **lossless**; JPEG is
-  re-encoded with its **original quality settings** (quantization tables and chroma
-  subsampling), so it does not grow; lossy WEBP is re-encoded at quality 95.
-- **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop;
-  **multi-page TIFF** files keep every page and its bit depth (e.g. 16-bit).
+- The **transparency (alpha) channel**, when present, also when a PNG stores it as a
+  colour key (common for optimized logos) or a 32-bit BMP has one.
+- The **pixels**: for PNG (16-bit colour PNG included), lossless WEBP and TIFF the rewrite
+  is **lossless**; JPEG is re-encoded with its **original quality settings** (quantization
+  tables and chroma subsampling), so it does not grow; lossy WEBP is re-encoded at quality
+  95. GIF animations without transparency keep their colours; a GIF with transparency may
+  shift slightly in colour (the GIF encoder reduces its colours again).
+- The **orientation** of photos (e.g. from a phone): the EXIF orientation is removed with
+  the rest of the metadata, so it is applied to the pixels and the image stays upright.
+- **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop (a GIF
+  that plays once still plays once, an APNG's still image for viewers without animation
+  support stays out of the animation); **multi-page TIFF** files keep every page and its
+  bit depth (e.g. 16-bit).
 
 ## Installation
 

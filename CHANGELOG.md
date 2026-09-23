@@ -41,6 +41,19 @@ versioning follows [SemVer](https://semver.org/).
   Browser button and automatic cleaning no longer report false errors.
 - **Multi-page TIFF** files keep every page with its own mode (e.g. 16-bit grayscale):
   only the first page was kept, converted to RGBA, and 16-bit pages turned white.
+- **Photos with an EXIF orientation** (e.g. from a phone, also JPEGs with a second MPF
+  image) stay upright: the orientation tag is removed with the rest of the metadata, so
+  it is now applied to the pixels (the cleaned image displayed sideways or upside down).
+- **Transparency** stored as a PNG colour key (common for optimized logos and icons) and
+  the alpha channel of 32-bit BMP files are kept (the transparent areas became opaque).
+- **16-bit colour PNG** files (RGB, RGBA, grey + alpha) keep their 16 bits per sample:
+  they were reduced to 8 bits, although the PNG rewrite is lossless.
+- An animated **GIF that plays once** no longer becomes an endless loop.
+- **Animated GIF** files without transparency keep their exact colours and their size:
+  every frame shifted in colour and an optimized GIF could grow about ten times. GIF
+  files with transparency may still shift slightly in colour.
+- **APNG** files whose still image is meant only for viewers without animation support
+  keep it out of the animation (it became a visible first frame on every loop).
 
 ## [1.0.0] — 2026-06-25
 

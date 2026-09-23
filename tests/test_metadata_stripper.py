@@ -19,9 +19,10 @@ import tempfile
 import threading
 import types
 import unittest
+import zlib
 from unittest import mock
 
-from PIL import Image, JpegImagePlugin, PngImagePlugin
+from PIL import Image, ImageChops, ImageStat, JpegImagePlugin, PngImagePlugin
 
 import forge_stubs
 
@@ -64,6 +65,48 @@ def exif_bytes(description=SECRET):
 def raw(path):
     with open(path, "rb") as fh:
         return fh.read()
+
+
+def png_chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+
+def png_chunks(path):
+    """(type, data) of every chunk of a PNG file."""
+    data, pos, chunks = raw(path), 8, []
+    while pos + 8 <= len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        chunks.append((kind, data[pos + 8:pos + 8 + length]))
+        pos += 12 + length
+    return chunks
+
+
+def png16_rows(w, h, bytes_per_pixel, interlace, rnd):
+    """Random filter-0 scanlines of a 16-bit PNG (the seven Adam7 passes when interlaced)."""
+    passes = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2),
+              (0, 1, 1, 2)) if interlace else ((0, 0, 1, 1),)
+    rows = b""
+    for x0, y0, dx, dy in passes:
+        pw, ph = (w - x0 + dx - 1) // dx, (h - y0 + dy - 1) // dy
+        if pw > 0 and ph > 0:
+            rows += b"".join(b"\x00" + bytes(rnd.randrange(256) for _ in range(pw * bytes_per_pixel))
+                             for _ in range(ph))
+    return rows
+
+
+def bmp_v4(img):
+    """A 32-bit BMP whose BITMAPV4 header declares the alpha channel (Pillow cannot write one)."""
+    w, h = img.size
+    pixels = img.transpose(Image.FLIP_TOP_BOTTOM).tobytes("raw", "BGRA")  # rows bottom-up
+    header = struct.pack("<IiiHHIIiiII", 108, w, h, 1, 32, 3, len(pixels), 2835, 2835, 0, 0)
+    header += struct.pack("<4I", 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000) + b"BGRs" + bytes(48)
+    offset = 14 + len(header)
+    return b"BM" + struct.pack("<IHHI", offset + len(pixels), 0, 0, offset) + header + pixels
+
+
+def mean_diff(a, b):
+    """Mean absolute difference per sample of two RGB images of the same size."""
+    return sum(ImageStat.Stat(ImageChops.difference(a.convert("RGB"), b.convert("RGB"))).mean) / 3
 
 
 def cp1252_console():
@@ -266,6 +309,61 @@ class CoreCleaning(Base):
         with Image.open(dst) as out:
             self.assertEqual(getattr(out, "n_frames", 1), 3)
 
+    def test_gif_that_plays_once_is_not_made_to_loop(self):
+        # A GIF without a NETSCAPE loop block plays once: it became an endless loop.
+        frames = [Image.new("P", (16, 16), i) for i in range(3)]
+        for f in frames:
+            f.putpalette([v for i in range(256) for v in (i, 255 - i, (i * 3) % 256)])
+        for name, loop in (("once.gif", None), ("three-times.gif", 3)):
+            src = self.path("in", name)
+            frames[0].save(src, save_all=True, append_images=frames[1:], duration=[70, 130, 200],
+                           comment=SECRET_B, **({} if loop is None else {"loop": loop}))
+            self.assertEqual(b"NETSCAPE2.0" in raw(src), loop is not None)
+            dst = self.path("out", name)
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            self.assertEqual(b"NETSCAPE2.0" in raw(dst), loop is not None, name)
+            with Image.open(dst) as out:
+                self.assertEqual((out.n_frames, out.info.get("loop")), (3, loop), name)
+
+    def test_gif_animation_keeps_its_colours_and_size(self):
+        # Every frame reached the GIF encoder as RGBA, which it re-quantizes with a lossy octree
+        # (colours shifted even with 200 colours), and "restore to background" made it store
+        # every frame whole: an optimized GIF with a small moving element grew about ten times.
+        rnd = random.Random(5)
+        back = Image.new("P", (160, 120))
+        back.putpalette([rnd.randrange(256) for _ in range(768)])
+        back.putdata([(x // 8 + y // 6 * 20) % 200 for y in range(120) for x in range(160)])
+        frames = []
+        for i in range(10):
+            frames.append(back.copy())
+            frames[-1].paste(250, (i * 8, 40, i * 8 + 16, 56))
+        # Control: an animation with a transparent background keeps its transparency.
+        pal = [0, 0, 0] + [v for i in range(1, 256) for v in (i, 255 - i, (i * 7) % 256)]
+        sprites = []
+        for i in range(3):
+            sprites.append(Image.new("P", (32, 32), 0))
+            sprites[-1].putpalette(pal)
+            sprites[-1].paste(10 + i * 20, (i * 8, 8, i * 8 + 12, 20))
+        for name, imgs, kwargs in (("moving.gif", frames, {}), ("sprite.gif", sprites, {"transparency": 0, "disposal": 2})):
+            src = self.path("in", name)
+            imgs[0].save(src, save_all=True, append_images=imgs[1:], duration=50, loop=0,
+                         comment=SECRET_B, **kwargs)
+            dst = self.path("out", name)
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            with Image.open(src) as a, Image.open(dst) as b:
+                self.assertEqual(b.n_frames, a.n_frames, name)
+                for i in range(a.n_frames):
+                    a.seek(i)
+                    b.seek(i)
+                    fa, fb = a.convert("RGBA"), b.convert("RGBA")
+                    self.assertTrue(fa.getchannel("A").tobytes() == fb.getchannel("A").tobytes(), f"{name} {i}")
+                    if not kwargs:
+                        self.assertTrue(fa.tobytes() == fb.tobytes(), f"{name} frame {i}: colours changed")
+            if not kwargs:
+                self.assertLess(os.path.getsize(dst), 2 * os.path.getsize(src), name)
+
     def test_apng_text_removed_frames_kept(self):
         src = self.path("in", "anim.png")
         frames = [gradient("RGBA"), gradient("RGBA").transpose(Image.FLIP_LEFT_RIGHT)]
@@ -276,6 +374,32 @@ class CoreCleaning(Base):
         self.assertNoSecret(dst)
         with Image.open(dst) as out:
             self.assertEqual(getattr(out, "n_frames", 1), 2)
+
+    def test_apng_hidden_default_image_stays_hidden(self):
+        # An APNG may show a still image only to viewers without APNG support: it became a
+        # visible 100 ms frame at the start of every loop.
+        poster, red, blue = (Image.new("RGBA", (16, 16), c) for c in ((255, 255, 255, 255),
+                                                                      (255, 0, 0, 255), (0, 0, 255, 255)))
+        src = self.path("in", "poster.png")
+        poster.save(src, save_all=True, append_images=[red, blue], default_image=True,
+                    duration=[40, 80], loop=2, pnginfo=png_info(parameters=SECRET))
+        with Image.open(src) as im:
+            self.assertTrue(im.info.get("default_image"))
+        dst = self.path("out", "poster.png")
+        self.mr.strip_file(src, dst)
+        self.assertNoSecret(dst)
+        data = raw(dst)
+        actl = data.find(b"acTL")
+        self.assertEqual(struct.unpack(">I", data[actl + 4:actl + 8])[0], 2)  # animation frames
+        self.assertLess(data.find(b"IDAT"), data.find(b"fcTL"))  # the still image is outside it
+        with Image.open(dst) as out:
+            self.assertTrue(out.info.get("default_image"))
+            self.assertEqual((out.n_frames, out.info.get("loop")), (3, 2))
+            seen = []
+            for i in (1, 2):
+                out.seek(i)
+                seen.append((out.convert("RGBA").getpixel((0, 0)), out.info.get("duration")))
+            self.assertEqual(seen, [((255, 0, 0, 255), 40), ((0, 0, 255, 255), 80)])
 
     def test_multipage_tiff_keeps_every_page(self):
         # Pages 2..n were dropped, and a 16-bit page became solid white (RGBA conversion).
@@ -298,6 +422,99 @@ class CoreCleaning(Base):
                 for i, page in enumerate(before):
                     out.seek(i)
                     self.assertEqual((out.mode, out.size, out.tobytes()), page, f"{dst} page {i}")
+
+    def test_exif_orientation_is_applied_to_the_pixels(self):
+        # A phone photo is stored sideways with an EXIF Orientation: the tag goes with the rest of
+        # the metadata, so the pixels must be turned or the cleaned image displays rotated.
+        t = getattr(Image, "Transpose", Image)
+        turns = {2: t.FLIP_LEFT_RIGHT, 3: t.ROTATE_180, 4: t.FLIP_TOP_BOTTOM, 5: t.TRANSPOSE,
+                 6: t.ROTATE_270, 7: t.TRANSVERSE, 8: t.ROTATE_90}
+        stored = gradient()
+        stored.paste((255, 0, 0), (0, 0, 12, 12))  # a marker in one corner
+        cases = [(".png", o, {}) for o in turns] + [(".jpg", o, {"quality": 95}) for o in (3, 6)]
+        cases += [(".webp", o, {"quality": 95}) for o in (6, 8)]
+        cases += [(".jpg", 6, {"format": "MPO", "save_all": True, "quality": 95,  # MPF phone JPEG
+                               "append_images": [gradient()]})]
+        for ext, o, kwargs in cases:
+            exif = Image.Exif()
+            exif[0x0112] = o
+            exif[0x010E] = SECRET
+            src = self.path("in", f"o{o}-{kwargs.get('format', '')}{ext}")
+            stored.save(src, exif=exif.tobytes(), **kwargs)
+            for dst in (self.path("out", os.path.basename(src)), src):  # a copy, then in place
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                expected = stored.transpose(turns[o])
+                with Image.open(dst) as out:
+                    self.assertNotIn(0x0112, out.getexif(), dst)
+                    self.assertEqual(out.size, expected.size, dst)
+                    if ext == ".png":
+                        self.assertTrue(out.convert("RGB").tobytes() == expected.tobytes(), dst)
+                    else:
+                        self.assertLess(mean_diff(out, expected), 8, dst)
+        # TIFF: Pillow already turns the pixels while decoding (Pillow 9.5 still reports the tag
+        # afterwards): the page must not be turned a second time.
+        src = self.path("in", "o6.tif")
+        stored.save(src, tiffinfo={0x0112: 6})
+        dst = self.path("out", "o6.tif")
+        self.mr.strip_file(src, dst)
+        with Image.open(dst) as out:
+            self.assertTrue(out.convert("RGB").tobytes() == stored.transpose(turns[6]).tobytes())
+
+    def test_colour_key_and_bmp_alpha_are_kept(self):
+        # Optimized logos store their transparency as a PNG tRNS colour key (RGB or grayscale),
+        # not as an alpha channel: it was dropped and the key colour became visible.
+        for mode, key, fill in (("RGB", (255, 0, 255), (0, 200, 0)), ("L", 7, 200)):
+            img = Image.new(mode, (8, 8), key)
+            img.paste(fill, (4, 0, 8, 8))
+            src = self.path("in", f"logo-{mode}.png")
+            img.save(src, transparency=key, pnginfo=png_info(parameters=SECRET))
+            for dst in (self.path("out", f"logo-{mode}.png"), src):  # a copy, then in place
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                with Image.open(dst) as out:
+                    self.assertEqual((out.mode, out.info.get("transparency")), (mode, key), dst)
+                    self.assertEqual(out.tobytes(), img.tobytes(), dst)
+                    rgba = out.convert("RGBA")
+                    self.assertEqual((rgba.getpixel((0, 0))[3], rgba.getpixel((7, 0))[3]), (0, 255), dst)
+        # A 32-bit BMP with alpha: Pillow writes it with a header that declares no alpha channel.
+        img = gradient("RGBA")
+        src = self.path("in", "alpha.bmp")
+        with open(src, "wb") as fh:
+            fh.write(bmp_v4(img))
+        with Image.open(src) as im:
+            self.assertEqual(im.mode, "RGBA")
+        for dst in (self.path("out", "alpha.bmp"), src):
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            with Image.open(dst) as out:
+                self.assertEqual(out.mode, "RGBA", dst)
+                self.assertTrue(out.tobytes() == img.tobytes(), dst)
+
+    def test_16bit_colour_png_keeps_its_16_bits(self):
+        # Pillow holds 16-bit RGB, RGBA and grey+alpha only with 8 bits per sample: the low
+        # byte of every sample was lost, although the PNG rewrite is documented as lossless.
+        rnd = random.Random(3)
+        w, h = 9, 7
+        for ctype, bpp, interlace, key in ((2, 6, 0, struct.pack(">3H", 1, 2, 3)), (6, 8, 0, None),
+                                           (4, 4, 0, None), (6, 8, 1, None)):
+            rows = png16_rows(w, h, bpp, interlace, rnd)
+            ihdr = struct.pack(">IIBBBBB", w, h, 16, ctype, 0, 0, interlace)
+            src = self.path("in", f"deep-{ctype}-{interlace}.png")
+            with open(src, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr)
+                         + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B)
+                         + (png_chunk(b"tRNS", key) if key else b"")
+                         + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+            for dst in (self.path("out", os.path.basename(src)), src):  # a copy, then in place
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                chunks = png_chunks(dst)
+                self.assertEqual(chunks[0], (b"IHDR", ihdr), dst)
+                self.assertTrue(zlib.decompress(b"".join(d for k, d in chunks if k == b"IDAT")) == rows, dst)
+                self.assertEqual([d for k, d in chunks if k == b"tRNS"], [key] if key else [], dst)
+                with Image.open(dst) as out:
+                    out.load()
 
     def test_in_place_rewrite_keeps_no_temp_files(self):
         src = self.path("in", "a.png")

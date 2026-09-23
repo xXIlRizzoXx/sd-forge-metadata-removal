@@ -39,11 +39,16 @@ What is removed (everything the "PNG Info" tab could read):
   - Videos (auto-clean) : the container metadata (the prompt is its "description").
 
 What is kept:
-  - The alpha (transparency) channel, when present.
-  - The pixels: for PNG, lossless WebP and TIFF the rewrite is lossless; JPEG
-    keeps its own quality settings (quantization tables, subsampling); lossy
-    WebP is re-encoded at quality 95.
-  - Every frame of an animation and every page of a multi-page TIFF.
+  - The alpha (transparency) channel, when present, also as a PNG colour key or
+    in a 32-bit BMP.
+  - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
+    is lossless; JPEG keeps its own quality settings (quantization tables,
+    subsampling); lossy WebP is re-encoded at quality 95; GIF animations without
+    transparency keep their colours (GIFs with transparency may shift slightly).
+  - The orientation of photos: the EXIF Orientation is removed with the rest, so
+    it is applied to the pixels.
+  - Every frame of an animation (with its timings and loop) and every page of a
+    multi-page TIFF.
 
 Dependencies: only Pillow, already included in Forge. No extra install (videos
 use the ffmpeg the web UI itself needs to write them).
@@ -52,12 +57,15 @@ use the ffmpeg the web UI itself needs to write them).
 from __future__ import annotations
 
 import html
+import io
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import traceback
+import zlib
 
 import gradio as gr
 from PIL import Image
@@ -151,6 +159,9 @@ def _build_clean_static(src: Image.Image) -> Image.Image:
         work = work.convert("RGBA" if "transparency" in work.info else "RGB")
     clean = Image.new(work.mode, work.size)
     clean.paste(work)
+    if work is src and src.info.get("transparency") is not None:
+        # A PNG tRNS colour key (RGB/grayscale) is how the image is drawn, not metadata.
+        clean.info["transparency"] = src.info["transparency"]
     return clean
 
 
@@ -221,11 +232,120 @@ def _webp_is_lossless(path: str) -> bool:
         return False
 
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG16_COLOUR_BPP = {2: 6, 4: 4, 6: 8}  # bytes per pixel: RGB, grey + alpha, RGBA
+_ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+
+
+def _png16_colour(path: str):
+    """(width, height, colour type, interlace) of a 16-bit colour PNG (RGB, grey + alpha,
+    RGBA), else None: Pillow holds those with only 8 bits per sample."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(29)
+    except OSError:
+        return None
+    if len(head) < 29 or head[:8] != _PNG_SIGNATURE or head[12:16] != b"IHDR":
+        return None
+    w, h, depth, ctype, _compression, _filter, interlace = struct.unpack(">IIBBBBB", head[16:29])
+    if depth != 16 or ctype not in _PNG16_COLOUR_BPP:
+        return None
+    return w, h, ctype, interlace
+
+
+def _save_png16(src_path: str, tmp: str, header) -> None:
+    """Rewrite a 16-bit colour PNG keeping every sample bit for bit.
+
+    Only IHDR, a tRNS colour key and the pixel data are written (every other chunk is
+    dropped, as in the normal PNG rewrite). The pixel data is recompressed, cut to the
+    exact size the header declares, so nothing hidden after it survives.
+    """
+    w, h, ctype, interlace = header
+    with open(src_path, "rb") as fh:
+        data = fh.read()
+    pos, ihdr, trns, idat = 8, b"", None, []
+    while pos + 8 <= len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + length]
+        if len(body) < length:
+            raise ValueError("truncated PNG chunk")
+        if kind == b"IHDR":
+            ihdr = body
+        elif kind == b"tRNS" and ctype == 2:
+            trns = body
+        elif kind == b"IDAT":
+            idat.append(body)
+        elif kind == b"IEND":
+            break
+        pos += 12 + length
+    data = None
+    bpp, need = _PNG16_COLOUR_BPP[ctype], 0
+    for x0, y0, dx, dy in (_ADAM7 if interlace else ((0, 0, 1, 1),)):
+        pw, ph = (w - x0 + dx - 1) // dx, (h - y0 + dy - 1) // dy
+        if pw > 0 and ph > 0:
+            need += ph * (1 + pw * bpp)  # each scanline: filter byte + samples
+    pixels = zlib.decompressobj().decompress(b"".join(idat), need)
+    if len(pixels) < need:
+        raise ValueError("the PNG pixel data is truncated")
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+
+    with open(tmp, "wb") as fh:
+        fh.write(_PNG_SIGNATURE + chunk(b"IHDR", ihdr) + (chunk(b"tRNS", trns) if trns else b"")
+                 + chunk(b"IDAT", zlib.compress(pixels, 9)) + chunk(b"IEND", b""))
+
+
+def _save_bmp_alpha(img: Image.Image, tmp: str) -> None:
+    """Save an RGBA image as a BMP that keeps its alpha channel.
+
+    Pillow writes the 32-bit pixels under a plain header that declares no alpha, so
+    readers show the image opaque: that header becomes a BITMAPV4 header with the
+    alpha mask (the pixel bytes stay the same).
+    """
+    buf = io.BytesIO()
+    img.save(buf, format="BMP")
+    data = buf.getvalue()
+    if len(data) >= 54 and data[:2] == b"BM":
+        size, _w, _h, _planes, bits, compression = struct.unpack_from("<IiiHHI", data, 14)
+        if (size, bits, compression) == (40, 32, 0):
+            extra = struct.pack("<4I", 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
+            extra += b"BGRs" + bytes(48)  # sRGB colour space, no end points or gamma
+            head = bytearray(data[:54])
+            for pos in (2, 10):  # file size, offset of the pixels
+                struct.pack_into("<I", head, pos, struct.unpack_from("<I", head, pos)[0] + len(extra))
+            struct.pack_into("<I", head, 14, 108)  # BITMAPV4HEADER
+            struct.pack_into("<I", head, 30, 3)    # BI_BITFIELDS
+            data = bytes(head) + extra + data[54:]
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+
+
 def _save_static(img: Image.Image, tmp: str, out_format: str, save_kwargs: dict) -> None:
     """Save a single frame (handling JPEG's lack of transparency)."""
     if out_format == "JPEG" and img.mode in ("RGBA", "LA", "P"):
         img = img.convert("RGB")  # JPEG has no transparency
+    if out_format == "BMP" and img.mode == "RGBA":
+        _save_bmp_alpha(img, tmp)
+        return
     img.save(tmp, format=out_format, **save_kwargs)
+
+
+def _orientation_turn(im: Image.Image):
+    """The transpose that shows a photo upright per its EXIF Orientation, or None.
+
+    The tag is removed with the rest of the metadata, so the pixels are turned instead.
+    Only formats whose decoder leaves the turn to the viewer: Pillow already turns a TIFF
+    while decoding it (and Pillow 9.5 still reports the tag afterwards).
+    """
+    if im.format not in ("JPEG", "MPO", "PNG", "WEBP"):
+        return None
+    try:
+        t = getattr(Image, "Transpose", Image)  # Image.Transpose: Pillow >= 9.1
+        return {2: t.FLIP_LEFT_RIGHT, 3: t.ROTATE_180, 4: t.FLIP_TOP_BOTTOM, 5: t.TRANSPOSE,
+                6: t.ROTATE_270, 7: t.TRANSVERSE, 8: t.ROTATE_90}.get(im.getexif().get(0x0112))
+    except Exception:
+        return None
 
 
 def strip_file(src_path: str, dst_path: str) -> None:
@@ -245,12 +365,19 @@ def strip_file(src_path: str, dst_path: str) -> None:
         # added loss from a different quality).
         qtables = getattr(im, "quantization", None) if src_format in ("JPEG", "MPO") else None
         sampling = _jpeg_sampling(im) if qtables else -1
-        is_anim = getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1
+        # An MPO (phone JPEG with a second MPF image) is written as its primary image only.
+        is_anim = (getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1
+                   and src_format != "MPO")
         if is_anim:
-            loop = im.info.get("loop", 0)
+            loop = im.info.get("loop")  # None: a GIF without a loop block plays once
+            # APNG whose still (IDAT) image is not part of the animation: read at frame 0.
+            hidden_default = bool(im.info.get("default_image"))
             frames, durations = _clean_frames(im, keep_mode=ext in (".tiff", ".tif"))
         else:
             clean = _build_clean_static(im)
+            turn = _orientation_turn(im)
+            if turn is not None:
+                clean = clean.transpose(turn)
 
     if ext in (".jpg", ".jpeg"):
         out_format, save_kwargs = "JPEG", {"quality": 95}
@@ -271,6 +398,8 @@ def strip_file(src_path: str, dst_path: str) -> None:
         out_format, save_kwargs = "GIF", {}
     else:
         out_format, save_kwargs = "PNG", {"optimize": True}
+    # 16-bit colour PNG: rewritten at chunk level (Pillow would keep only 8 bits per sample).
+    png16 = _png16_colour(src_path) if out_format == src_format == "PNG" and not is_anim else None
 
     dst_dir = os.path.dirname(dst_path) or "."
     os.makedirs(dst_dir, exist_ok=True)
@@ -283,20 +412,34 @@ def strip_file(src_path: str, dst_path: str) -> None:
             frames[0].save(tmp, format=out_format, save_all=True, append_images=frames[1:],
                            **save_kwargs)
         elif is_anim and out_format in _ANIMATION_FORMATS:
+            # GIF: opaque frames reach the encoder as RGB, so up to 256 colours per frame
+            # are kept exactly (RGBA is re-quantized with a lossy octree).
+            gif_opaque = out_format == "GIF" and all(
+                f.getchannel("A").getextrema()[0] == 255 for f in frames)
+            if gif_opaque:
+                for i, f in enumerate(frames):
+                    frames[i] = f.convert("RGB")
             anim_kwargs = dict(save_kwargs)
-            anim_kwargs.update(save_all=True, append_images=frames[1:],
-                               duration=durations, loop=loop)
+            anim_kwargs.update(save_all=True, append_images=frames[1:], duration=durations)
+            if loop is not None:  # left out, not None: Pillow 9.5 cannot write loop=None
+                anim_kwargs["loop"] = loop
             if out_format == "GIF":
                 # Disposal as a SCALAR: frames are already complete (full-frame) and a
                 # LIST crashes the encoder when Pillow collapses to a single frame those
-                # that became identical after cleaning.
-                anim_kwargs["disposal"] = 2
+                # that became identical after cleaning. An opaque frame covers the previous
+                # one, so it is not disposed (1): the encoder then stores only what changed.
+                anim_kwargs["disposal"] = 1 if gif_opaque else 2
+            elif out_format == "PNG" and hidden_default:
+                # frames[0] stays the hidden still image; Pillow then times the appended frames only.
+                anim_kwargs.update(default_image=True, duration=durations[1:])
             try:
                 frames[0].save(tmp, format=out_format, **anim_kwargs)
             except Exception:
                 # Robust fallback: if the animation encoder still fails, save a single
                 # CLEAN frame (what matters is removing the metadata).
                 _save_static(frames[0], tmp, out_format, save_kwargs)
+        elif png16:
+            _save_png16(src_path, tmp, png16)
         else:
             _save_static(frames[0] if is_anim else clean, tmp, out_format, save_kwargs)
         if os.path.getsize(tmp) <= 0:
