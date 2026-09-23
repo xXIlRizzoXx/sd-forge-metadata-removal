@@ -687,6 +687,25 @@ class CoreCleaning(Base):
         self.assertNoSecret(src)
         self.assertEqual(sorted(os.listdir(os.path.dirname(src))), ["a.png"])
 
+    def test_empty_save_never_replaces_a_file(self):
+        # A save that writes nothing (a full disk, a failing encoder) must not become the file:
+        # an original rewritten in place (overwrite mode, auto-clean) or a file at the target.
+        def empty_save(img, tmp, out_format, save_kwargs):
+            open(tmp, "wb").close()
+
+        src = self.path("in", "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        target = self.path("out", "a.png")
+        noise().save(target)
+        before = {path: raw(path) for path in (src, target)}
+        with mock.patch.object(self.mr, "_save_static", empty_save):
+            for dst in (src, target):
+                with self.subTest(dst=dst), self.assertRaisesRegex(OSError, "0 bytes"):
+                    self.mr.strip_file(src, dst)
+        for path, data in before.items():
+            self.assertTrue(raw(path) == data, f"{path} was replaced")
+            self.assertEqual(os.listdir(os.path.dirname(path)), ["a.png"])  # no temporary file left
+
     def test_temporary_file_left_by_a_killed_run_is_not_taken_for_an_image(self):
         # Closing the console while a file is written leaves its temporary file behind (no
         # cleanup runs): it was named tmpXXXXXXXX.png, so the next Batch from Directory run took
@@ -749,17 +768,35 @@ class CoreCleaning(Base):
         self.assertEqual(mapped, [False] * len(opened))
 
     def test_oversized_image_is_refused_without_output(self):
-        # A PNG header that declares 100000 x 100000 pixels (a decompression bomb).
+        # A PNG header that declares one pixel more than 16384 x 16384 (the cap, ~268 Mpx): a
+        # decompression bomb. The refusal must be the extension's own: Pillow's global limit is
+        # changed at run time (None after an X/Y/Z plot, 1 gigapixel with some extensions), and a
+        # test that accepted any error passed on Pillow's own refusal of a bigger header alone.
+        # No pixel data: were the check gone, nothing could be decoded (a quick OSError, no
+        # huge allocation) and the test fails.
         src = self.path("in", "bomb.png")
-        ihdr = struct.pack(">IIBBBBB", 100000, 100000, 8, 2, 0, 0, 0)
-        import zlib
-        chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+        ihdr = struct.pack(">IIBBBBB", 16385, 16385, 8, 2, 0, 0, 0)
         with open(src, "wb") as fh:
-            fh.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"\x00" * 16)) + chunk(b"IEND", b""))
+            fh.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IEND", b""))
         dst = self.path("out", "bomb.png")
-        with self.assertRaises(Exception):
+        old = Image.MAX_IMAGE_PIXELS
+        self.addCleanup(setattr, Image, "MAX_IMAGE_PIXELS", old)
+        for value in (None, 1_000_000_000):
+            Image.MAX_IMAGE_PIXELS = value
+            with self.subTest(pillow_limit=value), self.assertRaisesRegex(ValueError, "too large"):
+                self.mr.strip_file(src, dst)
+        Image.MAX_IMAGE_PIXELS = 89478485  # Pillow's default: Pillow itself refuses it first
+        with self.assertRaises((ValueError, Image.DecompressionBombError)):
             self.mr.strip_file(src, dst)
-        self.assertFalse(os.path.exists(dst))
+        self.assertEqual(os.listdir(os.path.dirname(dst)), [])  # no output, no temporary file
+
+    def test_oversized_image_is_refused_by_the_pnginfo_button(self):
+        # The PNG Info button gets an image object, not a file: the same cap. A stand-in that
+        # has only a size (nothing could be built from it, were the check gone).
+        download, status = self.mr.pnginfo_clean(types.SimpleNamespace(size=(16385, 16385)), "bomb.png")
+        self.assertIn("too large", status)
+        self.assertFalse(download.get("visible"))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal")))
 
     def test_pixel_cap_does_not_depend_on_other_extensions(self):
         # The cap was Pillow's global limit, which other code changes at run time: an extension
@@ -1193,6 +1230,18 @@ class AutoClean(Base):
             self.assertIn("could NOT be cleaned", processed.comments)
             os.remove(video)
 
+    def test_video_rewritten_empty_is_not_kept(self):
+        # ffmpeg reporting success without writing anything must not replace the video.
+        self.opts.outdir_videos = ""
+        p, script = self.make_p(True)
+        video = self.write_video("00004-1.mp4")
+        processed = types.SimpleNamespace(images=[], comments="", video_path=video)
+        with mock.patch.object(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, b"", b"")):
+            script.postprocess(p, processed, True)
+        self.assertIn(SECRET_B, raw(video))
+        self.assertEqual(os.listdir(self.root), ["00004-1.mp4"])  # no temporary file left
+        self.assertEqual(p._mr_failed, [video])
+
     def test_videos_untouched_when_disabled_or_without_video_support(self):
         calls = []
         with self.fake_ffmpeg(calls):
@@ -1531,8 +1580,12 @@ class BatchFromDirectory(Base):
         self.assertIn("not found", self.mr.clean_directory(os.path.join(self.tmp, "nope"), False))
 
     def test_drive_root_with_subfolders_is_refused(self):
-        root = os.path.abspath(os.sep)
-        report = self.mr.clean_directory(root, True)
+        root = os.path.abspath(os.sep)  # the real root of the drive the tests run from
+        # Were the refusal broken, this fails at once instead of walking the whole drive (and
+        # copying every image found into the images root).
+        scan = mock.patch.object(self.mr, "_collect_folder_files", side_effect=AssertionError("drive scanned"))
+        with scan:
+            report = self.mr.clean_directory(root, True)
         self.assertIn("Refusing", report)
 
     @unittest.skipUnless(os.name == "nt", "drive letters exist on Windows only")
@@ -2157,6 +2210,38 @@ class UploadsAndButtons(Base):
             self.mr.clean_batch([upload])
         self.assertEqual(files_in(out), ["00016-385795048.png", "photo.png"])
         self.assertNoSecret(os.path.join(out, "photo.png"))
+
+    def test_a_different_file_in_the_dedicated_folder_is_never_replaced(self):
+        # Every way into the dedicated folder: a file already there under the clean copy's name
+        # (another picture) keeps its bytes, and the copy gets the next free name (_1).
+        out = self.mr._extension_dir()  # the path exactly as the extension builds it
+        taken = ["photo.png", "one.png", "a.png", "sub/c.png", "00016-1.png", "shot.png"]
+        before = {}
+        for seed, name in enumerate(taken):
+            path = os.path.join(out, *name.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            noise(seed=seed).save(path)
+            before[path] = raw(path)
+        for name in ("upload/photo.png", "upload/one.png", "album/a.png", "album/sub/c.png", "lib/00016-1.png"):
+            gradient().save(self.path(*name.split("/")), pnginfo=png_info(parameters=SECRET))
+        _, _, download = self.mr.clean_single(self.path("upload", "photo.png"))
+        _, files = self.mr.clean_batch([self.path("upload", "one.png")])
+        report = self.mr.clean_directory(os.path.join(self.tmp, "album"), True)  # subfolders kept
+        _, ib_status = self.mr.ib_delete_metadata(self.path("lib", "00016-1.png"))
+        shot = gradient()
+        shot.info["parameters"] = SECRET
+        pnginfo_download, _ = self.mr.pnginfo_clean(shot, "shot.png")
+        for path, data in before.items():
+            self.assertTrue(raw(path) == data, f"{path} was replaced")
+        self.assertEqual(download.get("value"), os.path.join(out, "photo_1.png"))
+        self.assertEqual(files.get("value"), [os.path.join(out, "one_1.png")])
+        self.assertIn("cleaned: 2 — errors: 0", report)
+        self.assertIn("<code>00016-1_1.png</code>", ib_status)
+        self.assertEqual(pnginfo_download.get("value"), os.path.join(out, "shot_1.png"))
+        copies = ["photo_1.png", "one_1.png", "a_1.png", "sub/c_1.png", "00016-1_1.png", "shot_1.png"]
+        self.assertEqual(files_in(out), sorted(taken + copies))
+        for name in copies:
+            self.assertNoSecret(os.path.join(out, *name.split("/")))
 
     def test_buttons_work_on_a_console_that_is_not_utf8(self):
         src = self.path("upload", "photo.png")
