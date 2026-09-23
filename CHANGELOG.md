@@ -54,6 +54,29 @@ versioning follows [SemVer](https://semver.org/).
   files with transparency may still shift slightly in colour.
 - **APNG** files whose still image is meant only for viewers without animation support
   keep it out of the animation (it became a visible first frame on every loop).
+- Cleaning **in place** on Windows (the overwrite mode, automatic cleaning) works for 8-bit
+  BMP files and uncompressed TIFF files (grey, palette, RGBA, CMYK, 16-bit, also
+  multi-page): they failed with *Access is denied* and kept their metadata.
+- PNG files with a **large compressed text chunk** (e.g. a big workflow or XMP saved
+  compressed, over 1 MiB once expanded) can be cleaned: they failed with *Decompressed data
+  too large*, although they are the files with the most metadata.
+- A prompt hidden **inside the pixels** (the *stealth* infotext of NovelAI images, of the
+  stealth-pnginfo extension and of some Forge versions) is now reported as metadata still
+  present (in the summary, by the Image Browser button and, for automatic cleaning, below
+  the image gallery) instead of the file passing the check. It is not removed: the rewrite
+  keeps the pixels exactly.
+- The **size limit** against decompression bombs no longer depends on other extensions: it
+  followed a global value that the X/Y/Z plot script resets (grids and upscales over about
+  89 megapixels then failed to clean) and that another extension can raise to 1 gigapixel
+  (a crafted file of a few MB then passed). The extension now always refuses images over
+  about 268 megapixels itself.
+- On **Linux/macOS**, cleaned images (also the originals rewritten by automatic cleaning or
+  the overwrite mode), sidecar `.txt` files and videos keep normal file permissions: they
+  became readable only by their owner, so e.g. a web server or another user could no longer
+  open them.
+- A file whose **extension does not match its content** (e.g. a transparent PNG or an
+  animated WebP saved as `.jpg`) keeps its real format: it was converted by its name,
+  losing its transparency, its frames or colours.
 
 ## [1.0.0] — 2026-06-25
 

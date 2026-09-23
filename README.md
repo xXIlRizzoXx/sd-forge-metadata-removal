@@ -90,6 +90,12 @@ Everything that would appear in **PNG Info**:
 - **Videos** (automatic cleaning, Wan models on Forge Neo): the container metadata (the
   prompt is stored as its `description`).
 
+Not removed: a prompt hidden **inside the pixels** themselves (the *stealth* infotext of
+NovelAI images, of the *stealth-pnginfo* extension and of some Forge versions, stored in the
+lowest bit of the colour or transparency values). The rewrite keeps the pixels exactly, so it
+keeps this too; such files are reported as still holding metadata (in the summary, by the
+Image Browser button and, for automatic cleaning, below the image gallery).
+
 ## What is kept
 
 - The **transparency (alpha) channel**, when present, also when a PNG stores it as a
@@ -105,6 +111,10 @@ Everything that would appear in **PNG Info**:
   that plays once still plays once, an APNG's still image for viewers without animation
   support stays out of the animation); **multi-page TIFF** files keep every page and its
   bit depth (e.g. 16-bit).
+- The **real format** of each file, also when its name says otherwise (e.g. a transparent
+  PNG saved as `.jpg`): it is rewritten in its own format under the same name.
+- On **Linux/macOS**, the **file permissions** of a file that is rewritten; new files get
+  the usual ones, as when the web UI saves an image.
 
 ## Installation
 
@@ -158,8 +168,9 @@ Result: `txt2img · img2img · Extras · Metadata Removal · PNG Info · …`
 ## Verification
 
 After cleaning, drag the image into the **PNG Info** tab: no parameter should appear. The
-extension also runs an automatic check and reports in the summary any files where metadata
-might have remained.
+extension also runs an automatic check and reports in the summary (and below the Image
+Browser button) any files where metadata might have remained, including a prompt hidden in
+the pixels.
 
 ## Security and robustness
 
@@ -167,7 +178,8 @@ The extension went through two multi-agent security audits (one final audit befo
 publication) and includes several protections:
 
 - **Malicious images**: refuses images with disproportionate dimensions (*decompression
-  bomb*) and animations with a huge number of frames, to avoid exhausting memory.
+  bomb*, over about 268 megapixels, whatever other extensions set) and animations with a
+  huge number of frames, to avoid exhausting memory.
 - **Animated GIFs**: if the encoder can't save the animation, it falls back to a single
   **still-cleaned** frame (the image never stays with its metadata).
 - **Paths**: the dedicated folder name is reduced to a simple name, so a wrong value in

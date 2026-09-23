@@ -37,6 +37,10 @@ What is removed (everything the "PNG Info" tab could read):
           Description, Software, XMP, ...) and any embedded EXIF.
   - JPEG/WEBP : EXIF (including UserComment with prompt and parameters), XMP, comments.
   - Videos (auto-clean) : the container metadata (the prompt is its "description").
+  Not removed: a prompt hidden inside the pixels (the "stealth" infotext of NovelAI
+  images, the stealth-pnginfo extension, some Forge versions: the lowest bit of the
+  pixel values). The rewrite keeps the pixels exactly, so such a file is reported as
+  still holding metadata.
 
 What is kept:
   - The alpha (transparency) channel, when present, also as a PNG colour key or
@@ -49,6 +53,8 @@ What is kept:
     it is applied to the pixels.
   - Every frame of an animation (with its timings and loop) and every page of a
     multi-page TIFF.
+  - The real format of a file whose name says otherwise (e.g. a PNG named .jpg), and on
+    Linux/macOS the permissions of a file that is rewritten.
 
 Dependencies: only Pillow, already included in Forge. No extra install (videos
 use the ffmpeg the web UI itself needs to write them).
@@ -59,6 +65,7 @@ from __future__ import annotations
 import html
 import io
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -125,12 +132,15 @@ def _is_supported(path: str) -> bool:
 # ---------------------------------------------------------------------------
 _MAX_FRAMES = 2000                          # max frames per animated image
 _MAX_ANIM_TOTAL_PIXELS = 256 * 1024 * 1024  # ~268 Mpx total (~1 GB in RGBA)
+_MAX_IMAGE_PIXELS = 256 * 1024 * 1024       # ~268 Mpx: above the web UIs' grid limits (100/200 MP)
 
 
 def _pixel_cap() -> int:
-    """Pixel threshold above which we refuse the image (anti decompression-bomb)."""
-    cap = getattr(Image, "MAX_IMAGE_PIXELS", None)
-    return cap if cap else 89478485  # Pillow's historical default (~89.5 Mpx)
+    """Pixel threshold above which we refuse the image (anti decompression-bomb).
+
+    Our own limit, not Pillow's global Image.MAX_IMAGE_PIXELS: other code changes that at run
+    time (an extension may raise it to 1 gigapixel, the X/Y/Z plot script resets it)."""
+    return _MAX_IMAGE_PIXELS
 
 
 def _check_bomb(size) -> None:
@@ -199,6 +209,10 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False):
 # Formats that support multiple frames (for animated images)
 _ANIMATION_FORMATS = {"GIF", "WEBP", "PNG"}
 
+# Extension whose format a file is written in, from its real (detected) format.
+_FORMAT_EXT = {"PNG": ".png", "JPEG": ".jpg", "MPO": ".jpg", "WEBP": ".webp", "TIFF": ".tif",
+               "BMP": ".bmp", "GIF": ".gif"}
+
 
 def _jpeg_sampling(im: Image.Image) -> int:
     """Chroma subsampling of a JPEG (-1 when unknown, e.g. grayscale or CMYK)."""
@@ -251,6 +265,63 @@ def _png16_colour(path: str):
     if depth != 16 or ctype not in _PNG16_COLOUR_BPP:
         return None
     return w, h, ctype, interlace
+
+
+def _text_too_big(kind: bytes, body: bytes, limit: int) -> bool:
+    """True if Pillow refuses to read this zTXt / iTXt chunk: compressed text that inflates
+    beyond limit (Pillow's own test; nothing beyond limit is ever inflated)."""
+    _key, _sep, rest = body.partition(b"\0")
+    if kind == b"zTXt":
+        data = rest[1:]  # compression method, then the zlib stream
+    else:  # iTXt: compression flag and method, language\0, translated keyword\0, text
+        fields = rest[2:].split(b"\0", 2)
+        if len(rest) < 2 or not rest[0] or len(fields) < 3:
+            return False
+        data = fields[2]
+    inflater = zlib.decompressobj()
+    try:
+        inflater.decompress(data, limit)
+    except zlib.error:
+        return False
+    return bool(inflater.unconsumed_tail)
+
+
+def _png_without_huge_text(path: str):
+    """The bytes of a PNG without the compressed text chunks Pillow refuses to read (larger
+    than PngImagePlugin.MAX_TEXT_CHUNK, 1 MiB, once inflated: e.g. a big workflow graph saved
+    compressed), or None when the file has none. They are metadata, removed anyway; every
+    other chunk is kept byte for byte."""
+    try:
+        from PIL import PngImagePlugin
+        limit = int(getattr(PngImagePlugin, "MAX_TEXT_CHUNK", 1024 * 1024))
+        drop = []
+        with open(path, "rb") as fh:
+            if fh.read(8) != _PNG_SIGNATURE:
+                return None
+            pos = 8
+            while True:
+                head = fh.read(8)
+                if len(head) < 8:
+                    break
+                length, kind = struct.unpack(">I4s", head)
+                if kind in (b"zTXt", b"iTXt") and _text_too_big(kind, fh.read(length), limit):
+                    drop.append((pos, pos + 12 + length))
+                elif kind == b"IEND":
+                    break
+                pos += 12 + length
+                fh.seek(pos)
+            if not drop:
+                return None
+            fh.seek(0)
+            data = fh.read()
+    except (OSError, ValueError, ImportError):
+        return None
+    kept, start = [], 0
+    for begin, end in drop:
+        kept.append(data[start:begin])
+        start = end
+    kept.append(data[start:])
+    return b"".join(kept)
 
 
 def _save_png16(src_path: str, tmp: str, header) -> None:
@@ -348,19 +419,53 @@ def _orientation_turn(im: Image.Image):
         return None
 
 
+# Linux/macOS: files have permission bits (Windows only a read-only flag, which must not be
+# copied onto a temporary file).
+_POSIX = os.name == "posix"
+
+
+def _mkstemp(folder: str, suffix: str):
+    """Like tempfile.mkstemp, (fd, path), but the file gets the permissions of a normal new file
+    (0o666 less the umask, as the web UI's own saves) instead of 0o600: an image it replaces
+    stays readable to other users and services (a web server, a shared group)."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for _ in range(100):
+        path = os.path.join(folder, f"tmp{os.urandom(4).hex()}{suffix}")
+        try:
+            return os.open(path, flags, 0o666), path
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"no free temporary file name in {folder}")
+
+
+def _replace(tmp: str, dst: str) -> None:
+    """os.replace(tmp, dst); on Linux/macOS a file that is replaced keeps its permissions."""
+    if _POSIX and os.path.isfile(dst):
+        try:
+            shutil.copymode(dst, tmp)
+        except OSError:
+            pass  # e.g. a filesystem without permission bits: the file is still cleaned
+    os.replace(tmp, dst)
+
+
 def strip_file(src_path: str, dst_path: str) -> None:
     """Read src_path, remove every metadata field and write to dst_path.
 
     Writes to a temporary file first and then replaces it, so an interruption
     never leaves a corrupted file in place of the original.
     Animated images (GIF/WEBP/APNG) keep all frames, timings and the loop;
-    for PNG the rewrite is lossless. A multi-page TIFF keeps every page.
+    for PNG the rewrite is lossless. A multi-page TIFF keeps every page. The file keeps
+    its real format, also when its name says otherwise (e.g. a PNG named .jpg).
     """
     ext = os.path.splitext(dst_path)[1].lower()
-    with Image.open(src_path) as im:
+    text_free = _png_without_huge_text(src_path)  # None for almost every file
+    with Image.open(src_path if text_free is None else io.BytesIO(text_free)) as im:
         _check_bomb(im.size)  # refuse oversized images (anti decompression-bomb)
         im.load()
         src_format = im.format
+        # Written in its real format: converting a mislabeled file by its name would drop
+        # its transparency or animation. Other formats (e.g. AVIF) follow the name.
+        kind = _FORMAT_EXT.get(src_format, ext)
         # A JPEG keeps its own quantization tables and subsampling (no bigger file, no
         # added loss from a different quality).
         qtables = getattr(im, "quantization", None) if src_format in ("JPEG", "MPO") else None
@@ -372,29 +477,33 @@ def strip_file(src_path: str, dst_path: str) -> None:
             loop = im.info.get("loop")  # None: a GIF without a loop block plays once
             # APNG whose still (IDAT) image is not part of the animation: read at frame 0.
             hidden_default = bool(im.info.get("default_image"))
-            frames, durations = _clean_frames(im, keep_mode=ext in (".tiff", ".tif"))
+            frames, durations = _clean_frames(im, keep_mode=kind in (".tiff", ".tif"))
         else:
             clean = _build_clean_static(im)
             turn = _orientation_turn(im)
             if turn is not None:
                 clean = clean.transpose(turn)
+    # Pillow memory-maps uncompressed sources (8-bit BMP, raw TIFF) and the with-block closes
+    # only the file: on Windows the mapping would block the in-place os.replace below. The
+    # frames and the clean image are copies. (Not inside the block: Pillow 9.5 then fails.)
+    im.close()
 
-    if ext in (".jpg", ".jpeg"):
+    if kind in (".jpg", ".jpeg"):
         out_format, save_kwargs = "JPEG", {"quality": 95}
         if qtables:
             save_kwargs = {"qtables": qtables}
             if sampling != -1:
                 save_kwargs["subsampling"] = sampling
-    elif ext == ".webp":
+    elif kind == ".webp":
         out_format, save_kwargs = "WEBP", {"quality": 95, "method": 6}
         if src_format == "WEBP" and _webp_is_lossless(src_path):
             # Lossless stays lossless; "exact" keeps the colour of fully transparent pixels.
             save_kwargs = {"lossless": True, "method": 4, "exact": True}
-    elif ext in (".tiff", ".tif"):
+    elif kind in (".tiff", ".tif"):
         out_format, save_kwargs = "TIFF", {"compression": "tiff_lzw"}  # lossless, avoids huge TIFFs
-    elif ext == ".bmp":
+    elif kind == ".bmp":
         out_format, save_kwargs = "BMP", {}
-    elif ext == ".gif":
+    elif kind == ".gif":
         out_format, save_kwargs = "GIF", {}
     else:
         out_format, save_kwargs = "PNG", {"optimize": True}
@@ -404,7 +513,7 @@ def strip_file(src_path: str, dst_path: str) -> None:
     dst_dir = os.path.dirname(dst_path) or "."
     os.makedirs(dst_dir, exist_ok=True)
 
-    fd, tmp = tempfile.mkstemp(dir=dst_dir, suffix=ext or ".png")
+    fd, tmp = _mkstemp(dst_dir, ext or ".png")
     os.close(fd)
     try:
         if is_anim and out_format == "TIFF":
@@ -444,7 +553,7 @@ def strip_file(src_path: str, dst_path: str) -> None:
             _save_static(frames[0] if is_anim else clean, tmp, out_format, save_kwargs)
         if os.path.getsize(tmp) <= 0:
             raise OSError("the cleaned file is unexpectedly empty (0 bytes)")
-        os.replace(tmp, dst_path)  # atomic replacement
+        _replace(tmp, dst_path)  # atomic replacement
     finally:
         if os.path.exists(tmp):
             try:
@@ -453,9 +562,49 @@ def strip_file(src_path: str, dst_path: str) -> None:
                 pass
 
 
+# "Stealth" infotext: a prompt hidden in the lowest bit of the pixel values (NovelAI images, the
+# sd-webui-stealth-pnginfo extension, some Forge versions), column by column after a 15-byte
+# signature: one bit per pixel in the alpha value, or three in R, G and B.
+_STEALTH_ALPHA = (b"stealth_pnginfo", b"stealth_pngcomp")
+_STEALTH_RGB = (b"stealth_rgbinfo", b"stealth_rgbcomp")
+
+
+def _has_stealth_infotext(im: Image.Image) -> bool:
+    """True if the pixels start with a stealth infotext. The rewrite keeps the pixels exactly,
+    so it keeps such a prompt too: it can only be reported. Reads the first 120 pixels."""
+    try:
+        if im.format in ("JPEG", "MPO"):
+            return False  # lossy: the lowest bits do not survive
+        w, h = im.size
+        if w * h < 40:
+            return False
+        region = im.crop((0, 0, min(w, -(-120 // h)), h)).convert("RGBA")
+        cols, data = region.size[0], region.tobytes()
+
+        def signature(pixels, bands):  # 15 bytes from those lowest bits, column by column
+            bits = [data[4 * ((i % h) * cols + i // h) + b] & 1 for i in range(pixels) for b in bands]
+            return bytes(int("".join(map(str, bits[k:k + 8])), 2) for k in range(0, 120, 8))
+
+        return (signature(40, (0, 1, 2)) in _STEALTH_RGB
+                or (w * h >= 120 and signature(120, (3,)) in _STEALTH_ALPHA))
+    except Exception:
+        return False
+
+
+def _stealth_in_file(path: str) -> bool:
+    """_has_stealth_infotext for an image file (its first frame)."""
+    try:
+        with Image.open(path) as im:
+            found = _has_stealth_infotext(im)
+        im.close()  # releases a memory map of the file (see strip_file)
+        return found
+    except Exception:
+        return False
+
+
 def _residual_metadata(path: str):
     """Reopen the file and return the metadata keys still present (best-effort
-    check): PNG text, known info keys, EXIF and typical TIFF tags."""
+    check): PNG text, known info keys, EXIF, typical TIFF tags and a stealth infotext."""
     try:
         with Image.open(path) as im:
             info = dict(im.info)
@@ -481,6 +630,8 @@ def _residual_metadata(path: str):
                         leftovers.append(f"tiff:{t}")
     except Exception:
         return []
+    if _stealth_in_file(path):
+        leftovers.append("stealth infotext (in the pixels)")
     return leftovers
 
 
@@ -632,7 +783,7 @@ def _strip_video(path: str) -> None:
     """Rewrite a video without its container metadata: a stream copy (no re-encoding) with
     the ffmpeg the web UI itself used to write it; temporary file in the same folder, then
     os.replace, so a failure never touches the original."""
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", suffix=os.path.splitext(path)[1])
+    fd, tmp = _mkstemp(os.path.dirname(path) or ".", os.path.splitext(path)[1])
     os.close(fd)
     try:
         done = subprocess.run(
@@ -644,7 +795,7 @@ def _strip_video(path: str) -> None:
             raise OSError(f"ffmpeg failed (exit code {done.returncode}) {detail}".strip())
         if os.path.getsize(tmp) <= 0:
             raise OSError("the cleaned video is unexpectedly empty (0 bytes)")
-        os.replace(tmp, path)
+        _replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             try:
@@ -802,11 +953,11 @@ def _show_notice(result, msg: str) -> None:
 
 def _write_text(path: str, text: str) -> None:
     """Write a small text file atomically (temporary file in the same folder, then replace)."""
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", suffix=".tmp")
+    fd, tmp = _mkstemp(os.path.dirname(path) or ".", ".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf8") as fh:
             fh.write(text)
-        os.replace(tmp, path)
+        _replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             try:
@@ -918,6 +1069,9 @@ def _on_image_saved(params):
         traceback.print_exc()
         _auto_clean_failed(p, path, f"error: {e}")
     else:
+        if _stealth_in_file(path):  # e.g. written by a "stealth infotext" option of the web UI
+            _auto_clean_failed(p, path, "a prompt is still hidden in the pixels (stealth infotext)")
+            return
         stripped = getattr(p, "_mr_stripped", None)
         if stripped is not None:
             stripped.append(path)
@@ -1283,7 +1437,9 @@ def ib_delete_metadata(img_file_name):
                     f"as <code>{html.escape(os.path.basename(dst))}</code>.")
         else:
             note = f"Clean copy saved as <code>{html.escape(os.path.basename(dst))}</code>."
-        return _read_geninfo(path), _msg("<b>Done.</b> " + note, "info")
+        residual = [dst] if _residual_metadata(dst) else []
+        return _read_geninfo(path), _msg("<b>Done.</b> " + note + _residual_block(residual),
+                                         "warn" if residual else "info")
     except Exception:
         _log(f"ERROR cleaning from Image Browser: {img_file_name}")
         traceback.print_exc()

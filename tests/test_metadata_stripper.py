@@ -8,11 +8,13 @@ Nothing is downloaded and nothing is written outside the system temp folder.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import importlib
 import io
 import os
 import random
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -107,6 +109,43 @@ def bmp_v4(img):
 def mean_diff(a, b):
     """Mean absolute difference per sample of two RGB images of the same size."""
     return sum(ImageStat.Stat(ImageChops.difference(a.convert("RGB"), b.convert("RGB"))).mean) / 3
+
+
+def stealth(img, text, rgb=False, compressed=True):
+    """img with text hidden in the lowest bit of its pixel values, as the "stealth pnginfo"
+    writers do (NovelAI, the sd-webui-stealth-pnginfo extension, some Forge versions): a
+    signature, the length in bits, the data; one bit per pixel in the alpha value (three, in
+    R, G and B, for the RGB variant), column by column."""
+    data = gzip.compress(text.encode()) if compressed else text.encode()
+    sig = "stealth_" + ("rgb" if rgb else "png") + ("comp" if compressed else "info")
+    bits = [int(b) for b in "".join(f"{c:08b}" for c in sig.encode() + struct.pack(">I", len(data) * 8) + data)]
+    out = img.convert("RGB" if rgb else "RGBA")
+    px, (w, h), i = out.load(), out.size, 0
+    for x in range(w):
+        for y in range(h):
+            value = list(px[x, y])
+            for band in ((0, 1, 2) if rgb else (3,)):
+                if i < len(bits):
+                    value[band] = (value[band] & ~1) | bits[i]
+                    i += 1
+            px[x, y] = tuple(value)
+    return out
+
+
+def pages(path, mode=None):
+    """(mode, size, pixels) of every page or frame of an image file (converted to mode, if
+    given). The file is closed afterwards: an image still open can keep the file
+    memory-mapped (Windows then refuses to replace or delete it)."""
+    im = Image.open(path)
+    try:
+        found = []
+        for i in range(getattr(im, "n_frames", 1)):
+            im.seek(i)
+            frame = im.convert(mode) if mode else im
+            found.append((frame.mode, frame.size, frame.tobytes()))
+        return found
+    finally:
+        im.close()
 
 
 def cp1252_console():
@@ -516,12 +555,103 @@ class CoreCleaning(Base):
                 with Image.open(dst) as out:
                     out.load()
 
+    def test_png_with_huge_compressed_text_is_cleaned(self):
+        # Pillow refuses a compressed text chunk larger than 1 MiB once inflated (e.g. a big
+        # workflow graph saved compressed): the files with the most metadata could not be
+        # cleaned at all. The chunk can also come after the image data.
+        big = (SECRET + " ") * (PngImagePlugin.MAX_TEXT_CHUNK // len(SECRET) + 1)
+        img, flipped = gradient("RGBA"), gradient("RGBA").transpose(Image.FLIP_LEFT_RIGHT)
+        for name in ("ztxt.png", "itxt.png", "after-idat.png", "anim.png", "small.png"):
+            info = png_info(parameters=SECRET)
+            if name == "itxt.png":
+                info.add_itxt("XML:com.adobe.xmp", big, zip=True)
+            elif name == "small.png":  # a compressed chunk Pillow reads: nothing changes for it
+                info.add_text("workflow", SECRET * 10, zip=True)
+            elif name != "after-idat.png":
+                info.add_text("workflow", big, zip=True)
+            src = self.path("in", name)
+            frames = [img, flipped] if name == "anim.png" else [img]
+            img.save(src, pnginfo=info, **({"save_all": True, "append_images": [flipped], "duration": [100, 150]}
+                                           if name == "anim.png" else {}))
+            if name == "after-idat.png":
+                data = raw(src)
+                end = data.rindex(b"IEND") - 4
+                with open(src, "wb") as fh:
+                    fh.write(data[:end] + png_chunk(b"zTXt", b"workflow\x00\x00" + zlib.compress(big.encode()))
+                             + data[end:])
+            before = raw(src)
+            dst = self.path("out", name)
+            with self.subTest(name):
+                self.assertEqual(self.mr._png_without_huge_text(src) is None, name == "small.png")
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                self.assertTrue(raw(src) == before, name)
+                self.assertEqual([k for k, _ in png_chunks(dst) if k in (b"tEXt", b"zTXt", b"iTXt")], [], name)
+                self.assertTrue(pages(dst) == [("RGBA", f.size, f.tobytes()) for f in frames], name)
+
+    def test_mislabeled_file_keeps_its_real_format(self):
+        # The output format followed the name, not the content: a transparent PNG saved as .jpg
+        # (e.g. a download) became an opaque JPEG showing the hidden colours, an animation
+        # named .jpg lost every frame but the first, a PNG named .gif lost colours.
+        sticker = Image.new("RGBA", (16, 16), (3, 0, 4, 0))
+        sticker.paste((200, 10, 10, 255), (4, 4, 12, 12))
+        frames = [noise("RGBA", seed=i) for i in (1, 2, 3)]
+        gifs = [Image.new("P", (16, 16), i) for i in range(3)]
+        for f in gifs:
+            f.putpalette([v for i in range(256) for v in (i, 255 - i, (i * 3) % 256)])
+        cases = (("sticker.jpg", "PNG", [sticker], {"pnginfo": png_info(parameters=SECRET)}),
+                 ("anim.jpg", "WEBP", frames, {"lossless": True, "exif": exif_bytes(), "duration": 100}),
+                 ("clip.jpeg", "GIF", gifs, {"comment": SECRET_B, "duration": 80, "loop": 0}),
+                 ("photo.gif", "PNG", [noise()], {"pnginfo": png_info(parameters=SECRET)}))
+        for name, fmt, imgs, kwargs in cases:
+            src = self.path("in", name)
+            if len(imgs) > 1:
+                kwargs = dict(kwargs, save_all=True, append_images=imgs[1:])
+            imgs[0].save(src, format=fmt, **kwargs)
+            expected = pages(src, "RGBA")
+            self.assertEqual(len(expected), len(imgs))
+            for dst in (self.path("out", name), src):  # a copy, then in place (overwrite mode)
+                with self.subTest(dst):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    with Image.open(dst) as out:
+                        self.assertEqual(out.format, fmt)
+                    self.assertTrue(pages(dst, "RGBA") == expected, f"{dst}: pixels, frames or transparency changed")
+
     def test_in_place_rewrite_keeps_no_temp_files(self):
         src = self.path("in", "a.png")
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
         self.mr.strip_file(src, src)
         self.assertNoSecret(src)
         self.assertEqual(sorted(os.listdir(os.path.dirname(src))), ["a.png"])
+
+    def test_in_place_rewrite_of_memory_mapped_sources(self):
+        # Pillow memory-maps uncompressed 8-bit BMP and TIFF files (grey, palette, RGBA,
+        # 16-bit): the mapping of the source stayed alive, and on Windows it blocked the
+        # in-place replace (overwrite mode: "Access is denied", the prompt stayed).
+        gray = gradient().convert("L")
+        cases = (("gray.bmp", [gray]), ("gray.tif", [gray]), ("rgba.tif", [gradient("RGBA")]),
+                 ("deep.tif", [Image.new("I;16", (48, 32), 25000)]),
+                 ("pages.tif", [gray, gray.transpose(Image.FLIP_LEFT_RIGHT)]))
+        for name, imgs in cases:
+            src = self.path("in", name)
+            kwargs = {} if name.endswith(".bmp") else {"description": SECRET}
+            if len(imgs) > 1:
+                kwargs.update(save_all=True, append_images=imgs[1:])
+            imgs[0].save(src, **kwargs)
+            self.mr.strip_file(src, src)
+            self.assertNoSecret(src)
+            self.assertEqual(pages(src), [(im.mode, im.size, im.tobytes()) for im in imgs], name)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(src))), sorted(name for name, _ in cases))
+        # The same, portably (a mapping blocks the replace on Windows only): nothing stays mapped.
+        opened, real_open = [], Image.open
+        with mock.patch.object(Image, "open", lambda *a, **k: opened.append(real_open(*a, **k)) or opened[-1]):
+            self.mr.strip_file(self.path("in", "gray.bmp"), self.path("out", "gray.bmp"))
+        self.assertTrue(opened)
+        mapped = [getattr(im, "map", None) is not None for im in opened]
+        for im in opened:
+            im.close()
+        self.assertEqual(mapped, [False] * len(opened))
 
     def test_oversized_image_is_refused_without_output(self):
         # A PNG header that declares 100000 x 100000 pixels (a decompression bomb).
@@ -535,6 +665,19 @@ class CoreCleaning(Base):
         with self.assertRaises(Exception):
             self.mr.strip_file(src, dst)
         self.assertFalse(os.path.exists(dst))
+
+    def test_pixel_cap_does_not_depend_on_other_extensions(self):
+        # The cap was Pillow's global limit, which other code changes at run time: an extension
+        # raising it to 1 gigapixel let a crafted file of a few MB through, the X/Y/Z plot
+        # script resetting it made large grids and upscales (over ~89 Mpx) fail to clean.
+        old = Image.MAX_IMAGE_PIXELS
+        self.addCleanup(setattr, Image, "MAX_IMAGE_PIXELS", old)
+        for value in (old, None, 1_000_000_000):
+            Image.MAX_IMAGE_PIXELS = value
+            self.mr._check_bomb((12288, 7680))  # a ~94 Mpx grid
+            self.mr._check_bomb((16384, 16384))  # an 8x upscale of 2048 x 2048
+            with self.assertRaises(ValueError):
+                self.mr._check_bomb((30000, 30000))
 
     def test_residual_check_detects_metadata(self):
         src = self.path("in", "a.png")
@@ -1161,6 +1304,133 @@ class UploadsAndButtons(Base):
         self.assertIn("cleaned: 1", report)
         self.assertIn("Done.", ib_status)
         self.assertNoSecret(lib)
+
+
+class FilePermissions(Base):
+    """On Linux/macOS every file the extension wrote became mode 0o600 (tempfile.mkstemp):
+    other users and services (a web server, a shared group) could no longer read images that
+    were readable before the cleaning."""
+
+    def spy(self, posix=True):
+        """Record the permissions each temporary file is created with, and the copymode calls."""
+        created, copied = [], []
+        real_open, real_copymode = os.open, shutil.copymode
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            if flags & os.O_CREAT and os.path.basename(os.fspath(path)).startswith("tmp"):
+                created.append(mode)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        def spy_copymode(src, dst, **kwargs):
+            copied.append((src, os.path.dirname(dst) == os.path.dirname(src), os.path.getsize(dst) > 0))
+            return real_copymode(src, dst, **kwargs)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(self.mr, "_POSIX", posix, create=True))
+        stack.enter_context(mock.patch.object(os, "open", spy_open))
+        stack.enter_context(mock.patch.object(shutil, "copymode", spy_copymode))
+        self.addCleanup(stack.close)
+        return created, copied
+
+    def test_written_files_get_the_permissions_of_a_normal_save(self):
+        created, copied = self.spy()
+        src = self.path("in", "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        self.mr.strip_file(src, self.path("out", "a.png"))  # a new file (dedicated folder, copy)
+        self.assertEqual((created, copied), ([0o666], []))  # 0o666 less the umask, as the host's saves
+        self.mr.strip_file(src, src)  # a file replaced (auto-clean, overwrite): keeps its permissions
+        self.assertEqual(copied, [(src, True, True)])
+        # The sidecar .txt and the videos are written the same way.
+        txt = self.path("in", "a.txt")
+        self.mr._write_text(txt, "new")
+        self.mr._write_text(txt, "again")
+        video = self.path("in", "a.mp4")
+        with open(video, "wb") as fh:
+            fh.write(b"video-" + SECRET_B)
+
+        def ffmpeg(cmd, **kwargs):
+            with open(cmd[-1], "wb") as fh:
+                fh.write(b"video-")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        with mock.patch.object(subprocess, "run", ffmpeg):
+            self.mr._strip_video(video)
+        self.assertEqual(created, [0o666] * 5)
+        self.assertEqual([c[0] for c in copied], [src, txt, video])
+        self.assertEqual(sorted(os.listdir(os.path.dirname(src))), ["a.mp4", "a.png", "a.txt"])
+
+    def test_permissions_untouched_on_windows_or_when_not_supported(self):
+        src = self.path("in", "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        created, copied = self.spy(posix=False)  # Windows: only a read-only flag, never copied
+        self.mr.strip_file(src, src)
+        self.assertEqual(copied, [])
+        self.assertNoSecret(src)
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        with mock.patch.object(self.mr, "_POSIX", True, create=True), \
+                mock.patch.object(shutil, "copymode", side_effect=OSError("no permission bits here")):
+            self.mr.strip_file(src, src)  # a filesystem without permission bits: still cleaned
+        self.assertNoSecret(src)
+        self.assertEqual(os.listdir(os.path.dirname(src)), ["a.png"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
+    def test_real_permissions_on_posix(self):
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        src = self.path("in", "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        os.chmod(src, 0o640)
+        self.mr.strip_file(src, src)
+        self.assertEqual(stat.S_IMODE(os.stat(src).st_mode), 0o640)
+        dst = self.path("out", "a.png")
+        self.mr.strip_file(src, dst)
+        self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o644)
+
+
+class StealthInfotext(Base):
+    """A prompt hidden inside the pixels survives the pixel-exact rewrite: the file must be
+    reported as not clean instead of passing the check."""
+
+    def stamped(self, name, rgb=False, compressed=True):
+        img = stealth(gradient("RGBA", (64, 64)), '{"prompt": "%s"}' % SECRET, rgb, compressed)
+        path = self.path("in", name)
+        img.save(path, pnginfo=png_info(Software="NovelAI", Comment=SECRET))
+        return img, path
+
+    def test_stealth_infotext_is_reported(self):
+        for name, rgb, compressed in (("alpha.png", False, True), ("alpha-text.png", False, False),
+                                      ("rgb.png", True, True)):
+            img, src = self.stamped(name, rgb, compressed)
+            dst = self.path("out", name)
+            self.mr.strip_file(src, dst)
+            self.assertNotIn(SECRET_B, raw(dst))
+            self.assertNotEqual(self.mr._residual_metadata(dst), [], name)
+        # Every report says so: uploads, Batch from Directory, the PNG Info and Image Browser buttons.
+        status, _, _ = self.mr.clean_single(src)
+        self.assertIn("still detected", status)
+        self.assertIn("still detected", self.mr.clean_directory(os.path.dirname(src), False))
+        _, status = self.mr.pnginfo_clean(img.copy(), "rgb.png")
+        self.assertIn("still detected", status)
+        _, status = self.mr.ib_delete_metadata(src)
+        self.assertIn("still detected", status)
+
+    def test_stealth_infotext_is_reported_by_auto_clean(self):
+        p = types.SimpleNamespace()
+        script = self.mr.MetadataRemovalScript()
+        script.process(p, True)
+        img, path = self.stamped("00001-123.png")
+        self.mr._on_image_saved(forge_stubs.ImageSaveParams(img, p, path, {"parameters": SECRET}))
+        self.assertEqual(p._mr_failed, [path])
+        processed = types.SimpleNamespace(images=[], comments="")
+        script.postprocess(p, processed, True)
+        self.assertIn("could NOT be cleaned", processed.comments)
+        # An ordinary image (random lowest bits) is not reported.
+        p = types.SimpleNamespace()
+        script.process(p, True)
+        path = self.path("in", "00002-123.png")
+        noise("RGBA", (64, 64)).save(path, pnginfo=png_info(parameters=SECRET))
+        self.mr._on_image_saved(forge_stubs.ImageSaveParams(img, p, path, {"parameters": SECRET}))
+        self.assertNoSecret(path)
+        self.assertEqual(p._mr_failed, [])
 
 
 class Settings(Base):
