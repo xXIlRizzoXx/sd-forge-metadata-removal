@@ -34,13 +34,15 @@ The extension works in **four places**:
    - **Batch from Directory** → clean every image in a folder on disk
      (with a progress bar; *Include subfolders* option, which also enters subfolders
      reached through a junction or a symlink, each folder once). Images in a format it
-     cannot clean (AVIF, JXL, HEIF) and folders it cannot read are listed in the summary.
-     It is not available when the web UI is launched with `--hide-ui-dir-config`.
+     cannot clean (AVIF, JXL, HEIF) and folders it cannot read are listed in the summary;
+     images that could not be cleaned are named with their subfolder (the console lists all
+     of them). It is not available when the web UI is launched with `--hide-ui-dir-config`.
 
 3. **"Delete metadata" button in the Image Browser**
    Next to the *Delete* button of the
    [images-browser](https://github.com/AlUlkesh/stable-diffusion-webui-images-browser)
-   extension: cleans the currently selected image while you browse your library.
+   extension: cleans the currently selected image while you browse your library. Its
+   *Generation Info* box is emptied only when the selected file itself was overwritten clean.
 
 4. **"Remove metadata" button in the PNG Info tab**
    Below the *Source* image: cleans the uploaded image and offers it as a **clean
@@ -69,7 +71,11 @@ modes**:
   is replaced (so re-cleaning updates the copy, without creating duplicates). Images whose
   name already ends with the suffix are skipped as clean copies: the summary counts them
   and names any that still holds metadata while its original is not next to it.
-- **Overwrite the original image** → rewrites the file directly, no copies. A `.txt` file
+- **Overwrite the original image** → rewrites the file directly, no copies. The file keeps
+  its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
+  Through a file symlink, the image it points to is rewritten and the link stays; an image
+  that also has other names (hard links) is reported, because those names still lead to the
+  old file with its metadata. A `.txt` file
   with the same name that holds the prompt (written by the web UI's *save_txt* option) is
   left as it is: the summary and the Image Browser button warn about it.
 
@@ -118,7 +124,9 @@ Image Browser button and, for automatic cleaning, below the image gallery).
 - The **pixels**: for PNG (16-bit colour PNG included), lossless WEBP and TIFF the rewrite
   is **lossless**; JPEG is re-encoded with its **original quality settings** (quantization
   tables and chroma subsampling), so it does not grow; lossy WEBP is re-encoded at quality
-  95. GIF animations without transparency keep their colours; a GIF with transparency may
+  95. A JPEG or lossy WEBP is re-encoded at every cleaning, so cleaning the same file again
+  (e.g. the overwrite mode run twice on a folder) adds a little loss each time. GIF
+  animations without transparency keep their colours; a GIF with transparency may
   shift slightly in colour (the GIF encoder reduces its colours again).
 - The **orientation** of photos (e.g. from a phone): the EXIF orientation is removed with
   the rest of the metadata, so it is applied to the pixels and the image stays upright.
@@ -192,7 +200,8 @@ extension also runs an automatic check and reports in the summary (and below the
 Browser button) any files where metadata might have remained, including a prompt hidden in
 the pixels. *Batch from Directory* also lists the images it cannot clean (AVIF, JXL, HEIF)
 and any folder it could not read. In overwrite mode, the summary and the Image Browser
-button also list the `.txt` files next to the images that still hold the prompt.
+button also list the `.txt` files next to the images that still hold the prompt, and the
+images whose other names (hard links) still lead to the old file.
 
 ## Security and robustness
 
@@ -207,8 +216,8 @@ publication) and includes several protections:
 - **Paths**: the dedicated folder name is reduced to a simple name, so a wrong value in
   Settings cannot write outside the images root, and a copy suffix that is not a plain name
   part is not used, so a copy is never written into another folder; with *Include
-  subfolders* on, cleaning from a drive root (e.g. `C:\`) is refused **in all modes**, also
-  through a link, and a
+  subfolders* on, cleaning from a drive root (e.g. `C:\`, also typed as just `C:`) is refused
+  **in all modes**, also through a link, and a
   link to a whole drive inside the folder is not followed. When the web UI is launched with
   `--hide-ui-dir-config`, *Batch from Directory* is disabled, like the web UI's own
   batch-from-directory features.
@@ -216,7 +225,9 @@ publication) and includes several protections:
   automatically get a numeric suffix, without deleting pre-existing files, also when
   several operations run at the same time.
 - **Safe writing**: each file is written to a temporary file first and then replaced
-  atomically; an empty (0-byte) save is refused so the original is never ruined.
+  atomically; an empty (0-byte) save is refused so the original is never ruined. If the web
+  UI is closed in the middle of a write, the unfinished temporary file keeps a name that says
+  what it is (`.metadata-removal-….tmp`) and is never taken for an image; it can be deleted.
 - **Best-effort auto-clean**: if automatic cleaning fails for a file, a **visible
   warning** appears in the UI, in the text **below the image gallery** (AUTOMATIC1111 also
   shows it as a pop-up), and the console lists the files, so you know they may still

@@ -123,6 +123,31 @@ versioning follows [SemVer](https://semver.org/).
 - An **unknown save mode** in the settings (e.g. `config.json` edited by hand or set through
   the API) now counts as the default dedicated folder: it worked as copy mode without its
   suffix check, so every run copied the copies again (`a_clean_clean.png`, …).
+- **Batch from Directory**: a bare drive letter (e.g. `F:`) with *Include subfolders* is now
+  refused like `F:\`. It named the web UI's current folder on that drive, so typed with the
+  web UI's own drive it scanned (and in overwrite mode rewrote) the whole install folder and
+  its linked output folders. A drive letter without a backslash (`F:photos`) is now read from
+  the drive root.
+- **Overwrite mode** (*Batch from Directory*, the Image Browser button) keeps each image's
+  modification date and, on Windows, its *Hidden* flag: every cleaned image got the time of
+  the cleaning as its date (a gallery sorted by date put them all on top) and hidden images
+  became visible.
+- **Overwrite mode** on a **file symlink** rewrites the image it points to and keeps the link:
+  the link was replaced by a clean copy while the real image kept its prompt, under a report
+  saying the originals were overwritten. An image that also has other names (**hard links**)
+  is now reported: those names still lead to the old file with its metadata.
+- The **temporary file** left behind when the web UI is closed while an image is being written
+  is now named `.metadata-removal-….tmp`: it was an anonymous `tmpXXXXXXXX.png` that the Image
+  Browser listed and that every later *Batch from Directory* run reported as an error.
+- **Batch from Directory** names each image that could not be cleaned with its subfolder, and
+  the console lists every one of them: the console gave only the count and the summary named
+  the first 20 by file name alone (the same name repeats in every date folder), so the others,
+  which keep their prompt in overwrite mode, could not be found. *Batch Process* failures are
+  logged too.
+- The Image Browser **Delete metadata** button no longer empties the *Generation Info* box when
+  the selected file was not rewritten (dedicated-folder or copy mode, an error, an unsupported
+  image): a JPEG, WEBP or GIF original that still held its prompt looked clean, and the box is
+  what the Image Browser's *Send to* buttons paste.
 
 ## [1.0.0] — 2026-06-25
 

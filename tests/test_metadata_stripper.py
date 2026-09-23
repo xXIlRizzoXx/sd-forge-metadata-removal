@@ -667,6 +667,39 @@ class CoreCleaning(Base):
         self.assertNoSecret(src)
         self.assertEqual(sorted(os.listdir(os.path.dirname(src))), ["a.png"])
 
+    def test_temporary_file_left_by_a_killed_run_is_not_taken_for_an_image(self):
+        # Closing the console while a file is written leaves its temporary file behind (no
+        # cleanup runs): it was named tmpXXXXXXXX.png, so the next Batch from Directory run took
+        # it for an image ("errors: 1" for a file the user never made) and the Image Browser
+        # listed it.
+        folder = os.path.dirname(self.path("day", "00001-1.png"))
+        src = os.path.join(folder, "00001-1.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        made, real_mkstemp = [], self.mr._mkstemp
+
+        def mkstemp(where, suffix):
+            fd, path = real_mkstemp(where, suffix)
+            made.append(path)
+            return fd, path
+
+        with mock.patch.object(self.mr, "_mkstemp", mkstemp):
+            self.mr.strip_file(src, src)  # in place (overwrite mode, automatic cleaning)
+            self.mr.ib_delete_metadata(src)  # into the dedicated folder
+        self.assertEqual(len(made), 3)
+        for path in made:
+            self.assertFalse(self.mr._is_supported(path), path)
+            self.assertIn("metadata-removal", os.path.basename(path))  # says what made it
+        with Image.open(os.path.join(self.root, "Metadata Removal", "00001-1.png")) as im:
+            self.assertEqual(im.format, "PNG")
+        # What a killed run leaves next to the image: the start of the temporary file.
+        with open(made[0], "wb") as fh:
+            fh.write(raw(src)[:300])
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("Images found: 1 — cleaned: 1 — errors: 0", report)
+        self.assertNoSecret(src)
+
     def test_in_place_rewrite_of_memory_mapped_sources(self):
         # Pillow memory-maps uncompressed 8-bit BMP and TIFF files (grey, palette, RGBA,
         # 16-bit): the mapping of the source stayed alive, and on Windows it blocked the
@@ -1350,6 +1383,129 @@ class BatchFromDirectory(Base):
         self.opts.mr_output_mode = self.mr.MODE_COPY
         self.assertNotIn(".txt", self.mr.clean_directory(folder, False))
 
+    def test_overwrite_mode_keeps_the_file_dates(self):
+        # The rewrite is a new file that replaces the original: every image got the cleaning
+        # time as its date (date-sorted galleries such as the Image Browser put them all on top).
+        folder = self.make_folder()
+        old = 1_600_000_000  # September 2020
+        names = ("a.png", "b.jpg", os.path.join("sub", "c.png"))
+        for name in names:
+            os.utime(os.path.join(folder, name), (old, old))
+        lib = self.path("lib", "00016-1.png")
+        gradient().save(lib, pnginfo=png_info(parameters=SECRET))
+        os.utime(lib, (old, old))
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        self.assertIn("cleaned: 3 — errors: 0", self.mr.clean_directory(folder, True))
+        self.assertIn("Done.", self.mr.ib_delete_metadata(lib)[1])
+        for path in [os.path.join(folder, name) for name in names] + [lib]:
+            self.assertNoSecret(path)
+            self.assertAlmostEqual(os.path.getmtime(path), old, delta=2, msg=path)
+        # A new file (a clean copy) gets the time it is written, as any new file.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        self.mr.clean_directory(folder, False)
+        self.assertGreater(os.path.getmtime(os.path.join(folder, "a_clean.png")), old + 1000)
+
+    @unittest.skipUnless(os.name == "nt", "the Hidden attribute exists on Windows only")
+    def test_overwrite_mode_keeps_a_hidden_file_hidden(self):
+        import ctypes
+        src = self.path("lib", "hidden.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        self.assertTrue(ctypes.windll.kernel32.SetFileAttributesW(src, 0x2 | 0x20))  # Hidden + Archive
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        self.assertIn("Done.", self.mr.ib_delete_metadata(src)[1])
+        self.assertNoSecret(src)
+        self.assertTrue(os.stat(src).st_file_attributes & 0x2, "the image is no longer hidden")
+
+    def file_link(self, target, link):
+        """A file symlink to target (skips the test where this system cannot make one, e.g.
+        Windows without Developer Mode or admin rights)."""
+        try:
+            os.symlink(os.path.realpath(target), link)
+        except (AttributeError, NotImplementedError, OSError) as e:
+            self.skipTest(f"cannot make a file symlink here: {e}")
+        return link
+
+    def test_overwrite_mode_cleans_the_file_a_symlink_points_to(self):
+        # os.replace swaps the directory entry: the link became an independent clean copy and
+        # the real image kept its prompt, under a report saying the originals were overwritten.
+        target = self.path("pics", "library", "b.png")
+        gradient().save(target, pnginfo=png_info(parameters=SECRET))
+        link = self.file_link(target, self.path("pics", "favorites", "s.png"))
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        self.assertIn("cleaned: 1 — errors: 0", self.mr.clean_directory(os.path.dirname(link), False))
+        self.assertTrue(os.path.islink(link))
+        self.assertNoSecret(target)
+        gradient().save(target, pnginfo=png_info(parameters=SECRET))
+        self.assertIn("Done.", self.mr.ib_delete_metadata(link)[1])
+        self.assertTrue(os.path.islink(link))
+        self.assertNoSecret(target)
+        # The link and the file it points to in the same run: one file, rewritten once.
+        gradient().save(target, pnginfo=png_info(parameters=SECRET))
+        with mock.patch.object(self.mr, "strip_file", wraps=self.mr.strip_file) as spy:
+            report = self.mr.clean_directory(os.path.join(self.tmp, "pics"), True)
+        self.assertIn("cleaned: 2 — errors: 0", report)
+        self.assertEqual(spy.call_count, 1)
+        self.assertTrue(os.path.islink(link))
+        self.assertNoSecret(target)
+
+    def test_overwrite_mode_warns_about_other_hard_links(self):
+        # A hard link is a second name of the same file: the rewrite gives this name a new file
+        # and the other name keeps the old one, prompt included, under an all-good report. It
+        # cannot be rewritten in place safely, so the report says so.
+        original = self.path("library", "h.png")
+        gradient().save(original, pnginfo=png_info(parameters=SECRET))
+        link = self.path("favorites", "h.png")
+        try:
+            os.link(original, link)
+        except (AttributeError, NotImplementedError, OSError) as e:
+            self.skipTest(f"cannot make a hard link here: {e}")
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(os.path.dirname(link), False)
+        self.assertIn("cleaned: 1 — errors: 0", report)
+        self.assertIn("hard link", report)
+        self.assertIn("#d97706", report)  # the warning colour, not the all-good one
+        self.assertNoSecret(link)
+        os.remove(link)
+        os.link(original, link)
+        _, status = self.mr.ib_delete_metadata(link)
+        self.assertIn("hard link", status)
+        self.assertIn("#d97706", status)
+        plain = self.path("plain", "p.png")  # an ordinary file: nothing to say
+        gradient().save(plain, pnginfo=png_info(parameters=SECRET))
+        self.assertNotIn("hard link", self.mr.clean_directory(os.path.dirname(plain), False))
+        self.assertNotIn("hard link", self.mr.ib_delete_metadata(plain)[1])
+
+    def test_every_failed_file_is_named_with_its_folder(self):
+        # A file that fails keeps its prompt (overwrite mode): the console said only "22
+        # error(s)", the report listed 20 bare names (the same grid-0000.png of every date
+        # folder) and the other files not at all, so they could not be found.
+        buf = io.BytesIO()
+        noise(size=(64, 64)).save(buf, format="PNG", pnginfo=png_info(parameters=SECRET))
+        broken = buf.getvalue()[:buf.getvalue().index(b"IDAT") + 200]  # an interrupted save
+        failed = []
+        for day in ("2026-09-01", "2026-09-02"):
+            for n in range(11):
+                failed.append(self.path("grids", day, f"grid-{n:04d}.png"))
+                with open(failed[-1], "wb") as fh:
+                    fh.write(broken)
+        gradient().save(self.path("grids", "good.png"), pnginfo=png_info(parameters=SECRET))
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        console = io.StringIO()
+        with contextlib.redirect_stdout(console):
+            report = self.mr.clean_directory(os.path.join(self.tmp, "grids"), True)
+        self.assertIn("Images found: 23 — cleaned: 1 — errors: 22", report)
+        for path in failed:
+            self.assertIn(path, console.getvalue())
+            self.assertIn(SECRET_B, raw(path))
+        for day in ("2026-09-01", "2026-09-02"):
+            self.assertIn(f"<code>{html.escape(os.path.join(day, 'grid-0000.png'))}</code>", report)
+        # A name the console cannot show does not stop the run.
+        odd = self.path("grids-猫", "a.png")
+        with open(odd, "wb") as fh:
+            fh.write(broken)
+        with cp1252_console():
+            self.assertIn("errors: 1", self.mr.clean_directory(os.path.dirname(odd), False))
+
     def test_missing_and_empty_input(self):
         self.assertIn("Please enter", self.mr.clean_directory("", False))
         self.assertIn("not found", self.mr.clean_directory(os.path.join(self.tmp, "nope"), False))
@@ -1358,6 +1514,34 @@ class BatchFromDirectory(Base):
         root = os.path.abspath(os.sep)
         report = self.mr.clean_directory(root, True)
         self.assertIn("Refusing", report)
+
+    @unittest.skipUnless(os.name == "nt", "drive letters exist on Windows only")
+    def test_bare_drive_letter_with_subfolders_is_refused(self):
+        # "F:" names the process's current folder on drive F:, not its root: typed with the web
+        # UI's own drive letter it scanned (and in overwrite mode rewrote) the whole install
+        # folder, its linked output folders included, instead of being refused like "F:\".
+        card = self.path("install", "html", "card.png")
+        gradient().save(card, pnginfo=png_info(parameters=SECRET))
+        before = raw(card)
+        old_cwd = os.getcwd()
+        os.chdir(os.path.join(self.tmp, "install"))  # the web UI runs from its install folder
+        self.addCleanup(os.chdir, old_cwd)  # before the temp folder is removed
+        inside, real_collect = self.mr._canon(self.tmp), self.mr._collect_folder_files
+
+        def collect(folder, *args, **kwargs):  # a test never scans a real drive
+            if not self.mr._is_within(self.mr._canon(folder), inside):
+                raise AssertionError(f"scanned outside the test folder: {folder}")
+            return real_collect(folder, *args, **kwargs)
+
+        drive = os.path.splitdrive(os.getcwd())[0]
+        with mock.patch.object(self.mr, "_collect_folder_files", collect):
+            for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER):
+                self.opts.mr_output_mode = mode
+                for typed in (drive, drive.lower(), drive + "."):
+                    with self.subTest(mode=mode, typed=typed):
+                        self.assertIn("Refusing", self.mr.clean_directory(typed, True))
+        self.assertEqual(raw(card), before)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal")))
 
     def test_folder_name_cannot_escape_images_root(self):
         self.opts.mr_folder_name = os.path.join("..", "..", "escaped")
@@ -1726,6 +1910,43 @@ class UploadsAndButtons(Base):
         self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "00016-385795048.png"))
         self.assertEqual(raw(src), before)
 
+    def test_image_browser_info_box_is_emptied_only_when_the_original_is_clean(self):
+        # The box shows what the Image Browser read from the selected file (the EXIF of a JPEG
+        # or WEBP, a GIF comment, ...): emptying it after a copy was made, or after an error,
+        # made an original that still holds its prompt look clean (and its Send to buttons
+        # pasted the last generation's parameters instead).
+        def unchanged(box):
+            return isinstance(box, dict) and box.get("__type__") == "update" and "value" not in box
+
+        jpg = self.path("lib", "grid-0000.jpg")
+        gradient().save(jpg, exif=exif_bytes())
+        before = raw(jpg)
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY):
+            self.opts.mr_output_mode = mode
+            box, status = self.mr.ib_delete_metadata(jpg)
+            self.assertIn("Done.", status)
+            self.assertTrue(unchanged(box), f"{mode}: {box!r}")
+        avif = self.path("lib", "x.avif")  # listed by the Image Browser, not cleaned here
+        with open(avif, "wb") as fh:
+            fh.write(b"never decoded " + SECRET_B)
+        for selected in (avif, ""):
+            box, status = self.mr.ib_delete_metadata(selected)
+            self.assertTrue(unchanged(box), repr(box))
+            self.assertIn("supported image", status)
+        with mock.patch.object(self.mr, "strip_file", side_effect=OSError("file locked")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY, self.mr.MODE_OVERWRITE):
+                self.opts.mr_output_mode = mode
+                box, status = self.mr.ib_delete_metadata(jpg)
+                self.assertTrue(unchanged(box), f"{mode}: {box!r}")
+                self.assertIn("Error", status)
+        self.assertEqual(raw(jpg), before)
+        # Overwritten: the selected file itself is clean now.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        box, status = self.mr.ib_delete_metadata(jpg)
+        self.assertEqual(box, "")
+        self.assertNoSecret(jpg)
+
     def test_cleaning_the_same_image_again_keeps_one_copy(self):
         # Every click wrote another byte-identical 00016-385795048_1.png, _2.png, ...
         src = self.path("lib", "00016-385795048.png")
@@ -1831,7 +2052,7 @@ class FilePermissions(Base):
         real_open, real_copymode = os.open, shutil.copymode
 
         def spy_open(path, flags, mode=0o777, *args, **kwargs):
-            if flags & os.O_CREAT and os.path.basename(os.fspath(path)).startswith("tmp"):
+            if flags & os.O_CREAT and os.path.basename(os.fspath(path)).startswith(self.mr._TMP_PREFIX):
                 created.append(mode)
             return real_open(path, flags, mode, *args, **kwargs)
 

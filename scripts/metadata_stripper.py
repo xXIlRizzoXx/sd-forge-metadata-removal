@@ -24,7 +24,8 @@ What it adds:
        - Batch from Directory → cleans every image in a folder on disk (with
          subfolders: also those reached through a junction or a symlink, each
          folder once). Images in a format it cannot clean (AVIF, JXL, HEIF) and
-         folders it cannot read are listed in the summary. Disabled when the web
+         folders it cannot read are listed in the summary, images that failed with
+         their subfolder (all of them in the console). Disabled when the web
          UI is launched with --hide-ui-dir-config.
 
   3) A "Delete metadata" button inside the Image Browser extension
@@ -41,7 +42,10 @@ the same time never take the same name. An unknown value of that setting counts 
 the default. In copy mode, images whose name ends with the suffix are treated as
 clean copies (the summary counts them and names any that still holds metadata
 without its original next to it). When overwriting, a <name>.txt next to an image
-that still holds the prompt (the web UI's "save_txt" file) is reported, never deleted.
+that still holds the prompt (the web UI's "save_txt" file) is reported, never deleted;
+the image keeps its modification date (and on Windows its Hidden flag), a file symlink
+has the image it points to rewritten, and an image with other names (hard links) is
+reported: those names still lead to the old file.
 
 What is removed (everything the "PNG Info" tab could read):
   - PNG : all text chunks (parameters, prompt, workflow, Comment,
@@ -58,7 +62,8 @@ What is kept:
     in a 32-bit BMP.
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
     is lossless; JPEG keeps its own quality settings (quantization tables,
-    subsampling); lossy WebP is re-encoded at quality 95; GIF animations without
+    subsampling); lossy WebP is re-encoded at quality 95 (JPEG and lossy WebP lose a
+    little more at each new cleaning of the same file); GIF animations without
     transparency keep their colours (GIFs with transparency may shift slightly).
   - The orientation of photos: the EXIF Orientation is removed with the rest, so
     it is applied to the pixels.
@@ -437,6 +442,11 @@ def _orientation_turn(im: Image.Image):
 # copied onto a temporary file).
 _POSIX = os.name == "posix"
 
+# Start of the name of every temporary file (".metadata-removal-1a2b3c4d.png.tmp"): one left
+# behind when the web UI is killed while a file is written says what made it, and its ".tmp"
+# end keeps it out of the image lists (Batch from Directory, the Image Browser).
+_TMP_PREFIX = ".metadata-removal-"
+
 
 def _mkstemp(folder: str, suffix: str):
     """Like tempfile.mkstemp, (fd, path), but the file gets the permissions of a normal new file
@@ -444,7 +454,7 @@ def _mkstemp(folder: str, suffix: str):
     stays readable to other users and services (a web server, a shared group)."""
     flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     for _ in range(100):
-        path = os.path.join(folder, f"tmp{os.urandom(4).hex()}{suffix}")
+        path = os.path.join(folder, f"{_TMP_PREFIX}{os.urandom(4).hex()}{suffix}")
         try:
             return os.open(path, flags, 0o666), path
         except FileExistsError:
@@ -462,16 +472,40 @@ def _replace(tmp: str, dst: str) -> None:
     os.replace(tmp, dst)
 
 
-def strip_file(src_path: str, dst_path: str) -> None:
+def _keep_file_dates(tmp: str, st) -> None:
+    """Give the temporary file that replaces a file (st: its os.stat) that file's access and
+    modification times and, on Windows, its Hidden flag: a cleaned image keeps its date (e.g.
+    its place in a gallery sorted by date). Best effort: never makes the cleaning fail."""
+    try:
+        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+    except OSError:
+        pass
+    if getattr(st, "st_file_attributes", 0) & 0x2:  # FILE_ATTRIBUTE_HIDDEN (Windows only)
+        try:
+            import ctypes
+            attrs = (os.stat(tmp).st_file_attributes & ~0x80) | 0x2  # 0x80 "normal": no other flag
+            ctypes.windll.kernel32.SetFileAttributesW(tmp, attrs)
+        except Exception:
+            pass
+
+
+def strip_file(src_path: str, dst_path: str, ext: str = None) -> None:
     """Read src_path, remove every metadata field and write to dst_path.
 
     Writes to a temporary file first and then replaces it, so an interruption
     never leaves a corrupted file in place of the original.
     Animated images (GIF/WEBP/APNG) keep all frames, timings and the loop;
     for PNG the rewrite is lossless. A multi-page TIFF keeps every page. The file keeps
-    its real format, also when its name says otherwise (e.g. a PNG named .jpg).
+    its real format, also when its name says otherwise (e.g. a PNG named .jpg). A file
+    rewritten in place keeps its dates. ext: the extension dst_path stands for, when it is a
+    temporary name (default: its own).
     """
-    ext = os.path.splitext(dst_path)[1].lower()
+    ext = (ext or os.path.splitext(dst_path)[1]).lower()
+    try:  # the same file (in place, or through a link): its dates are given back (_keep_file_dates)
+        st = os.stat(src_path)
+        in_place = os.path.samestat(st, os.stat(dst_path))
+    except OSError:
+        st, in_place = None, False
     text_free = _png_without_huge_text(src_path)  # None for almost every file
     with Image.open(src_path if text_free is None else io.BytesIO(text_free)) as im:
         _check_bomb(im.size)  # refuse oversized images (anti decompression-bomb)
@@ -527,7 +561,7 @@ def strip_file(src_path: str, dst_path: str) -> None:
     dst_dir = os.path.dirname(dst_path) or "."
     os.makedirs(dst_dir, exist_ok=True)
 
-    fd, tmp = _mkstemp(dst_dir, ext or ".png")
+    fd, tmp = _mkstemp(dst_dir, (ext or ".png") + ".tmp")  # the format is always given to save()
     os.close(fd)
     try:
         if is_anim and out_format == "TIFF":
@@ -567,6 +601,8 @@ def strip_file(src_path: str, dst_path: str) -> None:
             _save_static(frames[0] if is_anim else clean, tmp, out_format, save_kwargs)
         if os.path.getsize(tmp) <= 0:
             raise OSError("the cleaned file is unexpectedly empty (0 bytes)")
+        if in_place:
+            _keep_file_dates(tmp, st)
         _replace(tmp, dst_path)  # atomic replacement
     finally:
         if os.path.exists(tmp):
@@ -668,6 +704,16 @@ def _params_txt(image_path: str):
             return txt if "Steps: " in fh.read(1 << 20) else None
     except OSError:
         return None
+
+
+def _has_other_names(path: str) -> bool:
+    """True if the file has other names (hard links). Rewriting it in place gives only THIS name
+    the clean file: the other names keep the old one, metadata included (it cannot be rewritten
+    in place safely, the write would no longer be atomic), so it is reported."""
+    try:
+        return os.stat(path).st_nlink > 1
+    except (OSError, AttributeError):
+        return False
 
 
 # Name shown for the section, the tab and the Settings submenu.
@@ -773,7 +819,9 @@ def _disk_dst(src_path: str, mode: str, suffix: str, used=None) -> str:
     in the same folder» mode is the Settings suffix used.
     """
     if mode == MODE_OVERWRITE:
-        return src_path
+        # A file symlink: the file it points to is rewritten (the link keeps pointing to it);
+        # replacing the link itself would leave that original with its metadata.
+        return os.path.realpath(src_path) if os.path.islink(src_path) else src_path
     if mode == MODE_FOLDER:
         base = os.path.basename(src_path)
         if used is not None:
@@ -844,6 +892,7 @@ def _strip_video(path: str) -> None:
     """Rewrite a video without its container metadata: a stream copy (no re-encoding) with
     the ffmpeg the web UI itself used to write it; temporary file in the same folder, then
     os.replace, so a failure never touches the original."""
+    # The video's own extension: ffmpeg picks the container from it (not an image list either).
     fd, tmp = _mkstemp(os.path.dirname(path) or ".", os.path.splitext(path)[1])
     os.close(fd)
     try:
@@ -1274,10 +1323,10 @@ def _clean_into(src: str, out_dir: str, base: str, used):
     folder = os.path.dirname(first) or "."
     os.makedirs(folder, exist_ok=True)
     name, ext = os.path.splitext(base)
-    fd, tmp = _mkstemp(folder, ext or ".png")  # the clean file, before choosing its name
+    fd, tmp = _mkstemp(folder, (ext or ".png") + ".tmp")  # the clean file, before choosing its name
     os.close(fd)
     try:
-        strip_file(src, tmp)
+        strip_file(src, tmp, ext)
         dst, i = first, 1
         with _DST_LOCK:  # the name is chosen and taken in one step (see _DST_LOCK)
             while True:
@@ -1353,6 +1402,7 @@ def clean_batch(file_paths, progress=gr.Progress()):
                 residual.append(dst)
         except Exception as e:  # noqa: BLE001
             errors.append((os.path.basename(src), str(e)))
+            _log(f"Batch Process: ERROR on {os.path.basename(src)}: {e}")
     progress(1.0, desc="Done")
     _log(f"Batch Process: done — {ok}/{n} cleaned, {len(errors)} error(s).")
 
@@ -1376,6 +1426,11 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
     input_dir = (input_dir or "").strip().strip('"')
     if not input_dir:
         return _msg("Please enter an input directory.", "warn")
+    drive, rest = os.path.splitdrive(input_dir)
+    if drive.endswith(":") and not rest.startswith(("\\", "/")):
+        # "F:" (or "F:photos") is relative to the current folder ON drive F: (for the web UI's own
+        # drive, its install folder): read it from the drive root, as it is meant.
+        input_dir = drive + os.sep + rest
     if not os.path.isdir(input_dir):
         return _msg(f"Input directory not found:<br><code>{html.escape(input_dir)}</code>", "err")
 
@@ -1440,8 +1495,9 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
     used = set()
     ok, reused, errors, residual = 0, 0, [], []
     sidecars = []  # overwrite mode: <name>.txt files next to the images that still hold the prompt
+    linked = []  # overwrite mode: images with other names (hard links) that still lead to the old file
     n = len(files)
-    _log(f"Batch from Directory: cleaning {n} image(s) from {input_dir} (mode: {mode}, preserve structure: {preserve})")
+    _log(f"Batch from Directory: cleaning {n} image(s) from {input_abs} (mode: {mode}, preserve structure: {preserve})")
     for i, src in enumerate(_tqdm(files, desc="[Metadata Removal] Directory", unit="img")):
         progress(i / n, desc=f"Cleaning metadata ({i + 1}/{n})")
         try:
@@ -1453,7 +1509,14 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                 reused += same
             else:
                 dst = _disk_dst(src, mode, suffix, used)
-                strip_file(src, dst)
+                # Overwrite: a file symlink and the file it points to are one file, rewritten once.
+                real = _canon(dst) if mode == MODE_OVERWRITE else dst
+                if real not in used:
+                    shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
+                    strip_file(src, dst)
+                    used.add(real)
+                    if shared_file:
+                        linked.append(src)
                 txt = _params_txt(src) if mode == MODE_OVERWRITE else None
                 if txt:
                     sidecars.append(txt)
@@ -1461,13 +1524,20 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
             if _residual_metadata(dst):
                 residual.append(dst)
         except Exception as e:  # noqa: BLE001
-            errors.append((src, str(e)))
+            # Named with its folder (the same name repeats in every date folder); the console
+            # lists every failed file, the summary the first 20.
+            try:
+                shown = os.path.relpath(os.path.abspath(src), input_abs)
+            except ValueError:
+                shown = src
+            errors.append((shown, str(e)))
+            _log(f"Batch from Directory: ERROR on {src}: {e}")
     progress(1.0, desc="Done")
     again = f" ({reused} already there)" if reused else ""
     _log(f"Batch from Directory: done — {ok}/{n} cleaned{again}, {len(errors)} error(s).")
 
     return _dir_report(ok, errors, residual, mode, suffix, len(files), reused, skipped, unreadable, input_dir,
-                       sidecars=sidecars, copies=len(copies), dirty=dirty)
+                       sidecars=sidecars, copies=len(copies), dirty=dirty, linked=linked)
 
 
 def pnginfo_clean(pil_image, fname=""):
@@ -1513,13 +1583,14 @@ def _msg(text, kind="info"):
 
 
 def _errors_block(errors):
+    """errors: (name as shown, message); Batch from Directory shows the path inside the input folder."""
     if not errors:
         return ""
     rows = "".join(
-        f"<li><code>{html.escape(os.path.basename(p))}</code> — {html.escape(msg)}</li>"
+        f"<li><code>{html.escape(p)}</code> — {html.escape(msg)}</li>"
         for p, msg in errors[:20]
     )
-    extra = f"<li>… and {len(errors) - 20} more</li>" if len(errors) > 20 else ""
+    extra = f"<li>… and {len(errors) - 20} more (all listed in the console)</li>" if len(errors) > 20 else ""
     return f"<p>⚠️ Errors ({len(errors)}):</p><ul>{rows}{extra}</ul>"
 
 
@@ -1569,6 +1640,18 @@ def _sidecar_block(sidecars):
     )
 
 
+def _hardlink_block(linked):
+    if not linked:
+        return ""
+    rows = "".join(f"<li><code>{html.escape(os.path.basename(p))}</code></li>" for p in linked[:20])
+    extra = f"<li>… and {len(linked) - 20} more</li>" if len(linked) > 20 else ""
+    return (
+        f"<p>❗ These images had other names (hard links): only the name cleaned here now leads to the "
+        f"clean file, the other names still lead to the old one and may still hold its metadata "
+        f"({len(linked)}):</p><ul>{rows}{extra}</ul>"
+    )
+
+
 def _unreadable_block(unreadable, top):
     if not unreadable:
         return ""
@@ -1601,7 +1684,7 @@ def _batch_report(ok, errors, residual, total, out_dir):
 
 
 def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(), unreadable=(), top="",
-                sidecars=(), copies=0, dirty=()):
+                sidecars=(), copies=0, dirty=(), linked=()):
     if mode == MODE_OVERWRITE:
         where = "overwriting the originals"
     elif mode == MODE_FOLDER:
@@ -1619,9 +1702,11 @@ def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(),
     if copies:
         head += (f"<br>Skipped as clean copies (name ending with the suffix <code>{html.escape(suffix)}</code>): "
                  f"{copies}.")
-    kind = "err" if errors else ("warn" if residual or skipped or unreadable or sidecars or dirty else "info")
-    return _msg(head + _residual_block(residual) + _sidecar_block(list(sidecars)) + _copies_block(list(dirty), suffix)
-                + _skipped_block(list(skipped)) + _unreadable_block(list(unreadable), top) + _errors_block(errors), kind)
+    kind = "err" if errors else ("warn" if residual or skipped or unreadable or sidecars or dirty or linked
+                                 else "info")
+    return _msg(head + _residual_block(residual) + _sidecar_block(list(sidecars)) + _hardlink_block(list(linked))
+                + _copies_block(list(dirty), suffix) + _skipped_block(list(skipped))
+                + _unreadable_block(list(unreadable), top) + _errors_block(errors), kind)
 
 
 # ---------------------------------------------------------------------------
@@ -1712,23 +1797,26 @@ def on_ui_tabs():
 def ib_delete_metadata(img_file_name):
     """Clean the image selected in the Image Browser according to the Settings.
 
-    Returns TWO values: the parameters text for the «Generation Info» box (empty if the
-    image was overwritten; unchanged if a copy was made) and a confirmation HTML message
+    Returns TWO values: the parameters text for the «Generation Info» box (emptied only when
+    the image was overwritten, i.e. the selected file itself is clean now; left as it is when a
+    copy was made or nothing was cleaned: the Image Browser read it from the file, e.g. from the
+    EXIF of a JPEG, which this function cannot read back) and a confirmation HTML message
     to show below the button — so the action is visible even when the original stays
     intact (e.g. dedicated-folder mode)."""
     try:
         path = img_file_name
         if not path or not os.path.isfile(path) or not _is_supported(path):
-            geninfo = _read_geninfo(path) if path else ""
-            return geninfo, _msg("Select a supported image first.", "warn")
+            return gr.update(), _msg("Select a supported image first.", "warn")
         mode, suffix = _output_settings()
-        reused = False
+        reused, linked = False, []
         if mode == MODE_FOLDER:
             # original name (+ suffix on collision; an identical earlier copy is reused)
             dst, reused = _clean_into(path, _extension_dir(), os.path.basename(path), set())
         else:
             dst = _disk_dst(path, mode, suffix, set())
+            shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
             strip_file(path, dst)
+            linked = [path] if shared_file else []
         _log(f"Image Browser: cleaned {os.path.basename(path)} → {os.path.basename(dst)} (mode: {mode})")
         sidecar = []
         if mode == MODE_OVERWRITE:
@@ -1742,13 +1830,13 @@ def ib_delete_metadata(img_file_name):
         else:
             note = f"Clean copy saved as <code>{html.escape(os.path.basename(dst))}</code>."
         residual = [dst] if _residual_metadata(dst) else []
-        return _read_geninfo(path), _msg("<b>Done.</b> " + note + _residual_block(residual) + _sidecar_block(sidecar),
-                                         "warn" if residual or sidecar else "info")
+        box = _read_geninfo(path) if mode == MODE_OVERWRITE else gr.update()
+        return box, _msg("<b>Done.</b> " + note + _residual_block(residual) + _sidecar_block(sidecar)
+                         + _hardlink_block(linked), "warn" if residual or sidecar or linked else "info")
     except Exception:
         _log(f"ERROR cleaning from Image Browser: {img_file_name}")
         traceback.print_exc()
-        geninfo = _read_geninfo(img_file_name) if img_file_name else ""
-        return geninfo, _msg("Error while cleaning (see console).", "err")
+        return gr.update(), _msg("Error while cleaning (see console).", "err")
 
 
 # State to hook the Image Browser components as they are created.
