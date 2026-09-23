@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import html
 import importlib
 import io
 import os
@@ -1261,6 +1262,55 @@ class BatchFromDirectory(Base):
         self.assertEqual(names, ["a.png", "a_clean.png", "b.jpg", "b_clean.jpg", "sub"])
         self.assertNoSecret(os.path.join(folder, "a_clean.png"))
 
+    def test_copy_mode_names_the_images_it_skips_as_copies(self):
+        # Every name ending with the suffix was skipped without a word: an image named like a
+        # copy that still held its prompt was never mentioned, and a folder of such images
+        # said "No supported images found".
+        folder = os.path.dirname(self.path("mixed", "beach.png"))
+        noise(seed=1).save(os.path.join(folder, "beach.png"), pnginfo=png_info(parameters=SECRET))
+        noise(seed=2).save(os.path.join(folder, "beach_clean.png"))  # replaced (reserved suffix)
+        noise(seed=3).save(os.path.join(folder, "portrait_clean.png"), pnginfo=png_info(parameters=SECRET))
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        for _ in range(2):
+            report = self.mr.clean_directory(folder, False)
+            self.assertEqual(sorted(os.listdir(folder)), ["beach.png", "beach_clean.png", "portrait_clean.png"])
+            self.assertIn("cleaned: 1 — errors: 0", report)
+            self.assertIn("portrait_clean.png", report)  # still holds metadata: named
+            self.assertNotIn("<code>beach_clean.png</code>", report)
+            self.assertIn("Skipped as clean copies", report)
+            self.assertIn("#d97706", report)
+        self.assertNoSecret(os.path.join(folder, "beach_clean.png"))
+        only = os.path.dirname(self.path("only", "sunset_clean.png"))
+        noise().save(os.path.join(only, "sunset_clean.png"), pnginfo=png_info(parameters=SECRET))
+        report = self.mr.clean_directory(only, False)
+        self.assertNotIn("No supported images found", report)
+        self.assertIn("sunset_clean.png", report)
+        # Copies whose original was deleted afterwards: skipped, not copied again, not named.
+        kept = os.path.dirname(self.path("kept", "a.png"))
+        noise().save(os.path.join(kept, "a.png"), pnginfo=png_info(parameters=SECRET))
+        self.mr.clean_directory(kept, False)
+        os.remove(os.path.join(kept, "a.png"))
+        report = self.mr.clean_directory(kept, False)
+        self.assertEqual(os.listdir(kept), ["a_clean.png"])
+        self.assertNotIn("No supported images found", report)
+        self.assertNotIn("<code>a_clean.png</code>", report)
+
+    def test_dedicated_folder_as_input_is_explained(self):
+        # Scanning the dedicated folder (or a folder inside it) said "No supported images
+        # found in this directory" for folders full of images.
+        out = self.mr._extension_dir()
+        for name in ("x.png", os.path.join("sub", "y.png")):
+            gradient().save(self.path("outputs", "Metadata Removal", name), pnginfo=png_info(parameters=SECRET))
+        for folder, recursive in ((out, True), (out, False), (os.path.join(out, "sub"), False)):
+            report = self.mr.clean_directory(folder, recursive)
+            self.assertNotIn("No supported images found", report)
+            self.assertIn("dedicated folder", report)
+            self.assertIn("Overwrite", report)
+        # The images root holding nothing else: the skipped dedicated folder is mentioned.
+        report = self.mr.clean_directory(self.root, True)
+        self.assertIn("dedicated folder", report)
+        self.assertEqual(files_in(self.root), ["Metadata Removal/sub/y.png", "Metadata Removal/x.png"])
+
     def test_overwrite_mode_cleans_in_place(self):
         folder = self.make_folder()
         self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
@@ -1268,6 +1318,37 @@ class BatchFromDirectory(Base):
         self.assertNoSecret(os.path.join(folder, "a.png"))
         self.assertNoSecret(os.path.join(folder, "sub", "c.png"))
         self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal")))
+
+    def test_overwrite_mode_warns_about_txt_files_with_the_prompt(self):
+        # With the web UI's save_txt option every image has a <name>.txt holding its infotext:
+        # the images were overwritten clean and reported so, while the prompt stayed next to
+        # them (the Image Browser even shows that file again as the image's Generation Info).
+        folder = os.path.dirname(self.path("share", "a.png"))
+        info = f"{SECRET}\nNegative prompt: blurry\nSteps: 20, Sampler: Euler a, Seed: 1"
+        gradient().save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=info))
+        gradient().save(os.path.join(folder, "b.png"), pnginfo=png_info(parameters=SECRET))
+        with open(os.path.join(folder, "a.txt"), "w", encoding="utf8") as fh:
+            fh.write(f"{info}\n")  # as the web UI writes it
+        with open(os.path.join(folder, "b.txt"), "w", encoding="utf8") as fh:
+            fh.write("a photo of sks dog, smiling\n")  # a training caption
+        texts = {name: raw(os.path.join(folder, name)) for name in ("a.txt", "b.txt")}
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("cleaned: 2 — errors: 0", report)
+        self.assertIn("a.txt", report)
+        self.assertNotIn("b.txt", report)
+        self.assertIn("#d97706", report)  # the warning colour, not the all-good one
+        _, status = self.mr.ib_delete_metadata(os.path.join(folder, "a.png"))
+        self.assertIn("a.txt", status)
+        self.assertIn("#d97706", status)
+        _, status = self.mr.ib_delete_metadata(os.path.join(folder, "b.png"))
+        self.assertNotIn(".txt", status)
+        self.assertIn("#3b82f6", status)
+        self.assertEqual({name: raw(os.path.join(folder, name)) for name in texts}, texts)  # never deleted
+        self.assertNoSecret(os.path.join(folder, "a.png"))
+        # The other modes keep the original next to its .txt anyway: nothing to add there.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        self.assertNotIn(".txt", self.mr.clean_directory(folder, False))
 
     def test_missing_and_empty_input(self):
         self.assertIn("Please enter", self.mr.clean_directory("", False))
@@ -1283,6 +1364,46 @@ class BatchFromDirectory(Base):
         out = self.mr._extension_dir()
         root = os.path.realpath(self.root)
         self.assertEqual(os.path.commonpath([os.path.realpath(out), root]), root)
+
+    def system_temp(self):
+        """Point the temp folder of tempfile at a folder of this test (the fallback of uploads)."""
+        folder = os.path.join(self.tmp, "system-temp")
+        os.makedirs(folder)
+        patcher = mock.patch.object(tempfile, "tempdir", folder)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return folder
+
+    def test_folder_name_with_a_space_before_a_separator(self):
+        # "Metadata Removal /" kept a trailing space ("Metadata Removal "): every write failed.
+        self.system_temp()
+        self.opts.mr_folder_name = "Metadata Removal /"
+        self.assertEqual(os.path.basename(self.mr._extension_dir()), "Metadata Removal")
+
+    @unittest.skipUnless(os.name == "nt", "these names are valid folder names on Linux/macOS")
+    def test_folder_name_windows_cannot_create_falls_back_to_the_default(self):
+        # Such a name made every Batch from Directory file and Image Browser click fail, and
+        # sent every upload to a new temporary folder outside the images root.
+        temp = self.system_temp()
+        for name in ("AI:clean", "clean?", "a|b", 'x"y', "x<y", "st*r", "x\x01y", "NUL", "nul.txt",
+                     "CON", "com1", "LPT9.png", "Metadata Removal.", "...", " . "):
+            self.opts.mr_folder_name = name
+            self.assertEqual(os.path.basename(self.mr._extension_dir()), "Metadata Removal", repr(name))
+        self.opts.mr_folder_name = "AI:clean"
+        out = self.mr._extension_dir()
+        upload = self.path("upload", "photo.png")
+        gradient().save(upload, pnginfo=png_info(parameters=SECRET))
+        _, _, download = self.mr.clean_single(upload)
+        self.assertEqual(download.get("value"), os.path.join(out, "photo.png"))
+        folder = self.make_folder()
+        self.assertIn("cleaned: 3 — errors: 0", self.mr.clean_directory(folder, True))
+        _, status = self.mr.ib_delete_metadata(os.path.join(folder, "a.png"))
+        self.assertIn("Done.", status)
+        self.assertNoSecret(os.path.join(out, "a.png"))
+        self.assertEqual(os.listdir(temp), [])
+        for name in ("My Clean Images", "v1.5 clean", "Pulite è ok", "COM10", "CONSOLE"):
+            self.opts.mr_folder_name = name
+            self.assertEqual(os.path.basename(self.mr._extension_dir()), name)
 
     # The dedicated folder lies inside the images root: scanning the root must skip it.
     def rerun_through(self, typed):
@@ -1493,6 +1614,52 @@ class BatchFromDirectory(Base):
         self.addCleanup(setattr, forge_stubs.shared, "cmd_opts", forge_stubs.CMD_OPTS)
         self.assertIn("cleaned: 3", self.mr.clean_directory(self.make_folder(), True))
 
+    # Settings values the web UI stores without checking them (config.json, the API).
+    def test_unknown_output_mode_falls_back_to_dedicated_folder(self):
+        # Any other value acted as copy mode without its suffix skip: every run copied the
+        # copies again (a_clean.png, a_clean_clean.png, a_clean_clean_clean.png, ...).
+        out = self.mr._extension_dir()
+        for n, bad in enumerate(("overwrite", None, "Save to the <<Metadata Removal>> folder")):
+            with self.subTest(mode=bad):
+                folder = os.path.dirname(self.path(f"day{n}", "a.png"))
+                src = os.path.join(folder, f"a{n}.png")
+                gradient().save(src, pnginfo=png_info(parameters=SECRET))
+                before = raw(src)
+                self.opts.mr_output_mode = bad
+                self.mr.clean_directory(folder, False)
+                report = self.mr.clean_directory(folder, False)
+                self.assertEqual(os.listdir(folder), [f"a{n}.png"])
+                self.assertEqual(raw(src), before)  # never overwritten either
+                self.assertNoSecret(os.path.join(out, f"a{n}.png"))
+                self.assertIn(html.escape(out), report)
+                _, status = self.mr.ib_delete_metadata(src)
+                self.assertEqual(os.listdir(folder), [f"a{n}.png"])
+                self.assertIn(html.escape(out), status)
+
+    def test_copy_suffix_cannot_leave_the_source_folder(self):
+        # The suffix is glued to the file name: with a path separator in it the copies went to
+        # another folder (up to outside the images root), all onto the same file.
+        folder = self.make_folder()
+        parent = os.path.dirname(folder)
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        bad = ("/../escaped", os.sep + os.path.join("..", "escaped"), "/x", os.sep + "x", ":x", "a*b", "\x01")
+        for suffix in bad:
+            with self.subTest(suffix=suffix):
+                self.opts.mr_copy_suffix = suffix
+                report = self.mr.clean_directory(folder, False)
+                self.assertEqual(sorted(os.listdir(folder)), ["a.png", "a_clean.png", "b.jpg", "b_clean.jpg", "sub"])
+                self.assertEqual(sorted(os.listdir(parent)), ["album", "outputs"])
+                self.assertEqual(os.listdir(self.root), [])
+                self.assertIn("cleaned: 2 — errors: 0", report)
+                self.assertEqual(self.mr._output_settings()[1], "_clean")
+                _, status = self.mr.ib_delete_metadata(os.path.join(folder, "a.png"))
+                self.assertIn("a_clean.png", status)
+        self.assertNoSecret(os.path.join(folder, "a_clean.png"))
+        self.opts.mr_copy_suffix = "-no meta"  # a plain name part is kept as it is
+        self.assertEqual(self.mr._output_settings()[1], "-no meta")
+        self.mr.clean_directory(folder, False)
+        self.assertNoSecret(os.path.join(folder, "a-no meta.png"))
+
 
 class UploadsAndButtons(Base):
     def test_single_image_saved_in_dedicated_folder(self):
@@ -1502,6 +1669,31 @@ class UploadsAndButtons(Base):
         dst = os.path.join(self.root, "Metadata Removal", "photo.png")
         self.assertNoSecret(dst)
         self.assertEqual(download.get("value"), dst)
+
+    def test_fallback_folder_for_uploads_is_reused(self):
+        # When the dedicated folder cannot be created, every upload made a NEW temporary
+        # folder that nothing ever removes.
+        temp = os.path.join(self.tmp, "system-temp")
+        os.makedirs(temp)
+        patcher = mock.patch.object(tempfile, "tempdir", temp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        blocker = self.path("not-a-folder")
+        with open(blocker, "wb") as fh:
+            fh.write(b"a file where the images root should be")
+        self.opts.outdir_samples = blocker
+        upload = self.path("upload", "photo.png")
+        gradient().save(upload, pnginfo=png_info(parameters=SECRET))
+        first = self.mr._ensure_output_dir()
+        self.assertEqual(os.path.dirname(first), temp)
+        _, _, download = self.mr.clean_single(upload)
+        _, files = self.mr.clean_batch([upload])
+        pnginfo_download, _ = self.mr.pnginfo_clean(gradient(), "shot.png")
+        self.assertEqual(os.listdir(temp), [os.path.basename(first)])
+        self.assertEqual(os.path.dirname(download.get("value")), first)
+        self.assertEqual(files.get("value"), [download.get("value")])  # the identical copy is reused
+        self.assertEqual(os.path.dirname(pnginfo_download.get("value")), first)
+        self.assertNoSecret(download.get("value"))
 
     def test_batch_process_cleans_every_upload(self):
         srcs = []
@@ -1571,6 +1763,61 @@ class UploadsAndButtons(Base):
         self.assertIn("cleaned: 1", report)
         self.assertIn("Done.", ib_status)
         self.assertNoSecret(lib)
+
+    # The web UI runs several requests at once (Gradio worker threads): a Batch from Directory
+    # run, an Image Browser click, an upload, a PNG Info click.
+    def test_a_name_handed_out_is_not_handed_out_again_until_released(self):
+        out = os.path.dirname(self.path("out", "x.png"))
+        first = self.mr._unique_dst(out, "x.png", set())
+        second = self.mr._unique_dst(out, "x.png", set())  # another request, nothing written yet
+        self.assertEqual([os.path.basename(first), os.path.basename(second)], ["x.png", "x_1.png"])
+        self.mr._release_dst(first)
+        self.mr._release_dst(second)
+        self.assertEqual(self.mr._unique_dst(out, "x.png", set()), first)
+
+    def test_requests_at_the_same_time_never_share_a_name(self):
+        # Both found "00001-1234.png" free: one clean copy replaced the other, and the Image
+        # Browser message named a file holding the other picture.
+        red = self.path("day1", "00001-1234.png")
+        blue = self.path("day2", "00001-1234.png")
+        for path, colour in ((red, "red"), (blue, "blue")):
+            Image.new("RGB", (16, 16), colour).save(path, pnginfo=png_info(parameters=SECRET))
+        out = self.mr._extension_dir()  # the path exactly as the extension builds it
+        target = os.path.join(out, "00001-1234.png")
+        real_lexists = os.path.lexists
+        both = threading.Barrier(2, timeout=2)
+
+        def lexists(path):
+            found = real_lexists(path)
+            if path == target:
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    both.wait()  # both requests have looked at the name before either takes it
+            return found
+
+        results = {}
+        runs = [threading.Thread(target=lambda: results.update(dir=self.mr.clean_directory(os.path.dirname(red), False))),
+                threading.Thread(target=lambda: results.update(ib=self.mr.ib_delete_metadata(blue)))]
+        with mock.patch.object(os.path, "lexists", lexists):
+            for t in runs:
+                t.start()
+            for t in runs:
+                t.join(30)
+        self.assertEqual(files_in(out), ["00001-1234.png", "00001-1234_1.png"])
+        colours = {}
+        for name in files_in(out):
+            with Image.open(os.path.join(out, name)) as im:
+                colours[im.convert("RGB").getpixel((0, 0))] = name
+            self.assertNoSecret(os.path.join(out, name))
+        self.assertEqual(sorted(colours), [(0, 0, 255), (255, 0, 0)])
+        self.assertIn("errors: 0", results["dir"])
+        self.assertIn(f"<code>{colours[(0, 0, 255)]}</code>", results["ib"][1])
+        # A PNG Info click still writing its file: an upload of the same name gets another one.
+        held = self.mr._unique_dst(out, "photo.png", set())
+        upload = self.path("upload", "photo.png")
+        gradient().save(upload, pnginfo=png_info(parameters=SECRET))
+        _, _, download = self.mr.clean_single(upload)
+        self.assertEqual(download.get("value"), os.path.join(out, "photo_1.png"))
+        self.mr._release_dst(held)
 
 
 class FilePermissions(Base):

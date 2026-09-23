@@ -60,19 +60,27 @@ modes**:
   automatically to wherever each user saves images (Stability Matrix *junctions* are
   resolved too). When *Batch from Directory* scans a folder that contains it (e.g. the
   images root), the dedicated folder itself is skipped, however the path is written
-  (letter case, junction or symlink).
+  (letter case, junction or symlink). Pointed at the dedicated folder itself (or a folder
+  inside it), *Batch from Directory* cleans nothing and says so: use the overwrite mode to
+  clean the files there in place.
 - **Save a clean copy in the same folder** → creates a clean copy in the same folder as
   the original, with a suffix in the name (default `_clean`); the original stays intact.
   The suffix is **reserved** for clean copies: if a file with that name already exists it
-  is replaced (so re-cleaning updates the copy, without creating duplicates).
-- **Overwrite the original image** → rewrites the file directly, no copies.
+  is replaced (so re-cleaning updates the copy, without creating duplicates). Images whose
+  name already ends with the suffix are skipped as clean copies: the summary counts them
+  and names any that still holds metadata while its original is not next to it.
+- **Overwrite the original image** → rewrites the file directly, no copies. A `.txt` file
+  with the same name that holds the prompt (written by the web UI's *save_txt* option) is
+  left as it is: the summary and the Image Browser button warn about it.
 
 The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 (default: `Metadata Removal`).
 
 > **File names:** cleaned images keep the **same name** as the original (dedicated folder
 > and overwrite). If a file with that name already exists in the dedicated folder, a
-> **numeric suffix** (`_1`, `_2`, …) is added so nothing is ever overwritten. Cleaning the
+> **numeric suffix** (`_1`, `_2`, …) is added so nothing is ever overwritten, also when
+> several operations run at the same time (e.g. an Image Browser click during a *Batch from
+> Directory* run). Cleaning the
 > same image again (*Batch from Directory*, the Image Browser button, *Single Image*, *Batch
 > Process*) does not add duplicates: an identical clean copy already there is kept as it is.
 > Only the *«save a clean copy in the same folder»* mode uses the textual suffix (default `_clean`).
@@ -149,13 +157,18 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
 ## Settings → Metadata Removal
 
 - **Save mode** for on-disk operations (dedicated folder / copy in the same folder /
-  overwrite). *(default: dedicated folder)*
-- **Dedicated folder name** created in the images root (default `Metadata Removal`).
+  overwrite). *(default: dedicated folder)* An unknown value (e.g. `config.json` edited by
+  hand, or set through the API) counts as the default.
+- **Dedicated folder name** created in the images root (default `Metadata Removal`). On
+  Windows, a name Windows cannot create (with a character such as `:` or `?`, or a device
+  name such as `NUL`) falls back to the default, and trailing dots and spaces are dropped.
 - **Recreate the source subfolder structure** (default **on**): in dedicated-folder mode,
   *Batch from Directory* recreates inside «Metadata Removal» the same folder structure as
   the source (e.g. `2026-05-28/keep/photo.png`). If off, all cleaned images go "flat" into
   the dedicated folder.
-- **Suffix** for clean copies (default `_clean`).
+- **Suffix** for clean copies (default `_clean`): a plain part of the file name; a value
+  with a path separator (`\`, `/`) or another character file names cannot hold
+  (`: * ? " < > |`) falls back to `_clean`.
 - Also delete the sidecar `.txt` parameters file during automatic cleaning: only the one
   the web UI writes for that image (*save_txt*); any other `.txt` with the same name, such
   as a caption in a training dataset, is never touched. If off, the `.txt` is still written.
@@ -178,7 +191,8 @@ After cleaning, drag the image into the **PNG Info** tab: no parameter should ap
 extension also runs an automatic check and reports in the summary (and below the Image
 Browser button) any files where metadata might have remained, including a prompt hidden in
 the pixels. *Batch from Directory* also lists the images it cannot clean (AVIF, JXL, HEIF)
-and any folder it could not read.
+and any folder it could not read. In overwrite mode, the summary and the Image Browser
+button also list the `.txt` files next to the images that still hold the prompt.
 
 ## Security and robustness
 
@@ -191,13 +205,16 @@ publication) and includes several protections:
 - **Animated GIFs**: if the encoder can't save the animation, it falls back to a single
   **still-cleaned** frame (the image never stays with its metadata).
 - **Paths**: the dedicated folder name is reduced to a simple name, so a wrong value in
-  Settings cannot write outside the images root; with *Include subfolders* on, cleaning
-  from a drive root (e.g. `C:\`) is refused **in all modes**, also through a link, and a
+  Settings cannot write outside the images root, and a copy suffix that is not a plain name
+  part is not used, so a copy is never written into another folder; with *Include
+  subfolders* on, cleaning from a drive root (e.g. `C:\`) is refused **in all modes**, also
+  through a link, and a
   link to a whole drive inside the folder is not followed. When the web UI is launched with
   `--hide-ui-dir-config`, *Batch from Directory* is disabled, like the web UI's own
   batch-from-directory features.
 - **No accidental overwrites**: in the dedicated folder, names that already exist
-  automatically get a numeric suffix, without deleting pre-existing files.
+  automatically get a numeric suffix, without deleting pre-existing files, also when
+  several operations run at the same time.
 - **Safe writing**: each file is written to a temporary file first and then replaced
   atomically; an empty (0-byte) save is refused so the original is never ruined.
 - **Best-effort auto-clean**: if automatic cleaning fails for a file, a **visible

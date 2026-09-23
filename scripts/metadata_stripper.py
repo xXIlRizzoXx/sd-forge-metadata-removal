@@ -36,7 +36,12 @@ Browser button) the behavior is decided by a single setting in
 Settings → Metadata Removal: "overwrite the original" or "save a clean copy
 in the same folder" (with a suffix in the name), or by default the dedicated
 «Metadata Removal» folder, where cleaning the same image again keeps the identical
-copy already there instead of adding a duplicate.
+copy already there instead of adding a duplicate, and two operations running at
+the same time never take the same name. An unknown value of that setting counts as
+the default. In copy mode, images whose name ends with the suffix are treated as
+clean copies (the summary counts them and names any that still holds metadata
+without its original next to it). When overwriting, a <name>.txt next to an image
+that still holds the prompt (the web UI's "save_txt" file) is reported, never deleted.
 
 What is removed (everything the "PNG Info" tab could read):
   - PNG : all text chunks (parameters, prompt, workflow, Comment,
@@ -653,6 +658,18 @@ def _read_geninfo(path: str) -> str:
         return ""
 
 
+def _params_txt(image_path: str):
+    """The <image name>.txt next to an image when it holds generation parameters (the web UI's
+    "save_txt" file: its infotext always has a "Steps: " line, a training caption has not),
+    else None. Only reported by the on-disk operations, never deleted: they did not create it."""
+    txt = os.path.splitext(image_path)[0] + ".txt"
+    try:
+        with open(txt, encoding="utf8", errors="ignore") as fh:
+            return txt if "Steps: " in fh.read(1 << 20) else None
+    except OSError:
+        return None
+
+
 # Name shown for the section, the tab and the Settings submenu.
 TAB_TITLE = "Metadata Removal"
 
@@ -665,7 +682,18 @@ MODE_OVERWRITE = "Overwrite the original image"
 def _output_settings():
     """Read the save mode and the copy suffix from Settings."""
     mode = getattr(shared.opts, "mr_output_mode", MODE_FOLDER)
+    if mode not in (MODE_FOLDER, MODE_COPY, MODE_OVERWRITE):
+        # The web UI keeps any stored value (a hand-edited config.json, the API, a null):
+        # use the default, which never touches the originals.
+        _log(f"Unknown save mode {mode!a} in Settings: using the dedicated folder.")
+        mode = MODE_FOLDER
     suffix = getattr(shared.opts, "mr_copy_suffix", "_clean") or "_clean"
+    # The suffix is glued to a FILE NAME: a path separator, a drive or stream «:», another
+    # character Windows refuses in names or a control character would move the copy to another
+    # folder (or onto another file), so such a value falls back to the default.
+    if not isinstance(suffix, str) or any(c in '\\/:*?"<>|' or ord(c) < 32 for c in suffix):
+        _log(f"Invalid copy suffix {suffix!a} in Settings (it must be a plain name part): using '_clean'.")
+        suffix = "_clean"
     return mode, suffix
 
 
@@ -687,15 +715,27 @@ def _images_root():
     return os.path.realpath(os.path.abspath("output"))
 
 
+# Windows device names: never a folder, also when followed by an extension («nul.txt»).
+_WIN_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    f"{kind}{n}" for kind in ("COM", "LPT") for n in "123456789¹²³"}
+
+
 def _extension_dir():
     """Dedicated folder (by default «Metadata Removal») inside the images root.
 
     The name is reduced to a SINGLE safe segment: path separators, drive
     letters (e.g. «C:») and «..» are neutralized, so a wrong value in Settings
-    cannot write outside the images root.
+    cannot write outside the images root. On Windows a name it cannot create (a
+    character such as «:» or «?», a device name such as «NUL») falls back to the
+    default too, and trailing dots and spaces are dropped as Windows does.
     """
     raw = (getattr(shared.opts, "mr_folder_name", TAB_TITLE) or TAB_TITLE).strip() or TAB_TITLE
-    name = os.path.basename(raw.replace("\\", "/").rstrip("/"))
+    name = os.path.basename(raw.replace("\\", "/").rstrip("/")).strip()
+    if os.name == "nt":
+        name = name.rstrip(" .")
+        if (any(c in '<>:"|?*' or ord(c) < 32 for c in name)
+                or name.split(".")[0].strip().upper() in _WIN_DEVICE_NAMES):
+            name = ""
     if not name or name in (".", "..") or os.path.splitdrive(name)[0]:
         name = TAB_TITLE
     root = _images_root()
@@ -708,14 +748,20 @@ def _extension_dir():
     return out
 
 
+_FALLBACK_DIR = []  # the temporary folder used while the dedicated one cannot be created
+
+
 def _ensure_output_dir():
-    """Return the dedicated folder, creating it; fall back to a temp folder if it fails."""
+    """Return the dedicated folder, creating it; fall back to a temp folder if it fails
+    (the same one for the whole session, not a new one on every upload)."""
     out_dir = _extension_dir()
     try:
         os.makedirs(out_dir, exist_ok=True)
         return out_dir
     except Exception:
-        return tempfile.mkdtemp(prefix="metadata_removal_")
+        if not (_FALLBACK_DIR and os.path.isdir(_FALLBACK_DIR[0])):
+            _FALLBACK_DIR[:] = [tempfile.mkdtemp(prefix="metadata_removal_")]
+        return _FALLBACK_DIR[0]
 
 
 def _disk_dst(src_path: str, mode: str, suffix: str, used=None) -> str:
@@ -739,6 +785,12 @@ def _disk_dst(src_path: str, mode: str, suffix: str, used=None) -> str:
     # without creating duplicates «_clean_1», «_clean_2», …).
     root, ext = os.path.splitext(src_path)
     return f"{root}{suffix}{ext}"
+
+
+def _copy_original(copy_path: str, suffix: str) -> str:
+    """The original a «copy» mode name <original><suffix><.ext> is made from (see _disk_dst)."""
+    root, ext = os.path.splitext(copy_path)
+    return f"{root[: len(root) - len(suffix)]}{ext}"
 
 
 # ---------------------------------------------------------------------------
@@ -1102,9 +1154,9 @@ def _is_within(canon_path: str, canon_folder: str) -> bool:
 
 
 def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_dir=None,
-                          skipped=None, unreadable=None):
-    """List the supported images. Skip files with the suffix (copy mode) and files
-    inside skip_dir (the output folder, in dedicated-folder mode).
+                          skipped=None, unreadable=None, copies=None):
+    """List the supported images. Skip files with the suffix (copy mode; they are added to
+    `copies`) and files inside skip_dir (the output folder, in dedicated-folder mode).
 
     Folders are compared by their resolved path: skip_dir is skipped however it is reached,
     and a subfolder reached through a junction or a symlink is listed once (a folder already
@@ -1158,21 +1210,40 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
                     skipped.append(full)
                 continue
             if skip_suffix and os.path.splitext(fn)[0].endswith(skip_suffix):
+                if copies is not None:
+                    copies.append(full)
                 continue  # avoid re-cleaning (and re-suffixing) copies already created
             found.append(full)
     return found
 
 
+# The web UI runs several requests at once (worker threads): a Batch from Directory run, an
+# Image Browser click, an upload. A name in the dedicated folder is chosen and taken under this
+# lock, so two of them never pick the same free name (one clean copy would replace the other).
+_DST_LOCK = threading.Lock()
+_DST_BUSY = set()  # names handed out by _unique_dst whose file is not written yet (normcase)
+
+
 def _unique_dst(out_dir, base, used):
-    """A free path in out_dir, avoiding name collisions."""
-    dst = os.path.join(out_dir, base)
-    i = 1
-    while dst in used or os.path.exists(dst):
-        name, ext = os.path.splitext(base)
-        dst = os.path.join(out_dir, f"{name}_{i}{ext}")
-        i += 1
-    used.add(dst)
+    """A free path in out_dir, avoiding name collisions, also with a name another request was
+    given and is still writing. Call _release_dst(path) once the file is written (or failed)."""
+    with _DST_LOCK:
+        dst = os.path.join(out_dir, base)
+        i = 1
+        while dst in used or os.path.normcase(dst) in _DST_BUSY or os.path.exists(dst):
+            name, ext = os.path.splitext(base)
+            dst = os.path.join(out_dir, f"{name}_{i}{ext}")
+            i += 1
+        used.add(dst)
+        _DST_BUSY.add(os.path.normcase(dst))
     return dst
+
+
+def _release_dst(dst):
+    """The file of a name from _unique_dst is written (or failed): from now on the file on
+    disk alone keeps the name taken."""
+    with _DST_LOCK:
+        _DST_BUSY.discard(os.path.normcase(dst))
 
 
 def _same_bytes(a: str, b: str) -> bool:
@@ -1208,17 +1279,18 @@ def _clean_into(src: str, out_dir: str, base: str, used):
     try:
         strip_file(src, tmp)
         dst, i = first, 1
-        while True:
-            if dst not in used:
-                if not os.path.lexists(dst):
-                    os.replace(tmp, dst)
-                    used.add(dst)
-                    return dst, False
-                if os.path.isfile(dst) and _same_bytes(tmp, dst):
-                    used.add(dst)
-                    return dst, True
-            dst = os.path.join(out_dir, f"{name}_{i}{ext}")
-            i += 1
+        with _DST_LOCK:  # the name is chosen and taken in one step (see _DST_LOCK)
+            while True:
+                if dst not in used and os.path.normcase(dst) not in _DST_BUSY:
+                    if not os.path.lexists(dst):
+                        os.replace(tmp, dst)
+                        used.add(dst)
+                        return dst, False
+                    if os.path.isfile(dst) and _same_bytes(tmp, dst):
+                        used.add(dst)
+                        return dst, True
+                dst = os.path.join(out_dir, f"{name}_{i}{ext}")
+                i += 1
     finally:
         if os.path.exists(tmp):
             try:
@@ -1323,19 +1395,41 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
     skip_suffix = suffix if mode == MODE_COPY else None
     skip_dir = _extension_dir() if mode == MODE_FOLDER else None
 
-    skipped, unreadable = [], []
+    skipped, unreadable, copies = [], [], []
     try:
         files = _collect_folder_files(input_dir, bool(recursive), skip_suffix=skip_suffix, skip_dir=skip_dir,
-                                      skipped=skipped, unreadable=unreadable)
+                                      skipped=skipped, unreadable=unreadable, copies=copies)
+        input_c = _canon(input_dir)
+        skip_c = _canon(skip_dir) if skip_dir else None
     except (OSError, ValueError, UnicodeError) as e:
         return _msg(
             "Cannot read the directory (permissions or unavailable path):"
             f"<br><code>{html.escape(str(e))}</code>", "err")
+    if skip_c and _is_within(input_c, skip_c):
+        return _msg(
+            f"This folder is inside the dedicated folder <code>{html.escape(skip_dir)}</code>, where the "
+            "clean copies are saved: its images are not cleaned again (that would only add more copies). "
+            "To clean the images of this folder in place, choose «Overwrite the original image» in "
+            "Settings → Metadata Removal.", "warn")
     if skipped:
         _log(f"Batch from Directory: {len(skipped)} image(s) in a format that cannot be cleaned (AVIF/JXL/HEIF), left as they are")
+    # Names ending with the copy suffix are the clean copies of earlier runs. One without its
+    # original next to it that still holds metadata is not: it is named in the summary (and not
+    # cleaned, so that a re-run never copies the copies).
+    dirty = [c for c in copies if not os.path.isfile(_copy_original(c, suffix)) and _residual_metadata(c)]
+    if dirty:
+        _log(f"Batch from Directory: {len(dirty)} image(s) named like clean copies still hold metadata, left as they are")
     if not files:
-        return _msg("No supported images found in this directory."
-                    + _skipped_block(skipped) + _unreadable_block(unreadable, input_dir), "warn")
+        if copies:
+            head = (f"No images to clean here: {len(copies)} image(s) have a name ending with the copy suffix "
+                    f"<code>{html.escape(suffix)}</code>, so they are treated as clean copies made by this extension.")
+        else:
+            head = "No supported images found in this directory."
+            if skip_c and bool(recursive) and os.path.isdir(skip_dir) and _is_within(skip_c, input_c):
+                head += (f" The dedicated folder <code>{html.escape(skip_dir)}</code> inside it is skipped: "
+                         "it holds the clean copies.")
+        return _msg(head + _copies_block(dirty, suffix) + _skipped_block(skipped)
+                    + _unreadable_block(unreadable, input_dir), "warn")
 
     # In dedicated-folder mode, if requested, recreate the source subfolder structure
     # inside the dedicated folder (instead of flattening everything).
@@ -1345,6 +1439,7 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
 
     used = set()
     ok, reused, errors, residual = 0, 0, [], []
+    sidecars = []  # overwrite mode: <name>.txt files next to the images that still hold the prompt
     n = len(files)
     _log(f"Batch from Directory: cleaning {n} image(s) from {input_dir} (mode: {mode}, preserve structure: {preserve})")
     for i, src in enumerate(_tqdm(files, desc="[Metadata Removal] Directory", unit="img")):
@@ -1359,6 +1454,9 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
             else:
                 dst = _disk_dst(src, mode, suffix, used)
                 strip_file(src, dst)
+                txt = _params_txt(src) if mode == MODE_OVERWRITE else None
+                if txt:
+                    sidecars.append(txt)
             ok += 1
             if _residual_metadata(dst):
                 residual.append(dst)
@@ -1368,7 +1466,8 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
     again = f" ({reused} already there)" if reused else ""
     _log(f"Batch from Directory: done — {ok}/{n} cleaned{again}, {len(errors)} error(s).")
 
-    return _dir_report(ok, errors, residual, mode, suffix, len(files), reused, skipped, unreadable, input_dir)
+    return _dir_report(ok, errors, residual, mode, suffix, len(files), reused, skipped, unreadable, input_dir,
+                       sidecars=sidecars, copies=len(copies), dirty=dirty)
 
 
 def pnginfo_clean(pil_image, fname=""):
@@ -1389,7 +1488,10 @@ def pnginfo_clean(pil_image, fname=""):
         clean = _build_clean_static(pil_image)
         out_dir = _ensure_output_dir()
         dst = _unique_dst(out_dir, f"{name}.png", set())
-        clean.save(dst, format="PNG", optimize=True)
+        try:
+            clean.save(dst, format="PNG", optimize=True)
+        finally:
+            _release_dst(dst)
         _log(f"PNG Info: cleaned → {os.path.basename(dst)}")
         residual = _residual_metadata(dst)
         head = (f"<b>Done.</b> Saved to <code>{html.escape(out_dir)}</code> as "
@@ -1443,6 +1545,30 @@ def _skipped_block(skipped):
     )
 
 
+def _copies_block(dirty, suffix):
+    if not dirty:
+        return ""
+    rows = "".join(f"<li><code>{html.escape(os.path.basename(p))}</code></li>" for p in dirty[:20])
+    extra = f"<li>… and {len(dirty) - 20} more</li>" if len(dirty) > 20 else ""
+    return (
+        f"<p>❗ Not cleaned: named like clean copies (suffix <code>{html.escape(suffix)}</code>), but "
+        f"metadata was detected and their original is not next to them; rename them to clean them "
+        f"({len(dirty)}):</p><ul>{rows}{extra}</ul>"
+    )
+
+
+def _sidecar_block(sidecars):
+    if not sidecars:
+        return ""
+    rows = "".join(f"<li><code>{html.escape(os.path.basename(p))}</code></li>" for p in sidecars[:20])
+    extra = f"<li>… and {len(sidecars) - 20} more</li>" if len(sidecars) > 20 else ""
+    return (
+        f"<p>❗ These .txt files next to the cleaned images still contain the prompt and the "
+        f"parameters (e.g. written by the web UI's «save_txt» option); they were left untouched "
+        f"({len(sidecars)}):</p><ul>{rows}{extra}</ul>"
+    )
+
+
 def _unreadable_block(unreadable, top):
     if not unreadable:
         return ""
@@ -1474,7 +1600,8 @@ def _batch_report(ok, errors, residual, total, out_dir):
     return _msg(head + _residual_block(residual) + _errors_block(errors), kind)
 
 
-def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(), unreadable=(), top=""):
+def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(), unreadable=(), top="",
+                sidecars=(), copies=0, dirty=()):
     if mode == MODE_OVERWRITE:
         where = "overwriting the originals"
     elif mode == MODE_FOLDER:
@@ -1489,9 +1616,12 @@ def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(),
     )
     if reused:
         head += f"<br>Already there from an earlier run (identical copy kept, not saved again): {reused}."
-    kind = "err" if errors else ("warn" if residual or skipped or unreadable else "info")
-    return _msg(head + _residual_block(residual) + _skipped_block(list(skipped))
-                + _unreadable_block(list(unreadable), top) + _errors_block(errors), kind)
+    if copies:
+        head += (f"<br>Skipped as clean copies (name ending with the suffix <code>{html.escape(suffix)}</code>): "
+                 f"{copies}.")
+    kind = "err" if errors else ("warn" if residual or skipped or unreadable or sidecars or dirty else "info")
+    return _msg(head + _residual_block(residual) + _sidecar_block(list(sidecars)) + _copies_block(list(dirty), suffix)
+                + _skipped_block(list(skipped)) + _unreadable_block(list(unreadable), top) + _errors_block(errors), kind)
 
 
 # ---------------------------------------------------------------------------
@@ -1600,8 +1730,11 @@ def ib_delete_metadata(img_file_name):
             dst = _disk_dst(path, mode, suffix, set())
             strip_file(path, dst)
         _log(f"Image Browser: cleaned {os.path.basename(path)} → {os.path.basename(dst)} (mode: {mode})")
+        sidecar = []
         if mode == MODE_OVERWRITE:
             note = "Metadata removed (original overwritten)."
+            txt = _params_txt(path)
+            sidecar = [txt] if txt else []
         elif mode == MODE_FOLDER:
             saved = "Identical clean copy already" if reused else "Cleaned copy saved"
             note = (f"{saved} in <code>{html.escape(_extension_dir())}</code> "
@@ -1609,8 +1742,8 @@ def ib_delete_metadata(img_file_name):
         else:
             note = f"Clean copy saved as <code>{html.escape(os.path.basename(dst))}</code>."
         residual = [dst] if _residual_metadata(dst) else []
-        return _read_geninfo(path), _msg("<b>Done.</b> " + note + _residual_block(residual),
-                                         "warn" if residual else "info")
+        return _read_geninfo(path), _msg("<b>Done.</b> " + note + _residual_block(residual) + _sidecar_block(sidecar),
+                                         "warn" if residual or sidecar else "info")
     except Exception:
         _log(f"ERROR cleaning from Image Browser: {img_file_name}")
         traceback.print_exc()

@@ -98,6 +98,31 @@ versioning follows [SemVer](https://semver.org/).
 - **Batch from Directory** is disabled when the web UI is launched with
   `--hide-ui-dir-config`, like the web UI's own batch-from-directory features: it could copy
   or rewrite the images of any folder the server can reach.
+- **Overwrite mode** (*Batch from Directory* and the Image Browser button): a `.txt` file
+  next to an image that still holds the prompt (written by the web UI's *save_txt* option) is
+  now listed with a warning; the summary said the job was done while the prompt stayed in
+  that file (and the Image Browser showed it again as the image's info). It is not deleted:
+  the extension did not create it.
+- Two operations running **at the same time** (e.g. an Image Browser click during a *Batch
+  from Directory* run, or a *PNG Info* click and an upload) no longer pick the same free name
+  in the dedicated folder: one clean copy replaced the other, and a message could name a file
+  holding the other picture.
+- A **copy suffix** with a path separator or another character file names cannot hold (e.g.
+  `\..\x`, `/x`, `:x`) now falls back to `_clean`: the copies were written into another
+  folder, even outside the images root, all onto the same file.
+- **Copy mode**: images whose name ends with the copy suffix, skipped as clean copies, are
+  now counted in the summary, and one that still holds metadata while its original is not
+  next to it is named (it was never mentioned); a folder holding only such images no longer
+  says "No supported images found". Pointing *Batch from Directory* at the dedicated folder
+  (or a folder inside it) now explains why nothing is cleaned there.
+- A **dedicated folder name** Windows cannot create (e.g. `AI:clean`, `clean?`, `NUL`) now
+  falls back to `Metadata Removal`, and a space left before a trailing `/` is dropped: every
+  *Batch from Directory* file and Image Browser click failed, and each upload went to a new
+  temporary folder outside the images root. When the dedicated folder really cannot be created, uploads
+  now share one temporary folder instead of a new one on every click.
+- An **unknown save mode** in the settings (e.g. `config.json` edited by hand or set through
+  the API) now counts as the default dedicated folder: it worked as copy mode without its
+  suffix check, so every run copied the copies again (`a_clean_clean.png`, …).
 
 ## [1.0.0] — 2026-06-25
 
