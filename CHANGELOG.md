@@ -24,6 +24,23 @@ versioning follows [SemVer](https://semver.org/).
   files with the same name (e.g. training captions) are no longer deleted.
 - Images handed back without a file (gallery previews when saving is off, API images)
   no longer carry the prompt when the checkbox is on.
+- The warning for a file **automatic cleaning could not clean** now reaches the UI on
+  Forge Neo too: it is shown below the image gallery (the pop-up never appeared there).
+  Files saved after the generation itself (the final image of the *SD upscale* script,
+  the X/Y/Z plot grid) are now reported as well, not only in the console.
+- **Lossless WEBP** files (e.g. Forge's *Lossless WebP* setting) stay lossless, with the
+  same pixels, instead of being re-encoded as lossy WEBP. **JPEG** files keep their
+  original quality settings instead of being re-encoded at quality 95 (they grew and lost
+  more detail). The 1.0.0 note "without altering the pixels" held only for lossless formats
+  such as PNG.
+- **Wan videos** (Forge Neo) of a generation with the checkbox on no longer keep the
+  prompt in their metadata: they are rewritten by a lossless stream copy with the web UI's
+  own `ffmpeg`, and a video that cannot be cleaned is reported.
+- On a console that is not UTF-8 (e.g. the web UI output redirected to a file on
+  Windows), *Single Image* and *Batch Process* no longer fail, and *PNG Info*, the Image
+  Browser button and automatic cleaning no longer report false errors.
+- **Multi-page TIFF** files keep every page with its own mode (e.g. 16-bit grayscale):
+  only the first page was kept, converted to RGBA, and 16-bit pages turned white.
 
 ## [1.0.0] — 2026-06-25
 

@@ -12,7 +12,10 @@ What it adds:
      names given a number suffix and the images handed back without a file
      (gallery previews, API images). The "save_txt" sidecar is not written
      (or kept, if the setting says so); any other .txt file with the same
-     name (e.g. a training caption) is never touched.
+     name (e.g. a training caption) is never touched. The videos of Wan models
+     (Forge Neo) are rewritten without their metadata by a stream copy with the
+     web UI's own ffmpeg. A file that could not be cleaned is reported below the
+     image gallery (and in the console).
 
   2) A top-level "Metadata Removal" tab (placed between «Extras» and «PNG Info»)
      with three Extras-style sub-tabs:
@@ -33,18 +36,25 @@ What is removed (everything the "PNG Info" tab could read):
   - PNG : all text chunks (parameters, prompt, workflow, Comment,
           Description, Software, XMP, ...) and any embedded EXIF.
   - JPEG/WEBP : EXIF (including UserComment with prompt and parameters), XMP, comments.
+  - Videos (auto-clean) : the container metadata (the prompt is its "description").
 
 What is kept:
   - The alpha (transparency) channel, when present.
-  - The pixels: for PNG the rewrite is lossless.
+  - The pixels: for PNG, lossless WebP and TIFF the rewrite is lossless; JPEG
+    keeps its own quality settings (quantization tables, subsampling); lossy
+    WebP is re-encoded at quality 95.
+  - Every frame of an animation and every page of a multi-page TIFF.
 
-Dependencies: only Pillow, already included in Forge. No extra install.
+Dependencies: only Pillow, already included in Forge. No extra install (videos
+use the ffmpeg the web UI itself needs to write them).
 """
 
 from __future__ import annotations
 
 import html
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import traceback
@@ -61,9 +71,24 @@ except Exception:  # fallback: no bar, plain iteration
         return it
 
 
+def _print(line: str) -> None:
+    """print() that never raises: on a console that is not UTF-8 (e.g. the web UI's output
+    redirected to a file on Windows) the characters it cannot show are escaped."""
+    try:
+        print(line)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        try:
+            print(line.encode(enc, "backslashreplace").decode(enc))
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def _log(msg: str) -> None:
     """Print to the console log what the extension is doing."""
-    print(f"[Metadata Removal] {msg}")
+    _print(f"[Metadata Removal] {msg}")
 
 
 # ---------------------------------------------------------------------------
@@ -129,11 +154,13 @@ def _build_clean_static(src: Image.Image) -> Image.Image:
     return clean
 
 
-def _clean_frames(im: Image.Image):
+def _clean_frames(im: Image.Image, keep_mode: bool = False):
     """Extract ALL frames of an animated image, cleaned of metadata.
 
     Caps the frame count and the total pixels so a malicious animated image
     (a small file can declare thousands of frames) cannot exhaust memory.
+    keep_mode (the pages of a multi-page TIFF): each page keeps its own mode and
+    size, e.g. 16-bit grayscale, instead of becoming RGBA.
     """
     n = getattr(im, "n_frames", 1)
     if n > _MAX_FRAMES:
@@ -146,6 +173,10 @@ def _clean_frames(im: Image.Image):
         budget -= (w or 0) * (h or 0)
         if budget < 0:
             raise ValueError("Animated image exceeds the total-pixel safety budget.")
+        if keep_mode:
+            frames.append(_build_clean_static(im))
+            durations.append(0)
+            continue
         frame = im.convert("RGBA")
         clean = Image.new("RGBA", frame.size)
         clean.paste(frame)
@@ -156,6 +187,38 @@ def _clean_frames(im: Image.Image):
 
 # Formats that support multiple frames (for animated images)
 _ANIMATION_FORMATS = {"GIF", "WEBP", "PNG"}
+
+
+def _jpeg_sampling(im: Image.Image) -> int:
+    """Chroma subsampling of a JPEG (-1 when unknown, e.g. grayscale or CMYK)."""
+    try:
+        from PIL import JpegImagePlugin
+        return JpegImagePlugin.get_sampling(im)
+    except Exception:
+        return -1
+
+
+def _webp_is_lossless(path: str) -> bool:
+    """True if the WebP file holds a lossless (VP8L) image: its first image chunk, also
+    inside the first frame of an animation."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(12)
+            if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+                return False
+            while True:
+                chunk = fh.read(8)
+                if len(chunk) < 8:
+                    return False
+                fourcc, size = chunk[:4], int.from_bytes(chunk[4:], "little")
+                if fourcc in (b"VP8L", b"VP8 "):
+                    return fourcc == b"VP8L"
+                if fourcc == b"ANMF":
+                    fh.seek(16, 1)  # frame header: the frame's own chunks follow
+                    continue
+                fh.seek(size + (size & 1), 1)
+    except OSError:
+        return False
 
 
 def _save_static(img: Image.Image, tmp: str, out_format: str, save_kwargs: dict) -> None:
@@ -171,23 +234,35 @@ def strip_file(src_path: str, dst_path: str) -> None:
     Writes to a temporary file first and then replaces it, so an interruption
     never leaves a corrupted file in place of the original.
     Animated images (GIF/WEBP/APNG) keep all frames, timings and the loop;
-    for PNG the rewrite is lossless.
+    for PNG the rewrite is lossless. A multi-page TIFF keeps every page.
     """
+    ext = os.path.splitext(dst_path)[1].lower()
     with Image.open(src_path) as im:
         _check_bomb(im.size)  # refuse oversized images (anti decompression-bomb)
         im.load()
+        src_format = im.format
+        # A JPEG keeps its own quantization tables and subsampling (no bigger file, no
+        # added loss from a different quality).
+        qtables = getattr(im, "quantization", None) if src_format in ("JPEG", "MPO") else None
+        sampling = _jpeg_sampling(im) if qtables else -1
         is_anim = getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1
         if is_anim:
             loop = im.info.get("loop", 0)
-            frames, durations = _clean_frames(im)
+            frames, durations = _clean_frames(im, keep_mode=ext in (".tiff", ".tif"))
         else:
             clean = _build_clean_static(im)
 
-    ext = os.path.splitext(dst_path)[1].lower()
     if ext in (".jpg", ".jpeg"):
         out_format, save_kwargs = "JPEG", {"quality": 95}
+        if qtables:
+            save_kwargs = {"qtables": qtables}
+            if sampling != -1:
+                save_kwargs["subsampling"] = sampling
     elif ext == ".webp":
         out_format, save_kwargs = "WEBP", {"quality": 95, "method": 6}
+        if src_format == "WEBP" and _webp_is_lossless(src_path):
+            # Lossless stays lossless; "exact" keeps the colour of fully transparent pixels.
+            save_kwargs = {"lossless": True, "method": 4, "exact": True}
     elif ext in (".tiff", ".tif"):
         out_format, save_kwargs = "TIFF", {"compression": "tiff_lzw"}  # lossless, avoids huge TIFFs
     elif ext == ".bmp":
@@ -203,7 +278,11 @@ def strip_file(src_path: str, dst_path: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=dst_dir, suffix=ext or ".png")
     os.close(fd)
     try:
-        if is_anim and out_format in _ANIMATION_FORMATS:
+        if is_anim and out_format == "TIFF":
+            # Every page; no single-page fallback: an error keeps the original untouched.
+            frames[0].save(tmp, format=out_format, save_all=True, append_images=frames[1:],
+                           **save_kwargs)
+        elif is_anim and out_format in _ANIMATION_FORMATS:
             anim_kwargs = dict(save_kwargs)
             anim_kwargs.update(save_all=True, append_images=frames[1:],
                                duration=durations, loop=loop)
@@ -359,6 +438,78 @@ def _disk_dst(src_path: str, mode: str, suffix: str, used=None) -> str:
     return f"{root}{suffix}{ext}"
 
 
+# ---------------------------------------------------------------------------
+# Videos (Forge Neo, Wan models): the web UI writes them with ffmpeg and puts the
+# infotext into the container's "description" tag.
+# ---------------------------------------------------------------------------
+_VIDEO_EXTS = (".mp4", ".mkv")
+
+
+def _video_folder():
+    """Where the web UI saves generated videos; None on hosts without videos (AUTOMATIC1111)."""
+    videos = getattr(shared.opts, "outdir_videos", None)
+    if videos is None:
+        return None
+    return (getattr(shared.opts, "outdir_samples", "") or videos or "").strip() or None
+
+
+def _video_files(folder):
+    """{normalized path: path} of the videos in folder; None if it cannot be read."""
+    found = {}
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if os.path.splitext(entry.name)[1].lower() in _VIDEO_EXTS and entry.is_file():
+                    found[os.path.normcase(os.path.abspath(entry.path))] = entry.path
+    except FileNotFoundError:
+        pass  # the web UI creates it with the first video
+    except OSError:
+        return None
+    return found
+
+
+def _job_videos(p, processed):
+    """The videos this job wrote: the ones new in the videos folder since process() (one
+    per Batch count), plus processed.video_path (the last one). Older videos are never
+    touched."""
+    found = {}
+    snapshot = getattr(p, "_mr_videos", None)
+    if snapshot:
+        folder, before = snapshot
+        for key, path in (_video_files(folder) or {}).items():
+            if key not in before:
+                found[key] = path
+    last = getattr(processed, "video_path", None)
+    if isinstance(last, str) and os.path.isfile(last):
+        found.setdefault(os.path.normcase(os.path.abspath(last)), last)
+    return list(found.values())
+
+
+def _strip_video(path: str) -> None:
+    """Rewrite a video without its container metadata: a stream copy (no re-encoding) with
+    the ffmpeg the web UI itself used to write it; temporary file in the same folder, then
+    os.replace, so a failure never touches the original."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", suffix=os.path.splitext(path)[1])
+    os.close(fd)
+    try:
+        done = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", path,
+             "-map", "0", "-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy", tmp],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+        if done.returncode != 0:
+            detail = (done.stderr or b"").decode("utf-8", "replace").strip()[-300:]
+            raise OSError(f"ffmpeg failed (exit code {done.returncode}) {detail}".strip())
+        if os.path.getsize(tmp) <= 0:
+            raise OSError("the cleaned video is unexpectedly empty (0 bytes)")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 # ===========================================================================
 # 1) Automatic cleaning after generation (section in txt2img / img2img)
 #    In this case the freshly generated file is ALWAYS overwritten in place.
@@ -424,7 +575,7 @@ class MetadataRemovalScript(scripts.Script):
             )
             gr.HTML(
                 "<div style='opacity:.7;font-size:.9em;line-height:1.4'>"
-                "When enabled, every image generated in this tab is saved without "
+                "When enabled, every image (and video) generated in this tab is saved without "
                 "prompt, parameters or any other data readable by «PNG Info» "
                 "(the file is cleaned in place). Leave it off to save normally.</div>"
             )
@@ -435,6 +586,10 @@ class MetadataRemovalScript(scripts.Script):
         p._mr_enabled = bool(enabled)
         p._mr_stripped = []
         p._mr_failed = []
+        p._mr_done = False  # set by postprocess: later failures are reported one by one
+        folder = _video_folder() if p._mr_enabled else None
+        videos = _video_files(folder) if folder else None
+        p._mr_videos = (folder, videos) if videos is not None else None
         _remember_job(p._mr_enabled)
 
     def postprocess(self, p, processed, enabled):
@@ -455,19 +610,51 @@ class MetadataRemovalScript(scripts.Script):
         except Exception:
             traceback.print_exc()
 
+        # Videos (Forge Neo, Wan models) never reach the image callbacks and carry the
+        # infotext in their "description" tag.
+        for video in _job_videos(p, processed):
+            try:
+                _strip_video(video)
+            except Exception as e:
+                _auto_clean_failed(p, video, f"error: {e}")
+            else:
+                _log(f"auto-clean: stripped metadata from {os.path.basename(video)}")
+
         failed = getattr(p, "_mr_failed", []) or []
         if failed:
-            print("[Metadata Removal] WARNING: %d image(s) could NOT be cleaned "
-                  "and may still contain metadata:" % len(failed))
+            _log("WARNING: %d image(s) could NOT be cleaned "
+                 "and may still contain metadata:" % len(failed))
             for f in failed:
-                print("    -", f)
+                _print(f"    - {f}")
             # VISIBLE warning in the UI (not just the console): whoever enabled cleaning
             # to avoid leaking prompts must notice if a file was left dirty.
-            try:
-                gr.Warning("Metadata Removal: %d image(s) could NOT be cleaned and may "
-                           "still contain metadata (see console for the list)." % len(failed))
-            except Exception:
-                pass
+            _show_notice(processed, _failed_notice(len(failed)))
+        p._mr_done = True
+
+
+def _failed_notice(n=None) -> str:
+    what = "%d image(s)" % n if n else "an image"
+    return (f"Metadata Removal: {what} could NOT be cleaned and may still contain "
+            "metadata (see console for the list).")
+
+
+def _show_notice(result, msg: str) -> None:
+    """Show msg in the UI, in the text under the image gallery: the generation result's
+    comments (Processed.comments, or p.comment() while the result is not built yet).
+    Also as a Gradio warning: AUTOMATIC1111 shows it, Forge Neo does not (its generations
+    run outside the Gradio request)."""
+    try:
+        comments = getattr(result, "comments", None)
+        if isinstance(comments, str):
+            result.comments = comments + msg + "\n"
+        elif callable(getattr(result, "comment", None)):
+            result.comment(msg)
+    except Exception:
+        pass
+    try:
+        gr.Warning(msg)
+    except Exception:
+        pass
 
 
 def _write_text(path: str, text: str) -> None:
@@ -514,11 +701,15 @@ def _sidecar_txt(params, path: str) -> None:
 
 
 def _auto_clean_failed(p, path: str, why: str) -> None:
-    """Record a generated file that auto-clean could not clean (listed by postprocess)."""
+    """Record a generated file that auto-clean could not clean (listed by postprocess).
+    A save no postprocess will list is reported right away: one made after it (SD Upscale's
+    final image) or with a result object as p (the X/Y/Z plot grid)."""
     failed = getattr(p, "_mr_failed", None)
     if failed is not None:
         failed.append(path)
     _log(f"auto-clean: could NOT clean {path} ({why})")
+    if failed is None or getattr(p, "_mr_done", False):
+        _show_notice(p, _failed_notice())
 
 
 def _on_before_image_saved(params):
@@ -580,16 +771,14 @@ def _on_image_saved(params):
 
     try:
         strip_file(path, path)  # auto-clean: always in place
+    except Exception as e:
+        traceback.print_exc()
+        _auto_clean_failed(p, path, f"error: {e}")
+    else:
         stripped = getattr(p, "_mr_stripped", None)
         if stripped is not None:
             stripped.append(path)
         _log(f"auto-clean: stripped metadata from {os.path.basename(path)}")
-    except Exception:
-        failed = getattr(p, "_mr_failed", None)
-        if failed is not None:
-            failed.append(path)
-        print("[Metadata Removal] ERROR while cleaning:", path)
-        traceback.print_exc()
 
 
 # ===========================================================================
@@ -851,7 +1040,8 @@ def on_ui_tabs():
         gr.HTML(
             "<p style='opacity:.75;margin:.4em 0 1em'>Removes everything readable by "
             "«PNG Info» (prompt, parameters, EXIF, XMP, …) from your images. "
-            "PNG is rewritten losslessly; JPEG/WEBP are re-encoded at high quality (95).</p>"
+            "PNG, lossless WEBP and TIFF are rewritten losslessly; JPEG keeps its original "
+            "quality; lossy WEBP is re-encoded at high quality (95).</p>"
         )
         with gr.Tabs(elem_id="metadata_removal_tabs"):
 
@@ -952,7 +1142,7 @@ def ib_delete_metadata(img_file_name):
             note = f"Clean copy saved as <code>{html.escape(os.path.basename(dst))}</code>."
         return _read_geninfo(path), _msg("<b>Done.</b> " + note, "info")
     except Exception:
-        print("[Metadata Removal] ERROR cleaning from Image Browser:", img_file_name)
+        _log(f"ERROR cleaning from Image Browser: {img_file_name}")
         traceback.print_exc()
         geninfo = _read_geninfo(img_file_name) if img_file_name else ""
         return geninfo, _msg("Error while cleaning (see console).", "err")

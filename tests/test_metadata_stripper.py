@@ -7,17 +7,21 @@ Nothing is downloaded and nothing is written outside the system temp folder.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib
 import io
 import os
+import random
 import shutil
 import struct
+import subprocess
 import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 
-from PIL import Image, PngImagePlugin
+from PIL import Image, JpegImagePlugin, PngImagePlugin
 
 import forge_stubs
 
@@ -44,6 +48,12 @@ def gradient(mode="RGB", size=(48, 32)):
     return img
 
 
+def noise(mode="RGB", size=(48, 32), seed=1):
+    """A noisy image: unlike a smooth gradient, it changes visibly in a lossy re-encode."""
+    rnd = random.Random(seed)
+    return Image.frombytes(mode, size, bytes(rnd.randrange(256) for _ in range(size[0] * size[1] * len(mode))))
+
+
 def exif_bytes(description=SECRET):
     exif = Image.Exif()
     exif[0x010E] = description  # ImageDescription
@@ -56,6 +66,11 @@ def raw(path):
         return fh.read()
 
 
+def cp1252_console():
+    """stdout as a console that is not UTF-8 (e.g. the web UI's output redirected to a file on Windows)."""
+    return contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="cp1252"))
+
+
 def add_jpeg_xmp(path, text=SECRET):
     """Insert an XMP APP1 segment right after SOI (Pillow 9.5 cannot write XMP)."""
     data = raw(path)
@@ -63,6 +78,17 @@ def add_jpeg_xmp(path, text=SECRET):
     seg = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
     with open(path, "wb") as fh:
         fh.write(data[:2] + seg + data[2:])
+
+
+class HostP(types.SimpleNamespace):
+    """The part of the hosts' StableDiffusionProcessing used here: p.comment() collects the
+    lines that Processed(p, ...) shows under the image gallery."""
+
+    def __init__(self):
+        super().__init__(comments={})
+
+    def comment(self, text):
+        self.comments[text] = 1
 
 
 class ForgeSave:
@@ -182,6 +208,49 @@ class CoreCleaning(Base):
         dst = self.path("out", "a.webp")
         self.mr.strip_file(src, dst)
         self.assertNoSecret(dst)
+        self.assertTrue(b"VP8L" not in raw(dst), "a lossy WebP must stay lossy")
+
+    def test_lossless_webp_stays_lossless(self):
+        # e.g. Forge's "Lossless WebP" setting: pixels and transparency must not change.
+        for name, frames in (("still.webp", [noise("RGBA")]), ("anim.webp", [noise(), noise(seed=2)])):
+            src = self.path("in", name)
+            frames[0].save(src, lossless=True, exif=exif_bytes(), save_all=True,
+                           append_images=frames[1:], duration=100)
+            self.assertTrue(b"VP8L" in raw(src))
+            with Image.open(src) as im:
+                before = []
+                for i in range(getattr(im, "n_frames", 1)):
+                    im.seek(i)
+                    before.append(im.convert("RGBA").tobytes())
+            for dst in (self.path("out", name), src):  # a copy, then in place (auto-clean)
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                self.assertTrue(b"VP8L" in raw(dst) and b"VP8 " not in raw(dst), f"{dst} is not lossless")
+                with Image.open(dst) as out:
+                    self.assertEqual(getattr(out, "n_frames", 1), len(before))
+                    for i, pixels in enumerate(before):
+                        out.seek(i)
+                        self.assertEqual(out.convert("RGBA").tobytes(), pixels, f"{dst} frame {i}")
+
+    def test_jpeg_keeps_its_quality_settings(self):
+        # Re-encoding a quality-85 JPEG at 95 made it bigger and added a second loss.
+        for name, img, kwargs in (("q85.jpg", noise(), {"quality": 85}),
+                                  ("q70-444.jpg", noise(), {"quality": 70, "subsampling": 0}),
+                                  ("gray.jpg", noise("L"), {"quality": 85})):
+            src = self.path("in", name)
+            img.save(src, exif=exif_bytes(), **kwargs)
+            dst = self.path("out", name)
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            with Image.open(src) as a, Image.open(dst) as b:
+                self.assertEqual(b.quantization, a.quantization, name)
+                self.assertEqual(JpegImagePlugin.get_sampling(b), JpegImagePlugin.get_sampling(a), name)
+                self.assertEqual(b.mode, a.mode, name)
+        # A file that is not a JPEG saved under a .jpg name is still written.
+        src = self.path("in", "not-a-jpeg.png")
+        noise().save(src, pnginfo=png_info(parameters=SECRET))
+        self.mr.strip_file(src, self.path("out", "not-a-jpeg.jpg"))
+        self.assertNoSecret(self.path("out", "not-a-jpeg.jpg"))
 
     def test_gif_comment_removed_frames_kept(self):
         src = self.path("in", "a.gif")
@@ -207,6 +276,28 @@ class CoreCleaning(Base):
         self.assertNoSecret(dst)
         with Image.open(dst) as out:
             self.assertEqual(getattr(out, "n_frames", 1), 2)
+
+    def test_multipage_tiff_keeps_every_page(self):
+        # Pages 2..n were dropped, and a 16-bit page became solid white (RGBA conversion).
+        pages = [noise(), Image.new("L", (20, 10), 90), Image.new("I;16", (8, 8), 25000),
+                 Image.new("I;16", (8, 8), 5000)]
+        src = self.path("in", "scan.tif")
+        pages[0].save(src, save_all=True, append_images=pages[1:], compression="tiff_lzw",
+                      description=SECRET)
+        self.assertIn(SECRET_B, raw(src))
+        with Image.open(src) as im:
+            before = []
+            for i in range(im.n_frames):
+                im.seek(i)
+                before.append((im.mode, im.size, im.tobytes()))
+        for dst in (self.path("out", "scan.tif"), src):  # a copy, then in place (overwrite mode)
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            with Image.open(dst) as out:
+                self.assertEqual(out.n_frames, len(before))
+                for i, page in enumerate(before):
+                    out.seek(i)
+                    self.assertEqual((out.mode, out.size, out.tobytes()), page, f"{dst} page {i}")
 
     def test_in_place_rewrite_keeps_no_temp_files(self):
         src = self.path("in", "a.png")
@@ -576,6 +667,167 @@ class AutoClean(Base):
         for im in images:
             self.assertEqual(im.info.get("parameters"), SECRET)
 
+    # ---- videos (Forge Neo, Wan models): the infotext is the container's "description" tag
+    def fake_ffmpeg(self, calls, fail=None, code=0):
+        """Stands in for the ffmpeg the web UI runs: writes the input minus the prompt."""
+        def run(cmd, **kw):
+            calls.append((cmd, kw))
+            if fail is not None:
+                raise fail
+            if code == 0:
+                with open(cmd[-1], "wb") as fh:
+                    fh.write(raw(cmd[cmd.index("-i") + 1]).replace(SECRET_B, b""))
+            return subprocess.CompletedProcess(cmd, code, b"", b"Invalid data found")
+        return mock.patch.object(subprocess, "run", run)
+
+    def write_video(self, name, data=b"video-" + SECRET_B + b"-frames"):
+        path = os.path.join(self.root, name)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def test_videos_of_the_job_are_saved_without_metadata(self):
+        self.opts.outdir_videos = ""  # the host saves videos (outdir_samples wins, as in the host)
+        older = self.write_video("00000-1.mp4")
+        p, script = self.make_p(True)
+        videos = [self.write_video("00001-1.mp4"), self.write_video("00002-1.mkv")]  # Batch count 2
+        with open(older, "ab") as fh:  # an older video changed meanwhile (e.g. still being copied)
+            fh.write(b"-more")
+        calls = []
+        processed = types.SimpleNamespace(images=[], comments="", video_path=videos[-1])
+        with self.fake_ffmpeg(calls):
+            script.postprocess(p, processed, True)
+        for video in videos:
+            self.assertEqual(raw(video), b"video--frames")
+        self.assertIn(SECRET_B, raw(older))  # not written by this job
+        self.assertEqual(sorted(os.listdir(self.root)), ["00000-1.mp4", "00001-1.mp4", "00002-1.mkv"])
+        self.assertEqual(len(calls), 2)
+        for cmd, kw in calls:
+            self.assertEqual(cmd[0], "ffmpeg")
+            self.assertIn("-map_metadata", cmd)
+            self.assertEqual(cmd[cmd.index("-c") + 1], "copy")  # a stream copy: no re-encoding
+            self.assertEqual(os.path.dirname(cmd[-1]), self.root)
+            self.assertIs(kw.get("stdin"), subprocess.DEVNULL)
+        self.assertEqual(p._mr_failed, [])
+
+    def test_videos_folder_unreadable_at_the_start_touches_only_the_reported_video(self):
+        self.opts.outdir_videos = ""
+        older = self.write_video("00000-1.mp4")
+        with mock.patch.object(self.mr, "_video_files", return_value=None):
+            p, script = self.make_p(True)
+        video = self.write_video("00001-1.mp4")
+        calls = []
+        with self.fake_ffmpeg(calls):
+            script.postprocess(p, types.SimpleNamespace(images=[], comments="", video_path=video), True)
+        self.assertEqual(raw(video), b"video--frames")
+        self.assertIn(SECRET_B, raw(older))
+        self.assertEqual(len(calls), 1)
+
+    def test_video_that_could_not_be_cleaned_is_reported(self):
+        self.opts.outdir_videos = ""
+        for fail, code in ((FileNotFoundError("ffmpeg"), 0), (None, 1)):
+            forge_stubs.WARNINGS.clear()
+            p, script = self.make_p(True)
+            video = self.write_video("00003-1.mp4")
+            processed = types.SimpleNamespace(images=[], comments="", video_path=video)
+            with self.fake_ffmpeg([], fail, code):
+                script.postprocess(p, processed, True)
+            self.assertIn(SECRET_B, raw(video))
+            self.assertEqual(os.listdir(self.root), ["00003-1.mp4"])  # no temporary file left
+            self.assertEqual(p._mr_failed, [video])
+            self.assertIn("could NOT be cleaned", processed.comments)
+            os.remove(video)
+
+    def test_videos_untouched_when_disabled_or_without_video_support(self):
+        calls = []
+        with self.fake_ffmpeg(calls):
+            for enabled, videos_option in ((False, True), (True, False)):
+                if videos_option:
+                    self.opts.outdir_videos = ""
+                elif hasattr(self.opts, "outdir_videos"):
+                    del self.opts.outdir_videos  # AUTOMATIC1111: no videos
+                p, script = self.make_p(enabled)
+                video = self.write_video(f"0000{int(enabled)}-1.mp4")
+                script.postprocess(p, types.SimpleNamespace(images=[], comments=""), enabled)
+                self.assertIn(SECRET_B, raw(video))
+        self.assertEqual(calls, [])
+
+    # ---- files that could not be cleaned
+    def fail_cleaning(self):
+        def strip_file(src, dst):
+            raise OSError("file locked")
+        self.mr.strip_file = strip_file
+
+    def test_failure_notice_is_shown_under_the_gallery(self):
+        # Forge Neo runs the generation outside the Gradio request, where gr.Warning shows
+        # nothing: the text under the gallery (Processed.comments) is what the user sees.
+        p, script = self.make_p(True)
+        ForgeSave(self.mr)(gradient(), self.out("txt2img-images", "00015-123.png"), p)
+        processed = types.SimpleNamespace(images=[], comments="host note\n")
+        script.postprocess(p, processed, True)
+        self.assertEqual(processed.comments, "host note\n")  # nothing to report
+        self.fail_cleaning()
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00016-123.png")
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), path, p)
+        self.assertEqual(p._mr_failed, [path])
+        script.postprocess(p, processed, True)
+        self.assertTrue(processed.comments.startswith("host note\n"))
+        self.assertIn("1 image(s) could NOT be cleaned", processed.comments)
+        self.assertEqual(len(forge_stubs.WARNINGS), 1)
+        script.postprocess(p, types.SimpleNamespace(images=[]), True)  # a result without comments
+
+    def test_sidecar_txt_not_left_by_saves_outside_the_normal_end(self):
+        # SD Upscale saves its final image with p after the last postprocess; a job that
+        # raises never reaches postprocess.
+        self.opts.save_txt = True
+        p, script = self.make_p(True)
+        self.done(p, script)
+        late = self.out("img2img-images", "00017-123.png")
+        ForgeSave(self.mr)(gradient(), late, p)
+        p, script = self.make_p(True)
+        aborted = self.out("img2img-images", "00018-123.png")
+        ForgeSave(self.mr)(gradient(), aborted, p)
+        for path in (late, aborted):
+            self.assertNoSecret(path)
+            self.assertFalse(os.path.exists(os.path.splitext(path)[0] + ".txt"))
+
+    def test_failure_of_a_save_after_postprocess_is_reported(self):
+        self.fail_cleaning()
+        # SD Upscale: the final image is saved with p after the last postprocess; the result
+        # the UI shows is built afterwards from p.comments (Processed(p, ...)).
+        p = HostP()
+        script = self.mr.MetadataRemovalScript()
+        script.process(p, True)
+        self.done(p, script)
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("img2img-images", "00019-123.png"), p)
+        self.assertIn("could NOT be cleaned", "".join(f"{c}\n" for c in p.comments))
+        self.assertEqual(len(forge_stubs.WARNINGS), 1)
+        # X/Y/Z plot: the grid is saved with p = the result the UI shows.
+        self.start_job()
+        self.make_p(True)
+        result = types.SimpleNamespace(job_timestamp=self.TS, comments="")
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("txt2img-grids", "xyz_grid-0000-123.png"), result)
+        self.assertIn("could NOT be cleaned", result.comments)
+        self.assertEqual(len(forge_stubs.WARNINGS), 2)
+
+    # ---- console log
+    def test_auto_clean_works_on_a_console_that_is_not_utf8(self):
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00013-123-猫.png")
+        dirty = self.out("txt2img-images", "00014-123-猫.png")
+        with cp1252_console():
+            ForgeSave(self.mr)(gradient(), path, p)
+            p._mr_failed.append(dirty)  # a file that could not be cleaned, listed by postprocess
+            self.done(p, script)
+        self.assertNoSecret(path)
+        self.assertEqual(p._mr_stripped, [path])
+        self.assertEqual(p._mr_failed, [dirty])
+        self.assertEqual(len(forge_stubs.WARNINGS), 1)
+
 
 # --------------------------------------------------------------------------- disk flows
 class BatchFromDirectory(Base):
@@ -671,6 +923,27 @@ class UploadsAndButtons(Base):
         self.assertIsInstance(result, tuple)
         self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "00016-385795048.png"))
         self.assertEqual(raw(src), before)
+
+    def test_buttons_work_on_a_console_that_is_not_utf8(self):
+        src = self.path("upload", "photo.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        folder = os.path.dirname(self.path("album-猫", "a.png"))
+        gradient().save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=SECRET))
+        lib = self.path("lib", "00017-1-猫.png")
+        gradient().save(lib, pnginfo=png_info(parameters=SECRET))
+        with cp1252_console():
+            _, _, download = self.mr.clean_single(src)
+            _, files = self.mr.clean_batch([src])
+            pnginfo_download, _ = self.mr.pnginfo_clean(gradient(), "shot.png")
+            report = self.mr.clean_directory(folder, False)
+            self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+            _, ib_status = self.mr.ib_delete_metadata(lib)
+        self.assertNoSecret(download.get("value"))
+        self.assertEqual(len(files.get("value")), 1)
+        self.assertTrue(pnginfo_download.get("visible"))
+        self.assertIn("cleaned: 1", report)
+        self.assertIn("Done.", ib_status)
+        self.assertNoSecret(lib)
 
 
 class Settings(Base):

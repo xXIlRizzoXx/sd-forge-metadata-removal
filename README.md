@@ -21,6 +21,11 @@ The extension works in **four places**:
      **AVIF/JXL** outputs and names given a **number suffix**; images shown or returned
      without a file (gallery previews when saving is off, API images) carry no infotext
      either. The API's JSON response still contains the prompt you sent.
+     With a **Wan** video model (Forge Neo) the generated **video** is rewritten without its
+     metadata too, by a lossless stream copy with the web UI's own `ffmpeg`; the `.txt` the
+     web UI's *save_txt* option writes next to a video is not removed.
+     If a file cannot be cleaned, a warning appears **below the image gallery** (see
+     *Security and robustness*).
 
 2. **Top "Metadata Removal" tab** (between **Extras** and **PNG Info**)
    Three *Extras*-style sub-tabs:
@@ -82,13 +87,17 @@ Everything that would appear in **PNG Info**:
   `Description`, `Software`, XMP and any key added by other nodes/extensions) and any
   embedded EXIF.
 - **JPEG / WEBP**: EXIF (including `UserComment`), XMP and comments.
+- **Videos** (automatic cleaning, Wan models on Forge Neo): the container metadata (the
+  prompt is stored as its `description`).
 
 ## What is kept
 
 - The **transparency (alpha) channel**, when present.
-- The **pixels**: for PNG the rewrite is **lossless** (JPEG/WEBP are re-encoded at
-  quality 95).
-- **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop.
+- The **pixels**: for PNG, lossless WEBP and TIFF the rewrite is **lossless**; JPEG is
+  re-encoded with its **original quality settings** (quantization tables and chroma
+  subsampling), so it does not grow; lossy WEBP is re-encoded at quality 95.
+- **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop;
+  **multi-page TIFF** files keep every page and its bit depth (e.g. 16-bit).
 
 ## Installation
 
@@ -110,7 +119,8 @@ After the restart you'll find the section in txt2img/img2img, the **Metadata Rem
 at the top (between Extras and PNG Info) and the **Delete metadata** button in the Image
 Browser.
 
-No extra dependencies are needed: it uses **Pillow**, already included in Forge.
+No extra dependencies are needed: it uses **Pillow**, already included in Forge (videos
+are rewritten with the `ffmpeg` the web UI itself needs to create them).
 
 ## Settings → Metadata Removal
 
@@ -160,9 +170,14 @@ publication) and includes several protections:
   automatically get a numeric suffix, without deleting pre-existing files.
 - **Safe writing**: each file is written to a temporary file first and then replaced
   atomically; an empty (0-byte) save is refused so the original is never ruined.
-- **Best-effort auto-clean**: if automatic cleaning fails for an image, a **visible
-  warning** appears in the UI (in addition to the console log), so you know that file may
-  still contain metadata.
+- **Best-effort auto-clean**: if automatic cleaning fails for a file, a **visible
+  warning** appears in the UI, in the text **below the image gallery** (AUTOMATIC1111 also
+  shows it as a pop-up), and the console lists the files, so you know they may still
+  contain metadata. This also covers files saved after the generation itself (e.g. the
+  final image of the *SD upscale* script, the X/Y/Z plot grid); if the generation stops
+  with an error, only the console lists them.
+- **Console log**: works on any console encoding (e.g. the web UI output redirected to a
+  file on Windows): the log never makes a cleaning fail.
 
 ## License
 
