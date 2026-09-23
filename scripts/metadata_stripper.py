@@ -6,19 +6,22 @@ What it adds:
   1) A "Metadata Removal" accordion section inside txt2img and img2img.
      When the checkbox is on, it automatically strips metadata from images
      generated in that tab (OFF by default). In this case the freshly
-     generated file is ALWAYS cleaned in place (overwritten). The web UI is
+     generated file is ALWAYS cleaned in place (overwritten; a JPEG or WEBP
+     the web UI wrote without any metadata is left as it is). The web UI is
      also told to write no infotext at all, which covers the X/Y/Z plot grid,
      the JPG copy of large images ("export_for_4chan"), AVIF/JXL outputs,
      names given a number suffix and the images handed back without a file
      (gallery previews, API images). Copies made later by the gallery's Save
      and Zip buttons are clean for the last 16 generations made with the
-     checkbox on since the web UI started; the log.csv those buttons write
-     keeps the prompt. The "save_txt" sidecar is not written
-     (or kept, if the setting says so); any other .txt file with the same
-     name (e.g. a training caption) is never touched. The videos of Wan models
+     checkbox on since the web UI started (an image of the hires-fix Upscale
+     button: when it was on for that click or for the generation it upscaled);
+     the log.csv those buttons write keeps the prompt. The "save_txt" sidecar
+     is not written (or kept, if the setting says so); any other .txt file with
+     the same name (e.g. a training caption) is never touched. The videos of Wan models
      (Forge Neo) are rewritten without their metadata by a stream copy with the
      web UI's own ffmpeg. A file that could not be cleaned is reported below the
-     image gallery (and in the console).
+     image gallery (and in the console; only there for the X/Y/Z plot's images
+     after the first cell).
 
   2) A top-level "Metadata Removal" tab (between «Extras» and «PNG Info» once it is placed
      there in Settings → UI Tab Order) with three Extras-style sub-tabs:
@@ -82,7 +85,8 @@ What is kept:
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
     is lossless; JPEG keeps its own quality settings (quantization tables,
     subsampling); lossy WebP is re-encoded at quality 95 (JPEG and lossy WebP lose a
-    little more at each new cleaning of the same file); GIF animations without
+    little more at each new cleaning of the same file; auto-clean does not encode again
+    one the web UI wrote without any metadata); GIF animations without
     transparency keep their colours (GIFs with transparency may shift slightly).
   - The orientation of photos: the EXIF Orientation is removed with the rest, so
     it is applied to the pixels.
@@ -107,6 +111,7 @@ import sys
 import tempfile
 import threading
 import traceback
+import weakref
 import zlib
 
 import gradio as gr
@@ -207,8 +212,10 @@ def _build_clean_static(src: Image.Image) -> Image.Image:
         work = work.convert("RGBA" if "transparency" in work.info else "RGB")
     clean = Image.new(work.mode, work.size)
     clean.paste(work)
-    if work is src and src.info.get("transparency") is not None:
-        # A PNG tRNS colour key (RGB/grayscale) is how the image is drawn, not metadata.
+    if work is src and getattr(src, "format", None) and src.info.get("transparency") is not None:
+        # A PNG tRNS colour key (RGB/grayscale) is how the image is drawn, not metadata. Only
+        # for an image read from a file: in one converted from a palette (e.g. by Gradio for
+        # PNG Info) the value only names the colour of the transparent entry.
         clean.info["transparency"] = src.info["transparency"]
     return clean
 
@@ -282,6 +289,48 @@ def _webp_is_lossless(path: str) -> bool:
                 fh.seek(size + (size & 1), 1)
     except OSError:
         return False
+
+
+def _bare_jpeg_or_webp(path: str) -> bool:
+    """True for a JPEG or WebP file that holds the image and nothing else: no EXIF, XMP, ICC
+    profile, comment or any other extra segment or chunk (as the web UI writes these formats
+    when it has no infotext). Anything unexpected gives False."""
+    try:
+        with open(path, "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            head = fh.read(12)
+            if head[:3] == b"\xff\xd8\xff":  # JPEG: the segments before the image data
+                fh.seek(2)
+                while True:
+                    seg = fh.read(4)
+                    if len(seg) < 4 or seg[0] != 0xFF or int.from_bytes(seg[2:], "big") < 2:
+                        return False
+                    marker, length = seg[1], int.from_bytes(seg[2:], "big")
+                    body = fh.read(length - 2)
+                    if marker == 0xDA:  # the single scan of a baseline JPEG, then its end, last
+                        data = fh.read()
+                        i = data.find(b"\xff")
+                        while i != -1:  # in the image data a 0xFF byte is followed by 0 or RSTn
+                            code = data[i + 1:i + 2]
+                            if code == b"\xd9":
+                                return i + 2 == len(data)
+                            if not (code == b"\x00" or b"\xd0" <= code <= b"\xd7"):
+                                return False
+                            i = data.find(b"\xff", i + 2)
+                        return False
+                    if marker == 0xE0:  # JFIF header without a thumbnail
+                        if body[:5] != b"JFIF\x00" or len(body) != 14:
+                            return False
+                    elif marker not in (0xC0, 0xC1, 0xC4, 0xDB, 0xDD):  # frame, tables, restart
+                        return False  # APPn (EXIF, XMP, ICC, IPTC, ...), COM, a progressive scan
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP":  # one image chunk, nothing else
+                chunk = fh.read(8)
+                n = int.from_bytes(chunk[4:], "little")
+                return (chunk[:4] in (b"VP8 ", b"VP8L") and 20 + n + (n & 1) == size
+                        and int.from_bytes(head[4:8], "little") + 8 == size)
+    except (OSError, ValueError):
+        pass
+    return False
 
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -966,7 +1015,7 @@ def _strip_video(path: str) -> None:
 
 # ===========================================================================
 # 1) Automatic cleaning after generation (section in txt2img / img2img)
-#    In this case the freshly generated file is ALWAYS overwritten in place.
+#    In this case the freshly generated file is ALWAYS cleaned in place (never copied).
 # ===========================================================================
 
 # Recent jobs run with auto-clean on: job timestamp (shared.state.job_timestamp) ->
@@ -975,6 +1024,13 @@ def _strip_video(path: str) -> None:
 # (their own processing object), SD Upscale "Save to Extras folder" (no p at all).
 _MR_JOBS = {}
 _MR_JOBS_MAX = 16
+# Infotexts of the images made by the hires-fix Upscale button in such a job (job timestamp
+# -> infotexts): the gallery keeps the upscaled generation's timestamp for them, so a Save
+# copy is recognized by its infotext.
+_MR_UPSCALES = {}
+# The p of such a job (job timestamp -> weak reference), where the failures of its saves
+# made without that p are reported.
+_MR_JOB_P = {}
 
 
 def _current_job():
@@ -984,27 +1040,46 @@ def _current_job():
     return (ts if ts and ts != "0" else None), getattr(state, "time_start", None)
 
 
-def _remember_job(enabled: bool) -> None:
+def _remember_job(enabled: bool, p=None) -> None:
     ts, start = _current_job()
     if ts is None:
         return
     if enabled:
         _MR_JOBS[ts] = (start, threading.get_ident())
+        try:
+            _MR_JOB_P[ts] = weakref.ref(p)
+        except TypeError:  # an object that cannot be referenced weakly
+            _MR_JOB_P.pop(ts, None)
         while len(_MR_JOBS) > _MR_JOBS_MAX:
             _MR_JOBS.pop(next(iter(_MR_JOBS)))
     elif ts in _MR_JOBS and _MR_JOBS[ts][0] != start:
         # Another job, started within the same second (same timestamp), has auto-clean off.
         del _MR_JOBS[ts]
+    for known in (_MR_UPSCALES, _MR_JOB_P):
+        for key in [k for k in known if k not in _MR_JOBS]:
+            del known[key]
 
 
-def _auto_clean_wanted(p) -> bool:
-    """True when the image being saved belongs to a generation with auto-clean on."""
+def _running_job_p():
+    """The p of the job with auto-clean on that is running, when called from its own thread."""
+    state = getattr(shared, "state", None)
+    if not (getattr(state, "job", None) or getattr(state, "job_count", 0)):
+        return None
+    ts, start = _current_job()
+    if ts is None or _MR_JOBS.get(ts) != (start, threading.get_ident()) or ts not in _MR_JOB_P:
+        return None
+    return _MR_JOB_P[ts]()
+
+
+def _auto_clean_wanted(p, info=None) -> bool:
+    """True when the image being saved (infotext: info) belongs to a generation with
+    auto-clean on."""
     enabled = getattr(p, "_mr_enabled", None)
     if enabled is not None:
         return bool(enabled)
     ts = getattr(p, "job_timestamp", None)  # Processed (X/Y/Z grid), gallery Save copies
     if ts:
-        return ts in _MR_JOBS
+        return ts in _MR_JOBS or (isinstance(info, str) and any(info in t for t in _MR_UPSCALES.values()))
     # No usable p: only while that very job runs, and only from its own thread (never an
     # unrelated save made at the same time, e.g. by another extension's button).
     state = getattr(shared, "state", None)
@@ -1045,11 +1120,21 @@ class MetadataRemovalScript(scripts.Script):
         folder = _video_folder() if p._mr_enabled else None
         videos = _video_files(folder) if folder else None
         p._mr_videos = (folder, videos) if videos is not None else None
-        _remember_job(p._mr_enabled)
+        _remember_job(p._mr_enabled, p)
 
     def postprocess(self, p, processed, enabled):
         if not getattr(p, "_mr_enabled", False):
             return
+
+        # The hires-fix Upscale button: its images go back into the gallery of the generation
+        # they upscale, whose Save copies then carry the infotexts recorded here.
+        ts = _current_job()[0]
+        if getattr(p, "txt2img_upscale", False) and ts in _MR_JOBS:
+            try:
+                texts = list(getattr(processed, "infotexts", None) or []) + [getattr(processed, "info", None)]
+                _MR_UPSCALES[ts] = {t for t in texts if isinstance(t, str)}
+            except Exception:
+                traceback.print_exc()
 
         # Images handed back in memory also carry the infotext in .info: the gallery writes
         # it into the preview of an image that has no file (saving off), the API into every
@@ -1075,6 +1160,8 @@ class MetadataRemovalScript(scripts.Script):
             else:
                 _log(f"auto-clean: stripped metadata from {os.path.basename(video)}")
 
+        if getattr(p, "_mr_result", None) is None:
+            p._mr_result = processed  # not reset by process(): the first result made with this p
         failed = getattr(p, "_mr_failed", []) or []
         if failed:
             _log("WARNING: %d image(s) could NOT be cleaned "
@@ -1083,12 +1170,25 @@ class MetadataRemovalScript(scripts.Script):
                 _print(f"    - {f}")
             # VISIBLE warning in the UI (not just the console): whoever enabled cleaning
             # to avoid leaking prompts must notice if a file was left dirty.
-            _show_notice(processed, _failed_notice(len(failed)))
+            msg = _failed_notice(len(failed))
+            _show_notice(processed, msg)
+            try:
+                # The img2img Batch tab runs the same p for every input and shows the first result.
+                first = p._mr_result
+                if first is not processed and isinstance(getattr(first, "comments", None), str):
+                    first.comments += msg + "\n"
+                # Loopback, Prompts from file, ...: the result shown is built later from p's
+                # comments, where identical lines are merged (so no count in that line).
+                if callable(getattr(p, "comment", None)):
+                    p.comment(_failed_notice("image(s)"))
+            except Exception:
+                pass
         p._mr_done = True
 
 
 def _failed_notice(n=None) -> str:
-    what = "%d image(s)" % n if n else "an image"
+    """n: how many files (None: one; a text: says that instead of a number)."""
+    what = n if isinstance(n, str) else ("%d image(s)" % n if n else "an image")
     return (f"Metadata Removal: {what} could NOT be cleaned and may still contain "
             "metadata (see console for the list).")
 
@@ -1148,7 +1248,13 @@ def _sidecar_txt(params, path: str) -> None:
                 if content in written:
                     os.remove(txt)
         elif not written:
-            info = (getattr(params, "_mr_info", None) or {}).get("parameters")
+            infos = getattr(params, "_mr_info", None) or {}
+            info = infos.get("parameters")
+            if info is None and infos is not getattr(params.image, "info", None):
+                # Saved under another key (SD Upscale's "Save to Extras folder": "extras"):
+                # the generation's infotext. Not for a copy of an input image (its own info).
+                found = [v for v in infos.values() if isinstance(v, str) and "Steps: " in v]
+                info = found[0] if len(found) == 1 else None
             if info is not None:
                 _write_text(os.path.splitext(path)[0] + ".txt", f"{info}\n")
     except (OSError, UnicodeError):
@@ -1158,20 +1264,32 @@ def _sidecar_txt(params, path: str) -> None:
 def _auto_clean_failed(p, path: str, why: str) -> None:
     """Record a generated file that auto-clean could not clean (listed by postprocess).
     A save no postprocess will list is reported right away: one made after it (SD Upscale's
-    final image) or with a result object as p (the X/Y/Z plot grid)."""
+    final image) or with a result object as p (the X/Y/Z plot grid). A save made without the
+    job's p (SD Upscale's "Save to Extras folder", PiD's own processing object) is reported
+    with that job's p."""
     failed = getattr(p, "_mr_failed", None)
+    if failed is None and not isinstance(getattr(p, "comments", None), str):
+        job = _running_job_p()
+        if getattr(job, "_mr_failed", None) is not None:
+            p, failed = job, job._mr_failed
     if failed is not None:
         failed.append(path)
     _log(f"auto-clean: could NOT clean {path} ({why})")
     if failed is None or getattr(p, "_mr_done", False):
         _show_notice(p, _failed_notice())
+        try:
+            first = getattr(p, "_mr_result", None)  # a result already built (the Prompt matrix grid)
+            if isinstance(getattr(first, "comments", None), str):
+                first.comments += _failed_notice() + "\n"
+        except Exception:
+            pass
 
 
 def _on_before_image_saved(params):
     """Runs before the webui writes an image: when auto-clean applies, have the webui write
     no infotext at all. This also covers files the image_saved pass below never sees or
     cannot rewrite: the JPG copy of large images (export_for_4chan), AVIF/JXL outputs."""
-    if not _auto_clean_wanted(params.p):
+    if not _auto_clean_wanted(params.p, (params.pnginfo or {}).get("parameters")):
         return
     params._mr_info = params.pnginfo or {}  # the original infotext
     params.pnginfo = {}
@@ -1200,7 +1318,8 @@ def _file_sig(path):
 def _on_image_saved(params):
     """Runs after the webui has saved an image: clean it in place."""
     p = params.p
-    if not _auto_clean_wanted(p):
+    info = (getattr(params, "_mr_info", None) or params.pnginfo or {}).get("parameters")  # before the hook
+    if not _auto_clean_wanted(p, info):
         return
 
     # The file really written: image.already_saved_as has the "-N" of the "number suffix"
@@ -1224,8 +1343,13 @@ def _on_image_saved(params):
             _auto_clean_failed(p, path, "format not supported")
         return
 
+    # A JPEG or WEBP the webui wrote with nothing but the image is left as it is: encoding
+    # it again would only lose more detail (and make a lossy WEBP bigger).
+    bare = (hasattr(params, "_mr_info") and os.path.splitext(path)[1].lower() in (".jpg", ".jpeg", ".webp")
+            and _bare_jpeg_or_webp(path))
     try:
-        strip_file(path, path)  # auto-clean: always in place
+        if not bare:
+            strip_file(path, path)  # auto-clean: always in place
     except Exception as e:
         traceback.print_exc()
         _auto_clean_failed(p, path, f"error: {e}")
@@ -1236,7 +1360,10 @@ def _on_image_saved(params):
         stripped = getattr(p, "_mr_stripped", None)
         if stripped is not None:
             stripped.append(path)
-        _log(f"auto-clean: stripped metadata from {os.path.basename(path)}")
+        if bare:
+            _log(f"auto-clean: {os.path.basename(path)} was saved without metadata")
+        else:
+            _log(f"auto-clean: stripped metadata from {os.path.basename(path)}")
 
 
 # ===========================================================================

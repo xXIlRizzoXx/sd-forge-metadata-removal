@@ -181,6 +181,28 @@ versioning follows [SemVer](https://semver.org/).
   in the README).
 - Documentation: the example paths (the dedicated folder in the README, the *Batch from
   Directory* placeholder) are generic.
+- **Automatic cleaning** with the setting that deletes the sidecar `.txt` turned off: the
+  `.txt` of SD Upscale's *Save to Extras folder* image (Forge Neo) is written again. There
+  was none, while the image itself was saved without its parameters, so they were lost.
+- **Automatic cleaning**: the gallery's *Save* copy of an image made by the hires-fix
+  *Upscale* button is clean when the checkbox was on for that click. It followed only the
+  generation that was upscaled, so with the checkbox turned on just for the Upscale the copy
+  kept the prompt.
+- The warning for a file **automatic cleaning could not clean** is also shown below the
+  image gallery with scripts that build their own result (*Loopback*, *Prompts from file*,
+  the img2img *Batch* tab after its first image, the *Prompt matrix* grid): on Forge Neo it
+  was lost and only the console listed the files. For the *X/Y/Z plot*'s images after the
+  first cell it is still shown only in the console (AUTOMATIC1111 also shows the pop-up).
+- The same warning is shown for SD Upscale's *Save to Extras folder instead* image and for
+  PiD results (Forge Neo): only the console listed them.
+- **Automatic cleaning** no longer encodes again a **JPEG** or **WEBP** that the web UI
+  already wrote without any metadata (the checkbox has it write no infotext): a lossy WEBP
+  grew by about a third and both lost a little more detail, for nothing. PNG files are still
+  rewritten (losslessly), and a JPEG or WEBP that holds any metadata is cleaned as before.
+- **PNG Info** button on **AUTOMATIC1111**: in a palette GIF or PNG with a transparent colour,
+  opaque pixels of that same colour (e.g. a black outline) no longer become transparent in
+  the cleaned copy. AUTOMATIC1111 hands the image over without its transparency, so that copy
+  has an opaque background.
 
 ## [1.0.0] — 2026-06-25
 

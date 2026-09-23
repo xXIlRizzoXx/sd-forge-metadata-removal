@@ -8,6 +8,7 @@ Nothing is downloaded and nothing is written outside the system temp folder.
 from __future__ import annotations
 
 import contextlib
+import copy
 import gzip
 import html
 import importlib
@@ -28,7 +29,7 @@ import unittest
 import zlib
 from unittest import mock
 
-from PIL import Image, ImageChops, ImageStat, JpegImagePlugin, PngImagePlugin
+from PIL import Image, ImageChops, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin
 
 import forge_stubs
 
@@ -248,13 +249,13 @@ class ForgeSave:
         self.mod, self.host = mod, host
 
     @staticmethod
-    def write(image, filename, geninfo, pnginfo):
+    def write(image, filename, geninfo, pnginfo, section="parameters"):
         """images.save_image_with_geninfo, into a temporary file then os.replace (as the hosts do)."""
         stem, ext = os.path.splitext(filename)
         tmp = stem + ".tmp"
         if ext.lower() == ".png":
             existing = pnginfo or {}
-            existing["parameters"] = geninfo
+            existing[section] = geninfo
             meta = PngImagePlugin.PngInfo()
             for key, value in existing.items():
                 meta.add_text(key, str(value))
@@ -276,22 +277,26 @@ class ForgeSave:
                 filename = f"{stem}-{n}{ext}"
         return filename
 
-    def __call__(self, image, path, p, info=SECRET):
+    def __call__(self, image, path, p, info=SECRET, section="parameters", existing=None):
+        """section, existing: the host's pnginfo_section_name and existing_info arguments."""
         opts = forge_stubs.OPTS
-        params = forge_stubs.ImageSaveParams(image, p, path, {"parameters": info})
+        pnginfo = existing or {}
+        if info is not None:
+            pnginfo[section] = info
+        params = forge_stubs.ImageSaveParams(image, p, path, pnginfo)
         for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
             fn(params)
-        geninfo = params.pnginfo.get("parameters", None)
+        geninfo = params.pnginfo.get(section, None)
         stem, ext = os.path.splitext(params.filename)
         written = self.free_name(stem, ext)
-        self.write(image, written, geninfo, params.pnginfo)
+        self.write(image, written, geninfo, params.pnginfo, section)
         if self.host != "a1111":
             stem = os.path.splitext(written)[0]  # Forge goes on with the suffixed name
         image.already_saved_as = stem + ext
         side = getattr(opts, "target_side_length", 4096)
         big = os.path.getsize(stem + ext) > getattr(opts, "img_downscale_threshold", 4.0) * 1024 * 1024
         if getattr(opts, "export_for_4chan", False) and (image.width > side or image.height > side or big):
-            self.write(image, self.free_name(stem, ".jpg"), geninfo, params.pnginfo)
+            self.write(image, self.free_name(stem, ".jpg"), geninfo, params.pnginfo, section)
         if getattr(opts, "save_txt", False) and geninfo is not None:
             with open(stem + ".txt", "w", encoding="utf8") as fh:
                 fh.write(f"{geninfo}\n")
@@ -936,6 +941,42 @@ class AutoClean(Base):
         worker.join()
         self.assertIn(SECRET_B, raw(path))
 
+    def upscale_then_save(self, first_on, upscale_on):
+        """txt2img, then the hires-fix Upscale button on one image, then the gallery's Save of
+        the upscaled image and of another image of the first generation. The Upscale button
+        replaces only the infotexts of the gallery: the Save copies keep the first job's
+        timestamp. Returns (upscaled copy, first-generation copy)."""
+        n = self.upscales = getattr(self, "upscales", 0) + 1
+        first, upscaled = SECRET + f"\nSteps: 20, Seed: {n}", SECRET + f"\nSteps: 20, Seed: {n}, Hires upscale: 2"
+        self.start_job(ts=f"202609191{n}0000", start=1000.0 * n)
+        self.make_p(first_on)
+        self.end_job()
+        self.start_job(ts=f"202609191{n}0100", start=1000.0 * n + 60)
+        p = type("P", (), {"txt2img_upscale": True})()
+        script = self.mr.MetadataRemovalScript()
+        script.process(p, upscale_on)
+        script.postprocess(p, types.SimpleNamespace(images=[], extra_images=[], infotexts=[upscaled],
+                                                    info=upscaled, comments=""), upscale_on)
+        self.end_job()
+        gallery = types.SimpleNamespace(job_timestamp=f"202609191{n}0000", infotexts=[first, upscaled])
+        saved = []
+        for n, info in enumerate((upscaled, first)):
+            path = self.out("log", "images", f"{first_on}-{upscale_on}-{n}.png")
+            ForgeSave(self.mr)(gradient(), path, gallery, info=info)
+            saved.append(path)
+        return saved
+
+    def test_save_copy_of_an_upscaled_image_follows_the_upscale_checkbox(self):
+        copy, other = self.upscale_then_save(first_on=False, upscale_on=True)
+        self.assertNoSecret(copy)
+        self.assertIn(SECRET_B, raw(other))  # the first generation had the checkbox off
+        copy, other = self.upscale_then_save(first_on=False, upscale_on=False)
+        self.assertIn(SECRET_B, raw(copy))
+        self.assertIn(SECRET_B, raw(other))
+        copy, other = self.upscale_then_save(first_on=True, upscale_on=False)
+        self.assertNoSecret(copy)  # still cleaned: it belongs to a generation with the checkbox on
+        self.assertNoSecret(other)
+
     def test_processing_object_marked_off_keeps_metadata(self):
         self.start_job()
         self.make_p(True)
@@ -970,6 +1011,64 @@ class AutoClean(Base):
         p, script = self.make_p(False)
         ForgeSave(self.mr)(gradient(), self.out("txt2img-images", "00006-123.png"), p)
         self.assertIn(SECRET_B, raw(self.out("txt2img-images", "00006-123.jpg")))
+
+    # ---- JPEG / WEBP the web UI writes without metadata: not encoded a second time
+    def test_jpeg_and_webp_saved_without_metadata_are_not_encoded_again(self):
+        p, script = self.make_p(True)
+        saved = []
+        for n, ext in enumerate((".jpg", ".jpeg", ".webp")):
+            image = noise("RGB", (96, 96), seed=n)
+            path = self.out("txt2img-images", f"0002{n}-123{ext}")
+            ForgeSave(self.mr)(image, path, p)
+            ref = self.out("reference", f"{n}{ext}")
+            ForgeSave.write(image, ref, None, {})  # what the web UI writes with no infotext
+            self.assertTrue(raw(path) == raw(ref), f"{ext} was encoded again")
+            self.assertNoSecret(path)
+            saved.append(path)
+        self.done(p, script)
+        self.assertEqual((p._mr_failed, p._mr_stripped), ([], saved))
+
+    def test_jpeg_and_webp_with_metadata_put_back_are_still_cleaned(self):
+        # Another extension's hooks: one puts the infotext back before the web UI writes the
+        # file, one adds an XMP segment to the written JPEG before this extension sees it.
+        forge_stubs.REGISTERED["on_before_image_saved"].append(
+            lambda params: params.pnginfo.__setitem__("parameters", SECRET))
+        p, script = self.make_p(True)
+        for ext in (".jpg", ".webp"):
+            path = self.out("txt2img-images", f"00030-123{ext}")
+            ForgeSave(self.mr)(noise(), path, p)
+            self.assertNoSecret(path)
+        forge_stubs.REGISTERED["on_before_image_saved"].pop()
+        forge_stubs.REGISTERED["on_image_saved"].insert(0, lambda params: add_jpeg_xmp(params.filename))
+        path = self.out("txt2img-images", "00031-123.jpg")
+        ForgeSave(self.mr)(noise(), path, p)
+        self.assertNoSecret(path)
+        self.assertEqual(p._mr_failed, [])
+
+    def test_only_a_jpeg_or_webp_without_any_metadata_counts_as_bare(self):
+        bare = self.mr._bare_jpeg_or_webp
+        img = noise("RGB", (32, 32))
+        icc = b"\x00" * 128  # any bytes: Pillow stores the profile as given
+        cases = {"plain.jpg": {}, "plain.webp": {}, "exif.jpg": {"exif": exif_bytes()},
+                 "icc.jpg": {"icc_profile": icc}, "comment.jpg": {"comment": SECRET_B},
+                 "exif.webp": {"exif": exif_bytes()}, "icc.webp": {"icc_profile": icc}}
+        for name, kwargs in cases.items():
+            path = self.path("bare", name)
+            img.save(path, quality=85, **kwargs)
+            self.assertEqual(bare(path), not kwargs, name)
+        xmp = self.path("bare", "xmp.jpg")
+        img.save(xmp, quality=85)
+        add_jpeg_xmp(xmp)
+        tails = []
+        for n, extra in enumerate((SECRET_B, SECRET_B + b"\xff\xd9")):  # data after the image's end
+            tails.append(self.path("bare", f"tail{n}.jpg"))
+            img.save(tails[-1], quality=85)
+            with open(tails[-1], "ab") as fh:
+                fh.write(extra)
+        png = self.path("bare", "png.jpg")
+        img.save(png, format="PNG")
+        for path in [xmp, png, self.path("bare", "missing.jpg")] + tails:
+            self.assertFalse(bare(path), path)
 
     # ---- formats the extension cannot rewrite (AVIF, JXL, ...)
     def plugin_or_skip(self, ext, module):
@@ -1126,6 +1225,34 @@ class AutoClean(Base):
         self.done(p, script)
         self.assertNoSecret(path)
         self.assertEqual(self.read_text(self.out("txt2img-images", "00012-123.txt")), SECRET + "\n")
+
+    def test_sidecar_txt_kept_for_another_infotext_section_when_the_setting_is_off(self):
+        # Forge Neo's SD Upscale with "Save to Extras folder instead": no p, section "extras".
+        self.opts.save_txt, self.opts.mr_remove_sidecar_txt = True, False
+        self.start_job()
+        p, script = self.make_p(True)
+        self.done(p, script)
+        info = SECRET + "\nSteps: 20, Sampler: Euler, Seed: 123"
+        path = self.out("extras-images", "00000.png")
+        ForgeSave(self.mr)(gradient(), path, None, info=info, section="extras")
+        self.assertNoSecret(path)
+        self.assertEqual(self.read_text(self.out("extras-images", "00000.txt")), info + "\n")
+
+    def test_no_sidecar_txt_for_a_saved_copy_of_the_input_image(self):
+        # save_init_img: no p, no infotext, the input image's own info as existing_info. The
+        # host writes a .txt only from its "parameters"; nothing else becomes one.
+        self.opts.save_txt, self.opts.mr_remove_sidecar_txt = True, False
+        self.start_job()
+        self.make_p(True)
+        extras = {"extras": SECRET + "\nSteps: 20, Seed: 1"}  # e.g. an earlier SD Upscale result
+        for n, (keys, own) in enumerate((({}, True), (extras, True), ({}, False))):
+            image = gradient()
+            image.info.update({"dpi": (72, 72)}, **keys)
+            path = self.out("init-images", f"hash{n}.png")
+            ForgeSave(self.mr)(image, path, None, info=None,
+                               existing=image.info if own else dict(image.info))
+            self.assertNoSecret(path)
+            self.assertFalse(os.path.exists(self.out("init-images", f"hash{n}.txt")), n)
 
     # ---- images handed back in memory (gallery previews of unsaved images, API base64)
     def returned_images(self):
@@ -1316,6 +1443,84 @@ class AutoClean(Base):
         with contextlib.redirect_stderr(io.StringIO()):
             ForgeSave(self.mr)(gradient(), self.out("txt2img-grids", "xyz_grid-0000-123.png"), result)
         self.assertIn("could NOT be cleaned", result.comments)
+        self.assertEqual(len(forge_stubs.WARNINGS), 2)
+        # Prompt matrix: the grid is saved with p after postprocess, into the result already built.
+        p = HostP()
+        script.process(p, True)
+        result = types.SimpleNamespace(images=[], comments="")
+        script.postprocess(p, result, True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("txt2img-grids", "prompt_matrix-0000.png"), p)
+        self.assertEqual(result.comments.count("could NOT be cleaned"), 1, result.comments)
+        self.assertEqual(len(forge_stubs.WARNINGS), 3)
+
+    def generation(self, p, script, fail):
+        """One process_images call as the hosts run it: process, a save, the result built
+        from p.comments, then postprocess. Returns that result."""
+        script.process(p, True)
+        self.mr.strip_file = self.failing if fail else self.real_strip
+        self.saves = getattr(self, "saves", 0) + 1
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("img2img-images", f"{self.saves:05}-123.png"), p)
+        result = types.SimpleNamespace(images=[], comments="".join(f"{c}\n" for c in p.comments))
+        script.postprocess(p, result, True)
+        return result
+
+    def test_failure_notice_reaches_results_that_scripts_build_themselves(self):
+        self.real_strip = self.mr.strip_file
+        self.fail_cleaning()
+        self.failing = self.mr.strip_file
+        script = self.mr.MetadataRemovalScript()
+        # Loopback: the same p for every loop, then a new result Processed(p, ...) from p.comments.
+        p = HostP()
+        for fail in (True, False, True):
+            self.generation(p, script, fail)
+        shown = "".join(f"{c}\n" for c in p.comments)
+        self.assertEqual(shown.count("could NOT be cleaned"), 1, shown)
+        self.assertNotIn("1 image(s)", shown)  # two images failed: no count that would be wrong
+        # Prompts from file: a copy.copy(p) for every line (sharing p.comments), then Processed(p, ...).
+        p = HostP()
+        for fail in (False, True):
+            self.generation(copy.copy(p), script, fail)
+        self.assertIn("could NOT be cleaned", "".join(f"{c}\n" for c in p.comments))
+        # img2img Batch tab: the same p for every input image; the UI shows the first result.
+        p = HostP()
+        results = [self.generation(p, script, fail) for fail in (False, True, True)]
+        self.assertEqual(results[0].comments.count("could NOT be cleaned"), 2, results[0].comments)
+        for result in results[1:]:
+            self.assertEqual(result.comments.count("1 image(s) could NOT be cleaned"), 1, result.comments)
+        self.assertEqual(len(forge_stubs.WARNINGS), 5)  # one per failing generation, no more
+        # A plain generation shows its notice once.
+        p = HostP()
+        result = self.generation(p, script, True)
+        self.assertEqual(result.comments.count("could NOT be cleaned"), 1, result.comments)
+
+    def test_failure_of_a_save_without_the_jobs_p_is_reported_with_the_job(self):
+        self.fail_cleaning()
+        script = self.mr.MetadataRemovalScript()
+        # SD Upscale "Save to Extras folder": the final image is saved with no p after the last
+        # postprocess; the result the UI shows is then built from p.comments (Processed(p, ...)).
+        self.start_job()
+        p = HostP()
+        script.process(p, True)
+        self.done(p, script)
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("extras-images", "00000.png"), None, section="extras")
+        self.assertIn("could NOT be cleaned", "".join(f"{c}\n" for c in p.comments))
+        self.assertEqual(len(forge_stubs.WARNINGS), 1)
+        self.end_job()
+        # PiD: its results are saved during the job with a processing object of its own, whose
+        # text nobody shows: they are listed with the job's own failures.
+        self.start_job(ts="20260919120500", start=2000.0)
+        p, pid = HostP(), HostP()
+        script.process(p, True)
+        path = self.out("txt2img-images", "00001-123-pid.png")
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), path, pid)
+        self.assertEqual((p._mr_failed, pid.comments), ([path], {}))
+        processed = types.SimpleNamespace(images=[], comments="")
+        script.postprocess(p, processed, True)
+        self.assertIn("1 image(s) could NOT be cleaned", processed.comments)
         self.assertEqual(len(forge_stubs.WARNINGS), 2)
 
     # ---- console log
@@ -1991,6 +2196,25 @@ class UploadsAndButtons(Base):
         self.assertEqual(os.path.basename(download.get("value")), "photo.png")
         doc = " ".join(self.mr.__doc__.split())
         self.assertTrue("PNG of the first frame" in doc, "module docstring")
+
+    def test_pnginfo_button_keeps_opaque_pixels_of_a_converted_palette_image(self):
+        # AUTOMATIC1111 (Gradio 3) hands PNG Info the upload converted to RGB: the colour of a
+        # palette's transparent entry is then only noted in .info. Opaque pixels of that same
+        # colour (here a black outline) must not become transparent.
+        for fmt in ("GIF", "PNG"):
+            img = Image.new("P", (8, 8), 0)  # index 0: transparent black
+            img.putpalette([0, 0, 0, 0, 0, 0, 255, 0, 0] + [0] * 759)
+            img.paste(1, (2, 2, 8, 8))  # index 1: opaque black outline
+            img.paste(2, (3, 3, 7, 7))  # index 2: red fill
+            buf = io.BytesIO()
+            img.save(buf, format=fmt, transparency=0)
+            with Image.open(io.BytesIO(buf.getvalue())) as im:
+                handed = ImageOps.exif_transpose(im).convert("RGB")  # Gradio 3.41's preprocess
+            self.assertEqual(handed.info.get("transparency"), (0, 0, 0), fmt)
+            download, _ = self.mr.pnginfo_clean(handed, "logo." + fmt.lower())
+            with Image.open(download.get("value")) as out:
+                alpha = out.convert("RGBA").getchannel("A")
+            self.assertEqual(alpha.crop((2, 2, 8, 8)).getextrema(), (255, 255), fmt)
 
     def test_image_browser_button_default_mode_keeps_original(self):
         src = self.path("lib", "00016-385795048.png")

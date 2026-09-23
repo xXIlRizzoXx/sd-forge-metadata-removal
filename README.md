@@ -23,15 +23,16 @@ The extension works in **four places**:
      either. The API's JSON response still contains the prompt you sent.
      The gallery's **Save** and **Zip** buttons make new copies later: they are saved without
      metadata when the images come from one of the last 16 generations made with the checkbox
-     on since the web UI was started (an image made by the hires-fix *Upscale* button counts
-     as part of the generation it upscaled). The `log.csv` file these buttons write next to
-     their copies still holds the prompt: turn off its setting in *Settings → Saving
-     images/grids* (on by default) if you share that folder.
+     on since the web UI was started (an image made by the hires-fix *Upscale* button is clean
+     when the checkbox was on for that click or for the generation it upscaled). The
+     `log.csv` file these buttons write next to their copies still holds the prompt: turn
+     off its setting in *Settings → Saving images/grids* (on by default) if you share that
+     folder.
      With a **Wan** video model (Forge Neo) the generated **video** is rewritten without its
      metadata too, by a lossless stream copy with the web UI's own `ffmpeg`; the `.txt` the
      web UI's *save_txt* option writes next to a video is not removed.
      If a file cannot be cleaned, a warning appears **below the image gallery** (see
-     *Security and robustness*).
+     *Security and robustness* for the few cases where only the console lists it).
 
 2. **Top "Metadata Removal" tab** (can be placed between **Extras** and **PNG Info**, see
    *Tab position*)
@@ -144,7 +145,9 @@ Image Browser button and, for automatic cleaning, below the image gallery).
   is **lossless**; JPEG is re-encoded with its **original quality settings** (quantization
   tables and chroma subsampling), so it does not grow; lossy WEBP is re-encoded at quality
   95. A JPEG or lossy WEBP is re-encoded at every cleaning, so cleaning the same file again
-  (e.g. the overwrite mode run twice on a folder) adds a little loss each time. GIF
+  (e.g. the overwrite mode run twice on a folder) adds a little loss each time. Automatic
+  cleaning does not re-encode a JPEG or WEBP at all when the web UI already wrote it without
+  any metadata (the usual case with the checkbox on): the file stays exactly as saved. GIF
   animations without transparency keep their colours; a GIF with transparency may
   shift slightly in colour (the GIF encoder reduces its colours again).
 - The **orientation** of photos (e.g. from a phone): the EXIF orientation is removed with
@@ -252,9 +255,12 @@ publication) and includes several protections:
 - **Best-effort auto-clean**: if automatic cleaning fails for a file, a **visible
   warning** appears in the UI, in the text **below the image gallery** (AUTOMATIC1111 also
   shows it as a pop-up), and the console lists the files, so you know they may still
-  contain metadata. This also covers files saved after the generation itself (e.g. the
-  final image of the *SD upscale* script, the X/Y/Z plot grid); if the generation stops
-  with an error, only the console lists them.
+  contain metadata. This also covers files saved after the generation itself or apart from
+  it (e.g. the final image of the *SD upscale* script, also with *Save to Extras
+  folder instead*, PiD results, the *X/Y/Z plot* and *Prompt matrix* grids) and scripts that
+  run several generations (*Loopback*, *Prompts from file*, the img2img *Batch* tab). The
+  *X/Y/Z plot*'s images after the first cell are listed only in the console (AUTOMATIC1111
+  also shows the pop-up); if the generation stops with an error, only the console lists them.
 - **Console log**: works on any console encoding (e.g. the web UI output redirected to a
   file on Windows): the log never makes a cleaning fail.
 
