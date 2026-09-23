@@ -109,7 +109,7 @@ class Script:
 
 
 OPTS = Options(_infos={})
-STATE = types.SimpleNamespace(job="", job_timestamp="0", job_count=0)
+STATE = types.SimpleNamespace(job="", job_timestamp="0", job_count=0, time_start=None)
 modules = types.ModuleType("modules")
 shared = types.ModuleType("modules.shared")
 scripts = types.ModuleType("modules.scripts")
@@ -138,7 +138,7 @@ def load_extension(images_root: str):
         if key != "_infos":
             delattr(OPTS, key)
     OPTS._infos.clear()
-    STATE.job, STATE.job_timestamp, STATE.job_count = "", "0", 0
+    STATE.job, STATE.job_timestamp, STATE.job_count, STATE.time_start = "", "0", 0, None
     REGISTERED.clear()
     WARNINGS.clear()
     COMPONENTS.clear()

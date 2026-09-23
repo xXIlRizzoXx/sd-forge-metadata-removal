@@ -7,11 +7,14 @@ Nothing is downloaded and nothing is written outside the system temp folder.
 """
 from __future__ import annotations
 
+import importlib
 import io
 import os
 import shutil
 import struct
 import tempfile
+import threading
+import types
 import unittest
 
 from PIL import Image, PngImagePlugin
@@ -63,34 +66,68 @@ def add_jpeg_xmp(path, text=SECRET):
 
 
 class ForgeSave:
-    """Mimics Forge's images.save_image for the callbacks the extension uses:
-    before_image_saved -> write the file with params.pnginfo -> image_saved."""
+    """Mimics the hosts' images.save_image for the callbacks the extension uses:
+    before_image_saved -> the file written from params.pnginfo (under the "-N" name of the
+    number-suffix replace action), the export_for_4chan JPG copy and the save_txt sidecar
+    -> image_saved.
 
-    def __init__(self, mod):
-        self.mod = mod
+    host="a1111" follows AUTOMATIC1111 1.10: its keep-the-name action is "Replace", and
+    image.already_saved_as, the JPG copy and the .txt keep the name without the suffix."""
 
-    def __call__(self, image, path, p, info=SECRET):
-        params = forge_stubs.ImageSaveParams(image, p, path, {"parameters": info})
-        for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
-            fn(params)
-        geninfo = params.pnginfo.get("parameters", None)
-        ext = os.path.splitext(params.filename)[1].lower()
-        if ext == ".png":
-            existing = params.pnginfo or {}
+    def __init__(self, mod, host="forge"):
+        self.mod, self.host = mod, host
+
+    @staticmethod
+    def write(image, filename, geninfo, pnginfo):
+        """images.save_image_with_geninfo, into a temporary file then os.replace (as the hosts do)."""
+        stem, ext = os.path.splitext(filename)
+        tmp = stem + ".tmp"
+        if ext.lower() == ".png":
+            existing = pnginfo or {}
             existing["parameters"] = geninfo
             meta = PngImagePlugin.PngInfo()
             for key, value in existing.items():
                 meta.add_text(key, str(value))
-            image.save(params.filename, format="PNG", pnginfo=meta)
+            image.save(tmp, format="PNG", pnginfo=meta)
         else:
             kwargs = {}
             if geninfo is not None:
                 kwargs["exif"] = exif_bytes(geninfo)
-            image.save(params.filename, quality=85, **kwargs)
-        image.already_saved_as = params.filename
+            image.save(tmp, format=Image.registered_extensions()[ext.lower()], quality=85, **kwargs)
+        os.replace(tmp, filename)
+
+    def free_name(self, stem, ext):
+        """The name _atomically_save_image ends up writing."""
+        keep = "Replace" if self.host == "a1111" else "Override"
+        filename, n = stem + ext, 0
+        if getattr(forge_stubs.OPTS, "save_images_replace_action", keep) != keep:
+            while os.path.exists(filename):
+                n += 1
+                filename = f"{stem}-{n}{ext}"
+        return filename
+
+    def __call__(self, image, path, p, info=SECRET):
+        opts = forge_stubs.OPTS
+        params = forge_stubs.ImageSaveParams(image, p, path, {"parameters": info})
+        for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
+            fn(params)
+        geninfo = params.pnginfo.get("parameters", None)
+        stem, ext = os.path.splitext(params.filename)
+        written = self.free_name(stem, ext)
+        self.write(image, written, geninfo, params.pnginfo)
+        if self.host != "a1111":
+            stem = os.path.splitext(written)[0]  # Forge goes on with the suffixed name
+        image.already_saved_as = stem + ext
+        side = getattr(opts, "target_side_length", 4096)
+        big = os.path.getsize(stem + ext) > getattr(opts, "img_downscale_threshold", 4.0) * 1024 * 1024
+        if getattr(opts, "export_for_4chan", False) and (image.width > side or image.height > side or big):
+            self.write(image, self.free_name(stem, ".jpg"), geninfo, params.pnginfo)
+        if getattr(opts, "save_txt", False) and geninfo is not None:
+            with open(stem + ".txt", "w", encoding="utf8") as fh:
+                fh.write(f"{geninfo}\n")
         for fn in forge_stubs.REGISTERED.get("on_image_saved", []):
             fn(params)
-        return params.filename
+        return image.already_saved_as
 
 
 class Base(unittest.TestCase):
@@ -225,6 +262,319 @@ class AutoClean(Base):
         os.makedirs(os.path.dirname(path))
         ForgeSave(self.mr)(gradient(), path, None)
         self.assertIn(SECRET_B, raw(path))
+
+    # ---- helpers for the save paths below
+    TS = "20260919120000"
+
+    def start_job(self, ts=TS, start=1000.0):
+        """What shared.state.begin() does when the web UI starts a job."""
+        state = forge_stubs.STATE
+        state.job, state.job_timestamp, state.job_count, state.time_start = "task(1)", ts, -1, start
+
+    def end_job(self):
+        forge_stubs.STATE.job, forge_stubs.STATE.job_count = "", 0
+
+    def out(self, *parts):
+        path = os.path.join(self.root, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return path
+
+    def done(self, p, script):
+        script.postprocess(p, types.SimpleNamespace(images=[], comments=""), True)
+
+    def assertNoPromptBytes(self, path):
+        self.assertTrue(os.path.isfile(path), path)
+        self.assertNotIn(SECRET_B, raw(path), f"prompt bytes still inside {path}")
+
+    def write_text(self, path, text):
+        with open(path, "w", encoding="utf8") as fh:
+            fh.write(text)
+
+    def read_text(self, path):
+        with open(path, encoding="utf8") as fh:
+            return fh.read()
+
+    # ---- X/Y/Z grid, PiD, SD Upscale "Save to Extras": the save's p is not the marked one
+    def test_xyz_grid_saved_with_the_processed_object_is_cleaned(self):
+        # X/Y/Z plot saves its grid with p=<Processed>: no script attributes, only job_timestamp.
+        self.start_job()
+        self.make_p(True)
+        processed = types.SimpleNamespace(job_timestamp=self.TS)
+        for name in ("xyz_grid-0000-123.png", "xyz_grid-0001-123.jpg"):
+            path = self.out("txt2img-grids", name)
+            ForgeSave(self.mr)(gradient(), path, processed)
+            self.assertNoSecret(path)
+
+    def test_save_without_script_attributes_inside_the_enabled_job_is_cleaned(self):
+        # SD Upscale "Save to Extras folder" (no p) and PiD (its own processing object).
+        self.start_job()
+        self.make_p(True)
+        for name, p in (("00000.png", None), ("00001-123-pid.png", types.SimpleNamespace())):
+            path = self.out("extras-images", name)
+            ForgeSave(self.mr)(gradient(), path, p)
+            self.assertNoSecret(path)
+
+    def test_grid_of_a_disabled_job_keeps_metadata(self):
+        self.start_job()
+        self.make_p(False)
+        path = self.out("txt2img-grids", "xyz_grid-0000-123.png")
+        ForgeSave(self.mr)(gradient(), path, types.SimpleNamespace(job_timestamp=self.TS))
+        self.assertIn(SECRET_B, raw(path))
+
+    def test_disabled_job_started_in_the_same_second_keeps_metadata(self):
+        # job_timestamp has a 1-second resolution: a second job can share it.
+        self.start_job(start=1000.0)
+        self.make_p(True)
+        self.end_job()
+        self.start_job(start=1000.5)
+        self.make_p(False)
+        for name, p in (("xyz_grid-0000-123.png", types.SimpleNamespace(job_timestamp=self.TS)),
+                        ("00000.png", None)):
+            path = self.out("txt2img-grids", name)
+            ForgeSave(self.mr)(gradient(), path, p)
+            self.assertIn(SECRET_B, raw(path))
+
+    def test_save_without_p_after_the_enabled_job_is_untouched(self):
+        # e.g. an Extras job, once the generation is over
+        self.start_job()
+        self.make_p(True)
+        self.end_job()
+        path = self.out("extras-images", "00000.png")
+        ForgeSave(self.mr)(gradient(), path, None)
+        self.assertIn(SECRET_B, raw(path))
+
+    def test_save_without_p_from_another_thread_during_the_job_is_untouched(self):
+        # e.g. another extension's button saving an image while a generation runs
+        self.start_job()
+        self.make_p(True)
+        path = self.out("library", "photo.png")
+        worker = threading.Thread(target=ForgeSave(self.mr), args=(gradient(), path, None))
+        worker.start()
+        worker.join()
+        self.assertIn(SECRET_B, raw(path))
+
+    def test_processing_object_marked_off_keeps_metadata(self):
+        self.start_job()
+        self.make_p(True)
+        p = types.SimpleNamespace(_mr_enabled=False, job_timestamp=self.TS)
+        path = self.out("txt2img-images", "00001-123.png")
+        ForgeSave(self.mr)(gradient(), path, p)
+        self.assertIn(SECRET_B, raw(path))
+
+    # ---- export_for_4chan: the host writes a JPG copy of large images with the same infotext
+    def test_export_for_4chan_jpg_copy_is_saved_clean(self):
+        self.opts.export_for_4chan, self.opts.target_side_length = True, 16
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00004-123.png")
+        ForgeSave(self.mr)(gradient(), path, p)
+        self.done(p, script)
+        self.assertNoSecret(path)
+        self.assertNoSecret(self.out("txt2img-images", "00004-123.jpg"))
+
+    def test_export_for_4chan_copy_of_a_suffixed_jpg_is_saved_clean(self):
+        # With a .jpg main file and the number suffix the copy becomes "<name>-1.jpg".
+        self.opts.export_for_4chan, self.opts.target_side_length = True, 16
+        self.opts.save_images_replace_action = "Number Suffix"
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00005-123.jpg")
+        ForgeSave(self.mr)(gradient(), path, p)
+        self.done(p, script)
+        self.assertNoSecret(path)
+        self.assertNoSecret(self.out("txt2img-images", "00005-123-1.jpg"))
+
+    def test_export_for_4chan_copy_keeps_metadata_when_disabled(self):
+        self.opts.export_for_4chan, self.opts.target_side_length = True, 16
+        p, script = self.make_p(False)
+        ForgeSave(self.mr)(gradient(), self.out("txt2img-images", "00006-123.png"), p)
+        self.assertIn(SECRET_B, raw(self.out("txt2img-images", "00006-123.jpg")))
+
+    # ---- formats the extension cannot rewrite (AVIF, JXL, ...)
+    def plugin_or_skip(self, ext, module):
+        try:
+            importlib.import_module(module)  # registers the format, as the host does at startup
+        except ImportError:
+            pass
+        if Image.registered_extensions().get(ext) not in Image.SAVE:
+            self.skipTest(f"no Pillow plugin for {ext} here")
+
+    def check_plugin_format(self, ext, module):
+        self.plugin_or_skip(ext, module)
+        self.opts.save_txt = True
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00007-123" + ext)
+        ForgeSave(self.mr)(gradient(), path, p)
+        self.done(p, script)
+        self.assertNoPromptBytes(path)
+        with Image.open(path) as im:
+            self.assertEqual(len(im.getexif()), 0)
+        self.assertFalse(os.path.exists(self.out("txt2img-images", "00007-123.txt")))
+        self.assertEqual(p._mr_failed, [])
+
+    def test_avif_output_is_saved_without_prompt(self):
+        self.check_plugin_format(".avif", "pillow_avif")
+
+    def test_jxl_output_is_saved_without_prompt(self):
+        self.check_plugin_format(".jxl", "pillow_jxl")
+
+    def test_unsupported_format_that_may_hold_metadata_is_reported(self):
+        # A save whose infotext reached a file the extension cannot rewrite.
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00008-123.jxl")
+        self.write_text(path, "not rewritable here")
+        self.mr._on_image_saved(forge_stubs.ImageSaveParams(gradient(), p, path, {"parameters": SECRET}))
+        self.assertEqual(p._mr_failed, [path])
+        self.done(p, script)
+        self.assertEqual(len(forge_stubs.WARNINGS), 1)
+
+    def test_unsupported_format_saved_without_infotext_is_not_reported(self):
+        # e.g. .heif: the host writes the file, with the infotext dropped before the save.
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00009-123.heif")
+        params = forge_stubs.ImageSaveParams(gradient(), p, path, {"parameters": SECRET})
+        for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
+            fn(params)
+        self.write_text(path, "written by the host")
+        for fn in forge_stubs.REGISTERED.get("on_image_saved", []):
+            fn(params)
+        self.assertEqual(p._mr_failed, [])
+        self.done(p, script)
+        self.assertEqual(forge_stubs.WARNINGS, [])
+
+    # ---- "number suffix" replace action: params.filename is not the file written
+    def check_number_suffix(self, host, action):
+        self.opts.save_images_replace_action = action
+        self.opts.save_txt = True
+        folder = os.path.join(self.root, "txt2img-images")
+        old = self.out("txt2img-images", "1234.png")
+        gradient().save(old, pnginfo=png_info(parameters="OLDPROMPT"))
+        old_bytes = raw(old)
+        caption = self.out("txt2img-images", "1234.txt")
+        self.write_text(caption, "old caption")
+        p, script = self.make_p(True)
+        saver = ForgeSave(self.mr, host)
+        for _ in range(3):  # a batch with one fixed name, or re-runs with the same seed
+            saver(gradient(), old, p)
+        self.done(p, script)
+        self.assertTrue(raw(old) == old_bytes, "the older image was rewritten")
+        self.assertEqual(self.read_text(caption), "old caption")
+        for n in (1, 2, 3):
+            self.assertNoSecret(os.path.join(folder, f"1234-{n}.png"))
+        for name in os.listdir(folder):
+            self.assertNoPromptBytes(os.path.join(folder, name))
+        self.assertEqual(p._mr_failed, [])
+
+    def test_number_suffix_forge(self):
+        self.check_number_suffix("forge", "Number Suffix")
+
+    def test_number_suffix_automatic1111(self):
+        self.check_number_suffix("a1111", "Add number suffix")
+
+    def test_number_suffix_with_the_other_hosts_setting_value(self):
+        # A config.json carried over from the other web UI: "Override" means a suffix on AUTOMATIC1111.
+        self.check_number_suffix("a1111", "Override")
+
+    def test_existing_file_the_save_did_not_replace_is_left_untouched(self):
+        # The host reports the name it was asked for, but wrote the new image elsewhere.
+        old = self.out("txt2img-images", "1234.png")
+        gradient().save(old, pnginfo=png_info(parameters="OLDPROMPT"))
+        old_bytes = raw(old)
+        p, script = self.make_p(True)
+        params = forge_stubs.ImageSaveParams(gradient(), p, old, {"parameters": SECRET})
+        for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
+            fn(params)
+        params.image.already_saved_as = old
+        for fn in forge_stubs.REGISTERED.get("on_image_saved", []):
+            fn(params)
+        self.assertTrue(raw(old) == old_bytes, "the older image was rewritten")
+        self.assertEqual(p._mr_failed, [old])
+
+    def test_existing_name_replaced_by_the_save_is_cleaned(self):
+        # Default replace action: the new image overwrites the older one, which is then cleaned.
+        path = self.out("txt2img-images", "1234.png")
+        gradient().save(path, pnginfo=png_info(parameters="OLDPROMPT"))
+        for host in ("forge", "a1111"):
+            p, script = self.make_p(True)
+            ForgeSave(self.mr, host)(gradient(), path, p)
+            self.done(p, script)
+            self.assertNoSecret(path)
+            self.assertEqual(sorted(os.listdir(os.path.dirname(path))), ["1234.png"])
+
+    # ---- the save_txt sidecar
+    def test_unrelated_caption_txt_survives(self):
+        # LoRA dataset: image1.txt is a hand-written caption, not the host's sidecar.
+        for save_txt in (False, True):
+            self.opts.save_txt = save_txt
+            caption = self.out(f"dataset-{save_txt}", "image1.txt")
+            self.write_text(caption, "a hand-written caption")
+            p, script = self.make_p(True)
+            path = self.out(f"dataset-{save_txt}", "image1.png")
+            ForgeSave(self.mr)(gradient(), path, p)
+            self.done(p, script)
+            self.assertNoSecret(path)
+            self.assertTrue(os.path.isfile(caption), "the caption was deleted")
+            self.assertEqual(self.read_text(caption), "a hand-written caption")
+
+    def test_sidecar_txt_not_left_by_default(self):
+        self.opts.save_txt = True
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00010-123.png")
+        ForgeSave(self.mr)(gradient(), path, p)
+        self.done(p, script)
+        self.assertNoSecret(path)
+        self.assertFalse(os.path.exists(self.out("txt2img-images", "00010-123.txt")))
+
+    def test_sidecar_txt_written_by_the_host_is_removed(self):
+        # Another extension puts the infotext back before the host writes: the host writes the .txt.
+        self.opts.save_txt = True
+        forge_stubs.REGISTERED.setdefault("on_before_image_saved", []).append(
+            lambda params: params.pnginfo.__setitem__("parameters", SECRET))
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00011-123.png")
+        ForgeSave(self.mr)(gradient(), path, p)
+        self.done(p, script)
+        self.assertNoSecret(path)
+        self.assertFalse(os.path.exists(self.out("txt2img-images", "00011-123.txt")))
+
+    def test_sidecar_txt_kept_when_the_setting_is_off(self):
+        self.opts.save_txt, self.opts.mr_remove_sidecar_txt = True, False
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00012-123.png")
+        ForgeSave(self.mr)(gradient(), path, p)
+        self.done(p, script)
+        self.assertNoSecret(path)
+        self.assertEqual(self.read_text(self.out("txt2img-images", "00012-123.txt")), SECRET + "\n")
+
+    # ---- images handed back in memory (gallery previews of unsaved images, API base64)
+    def returned_images(self):
+        images = [gradient(), gradient(), gradient()]
+        for im in images:
+            im.info["parameters"] = SECRET
+        processed = types.SimpleNamespace(images=images[:2], extra_images=[images[2], object()], comments="")
+        return images, processed
+
+    def test_images_returned_in_memory_carry_no_infotext(self):
+        for remove_txt in (True, False):
+            self.opts.mr_remove_sidecar_txt = remove_txt
+            p, script = self.make_p(True)
+            images, processed = self.returned_images()
+            script.postprocess(p, processed, True)
+            for im in images:
+                self.assertNotIn("parameters", im.info)
+                # what the gallery (ui_tempdir) and the API write for an image with no file
+                meta = PngImagePlugin.PngInfo()
+                for key, value in im.info.items():
+                    if isinstance(key, str) and isinstance(value, str):
+                        meta.add_text(key, value)
+                buf = io.BytesIO()
+                im.save(buf, format="PNG", pnginfo=meta)
+                self.assertNotIn(SECRET_B, buf.getvalue())
+
+    def test_images_returned_in_memory_keep_infotext_when_disabled(self):
+        p, script = self.make_p(False)
+        images, processed = self.returned_images()
+        script.postprocess(p, processed, False)
+        for im in images:
+            self.assertEqual(im.info.get("parameters"), SECRET)
 
 
 # --------------------------------------------------------------------------- disk flows

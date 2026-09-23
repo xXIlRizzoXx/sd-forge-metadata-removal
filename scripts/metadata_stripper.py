@@ -6,7 +6,13 @@ What it adds:
   1) A "Metadata Removal" accordion section inside txt2img and img2img.
      When the checkbox is on, it automatically strips metadata from images
      generated in that tab (OFF by default). In this case the freshly
-     generated file is ALWAYS cleaned in place (overwritten).
+     generated file is ALWAYS cleaned in place (overwritten). The web UI is
+     also told to write no infotext at all, which covers the X/Y/Z plot grid,
+     the JPG copy of large images ("export_for_4chan"), AVIF/JXL outputs,
+     names given a number suffix and the images handed back without a file
+     (gallery previews, API images). The "save_txt" sidecar is not written
+     (or kept, if the setting says so); any other .txt file with the same
+     name (e.g. a training caption) is never touched.
 
   2) A top-level "Metadata Removal" tab (placed between «Extras» and «PNG Info»)
      with three Extras-style sub-tabs:
@@ -40,6 +46,7 @@ from __future__ import annotations
 import html
 import os
 import tempfile
+import threading
 import traceback
 
 import gradio as gr
@@ -356,6 +363,52 @@ def _disk_dst(src_path: str, mode: str, suffix: str, used=None) -> str:
 # 1) Automatic cleaning after generation (section in txt2img / img2img)
 #    In this case the freshly generated file is ALWAYS overwritten in place.
 # ===========================================================================
+
+# Recent jobs run with auto-clean on: job timestamp (shared.state.job_timestamp) ->
+# (job start time, thread that ran it). Some saves of such a job reach the callbacks with
+# a p that process() never saw: the X/Y/Z plot grid (p = a Processed object), PiD results
+# (their own processing object), SD Upscale "Save to Extras folder" (no p at all).
+_MR_JOBS = {}
+_MR_JOBS_MAX = 16
+
+
+def _current_job():
+    """(timestamp, start time) of the web UI's current job; the timestamp is None before any job."""
+    state = getattr(shared, "state", None)
+    ts = getattr(state, "job_timestamp", None)
+    return (ts if ts and ts != "0" else None), getattr(state, "time_start", None)
+
+
+def _remember_job(enabled: bool) -> None:
+    ts, start = _current_job()
+    if ts is None:
+        return
+    if enabled:
+        _MR_JOBS[ts] = (start, threading.get_ident())
+        while len(_MR_JOBS) > _MR_JOBS_MAX:
+            _MR_JOBS.pop(next(iter(_MR_JOBS)))
+    elif ts in _MR_JOBS and _MR_JOBS[ts][0] != start:
+        # Another job, started within the same second (same timestamp), has auto-clean off.
+        del _MR_JOBS[ts]
+
+
+def _auto_clean_wanted(p) -> bool:
+    """True when the image being saved belongs to a generation with auto-clean on."""
+    enabled = getattr(p, "_mr_enabled", None)
+    if enabled is not None:
+        return bool(enabled)
+    ts = getattr(p, "job_timestamp", None)  # Processed (X/Y/Z grid), gallery Save copies
+    if ts:
+        return ts in _MR_JOBS
+    # No usable p: only while that very job runs, and only from its own thread (never an
+    # unrelated save made at the same time, e.g. by another extension's button).
+    state = getattr(shared, "state", None)
+    if not (getattr(state, "job", None) or getattr(state, "job_count", 0)):
+        return False
+    ts, start = _current_job()
+    return ts is not None and _MR_JOBS.get(ts) == (start, threading.get_ident())
+
+
 class MetadataRemovalScript(scripts.Script):
     def title(self):
         return TAB_TITLE
@@ -378,14 +431,29 @@ class MetadataRemovalScript(scripts.Script):
         return [enabled]
 
     def process(self, p, enabled):
-        # Read by the global callback _on_image_saved.
+        # Read by the global callbacks _on_before_image_saved / _on_image_saved.
         p._mr_enabled = bool(enabled)
         p._mr_stripped = []
         p._mr_failed = []
+        _remember_job(p._mr_enabled)
 
     def postprocess(self, p, processed, enabled):
         if not getattr(p, "_mr_enabled", False):
             return
+
+        # Images handed back in memory also carry the infotext in .info: the gallery writes
+        # it into the preview of an image that has no file (saving off), the API into every
+        # base64 image. Drop every text entry.
+        try:
+            returned = list(getattr(processed, "images", None) or [])
+            returned += list(getattr(processed, "extra_images", None) or [])
+            for img in returned:
+                info = getattr(img, "info", None)
+                if isinstance(info, dict):
+                    for key in [k for k, v in info.items() if isinstance(k, str) and isinstance(v, str)]:
+                        del info[key]
+        except Exception:
+            traceback.print_exc()
 
         failed = getattr(p, "_mr_failed", []) or []
         if failed:
@@ -401,27 +469,113 @@ class MetadataRemovalScript(scripts.Script):
             except Exception:
                 pass
 
-        # If requested, also delete any .txt parameters file saved next to the image
-        # (the webui's "save_txt" option), written AFTER the save.
-        if not bool(getattr(shared.opts, "mr_remove_sidecar_txt", True)):
-            return
-        for path in getattr(p, "_mr_stripped", []) or []:
-            txt = os.path.splitext(path)[0] + ".txt"
+
+def _write_text(path: str, text: str) -> None:
+    """Write a small text file atomically (temporary file in the same folder, then replace)."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
             try:
-                if os.path.isfile(txt):
-                    os.remove(txt)
+                os.remove(tmp)
             except OSError:
                 pass
+
+
+def _sidecar_txt(params, path: str) -> None:
+    """The webui's "save_txt" sidecar (<image name>.txt with the infotext).
+
+    With the infotext dropped by _on_before_image_saved the webui writes none. Setting on:
+    a .txt the webui still wrote for THIS image (e.g. another extension put the infotext
+    back) is deleted; any other .txt with that name, such as a caption in a training
+    dataset, is never touched. Setting off: it is written as the webui would have done."""
+    if not getattr(shared.opts, "save_txt", False):
+        return
+    written = [f"{v}\n" for v in (params.pnginfo or {}).values() if v is not None]
+    try:
+        if bool(getattr(shared.opts, "mr_remove_sidecar_txt", True)):
+            # Where the webui writes it: next to image.already_saved_as, on both hosts.
+            host = getattr(params.image, "already_saved_as", None) or params.filename
+            txt = os.path.splitext(host)[0] + ".txt"
+            if written and os.path.isfile(txt):
+                with open(txt, encoding="utf8") as fh:
+                    content = fh.read(max(len(w) for w in written) + 1)
+                if content in written:
+                    os.remove(txt)
+        elif not written:
+            info = (getattr(params, "_mr_info", None) or {}).get("parameters")
+            if info is not None:
+                _write_text(os.path.splitext(path)[0] + ".txt", f"{info}\n")
+    except (OSError, UnicodeError):
+        pass
+
+
+def _auto_clean_failed(p, path: str, why: str) -> None:
+    """Record a generated file that auto-clean could not clean (listed by postprocess)."""
+    failed = getattr(p, "_mr_failed", None)
+    if failed is not None:
+        failed.append(path)
+    _log(f"auto-clean: could NOT clean {path} ({why})")
+
+
+def _on_before_image_saved(params):
+    """Runs before the webui writes an image: when auto-clean applies, have the webui write
+    no infotext at all. This also covers files the image_saved pass below never sees or
+    cannot rewrite: the JPG copy of large images (export_for_4chan), AVIF/JXL outputs."""
+    if not _auto_clean_wanted(params.p):
+        return
+    params._mr_info = params.pnginfo or {}  # the original infotext
+    params.pnginfo = {}
+    # A file already at the target must be replaced by this save, or it is left alone: with
+    # the "number suffix" replace action the webui writes "<name>-N" (the first free N)
+    # without updating params.filename (AUTOMATIC1111 not even image.already_saved_as).
+    target, free = params.filename, None
+    if target and os.path.exists(target):
+        base, ext = os.path.splitext(target)
+        n = 1
+        while os.path.exists(f"{base}-{n}{ext}"):
+            n += 1
+        free = f"{base}-{n}{ext}"
+    params._mr_prev = (target, _file_sig(target), free)
+
+
+def _file_sig(path):
+    """Identity of a file on disk (None if missing), to tell whether a save replaced it."""
+    try:
+        st = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino
 
 
 def _on_image_saved(params):
     """Runs after the webui has saved an image: clean it in place."""
     p = params.p
-    if not getattr(p, "_mr_enabled", False):
+    if not _auto_clean_wanted(p):
         return
 
-    path = params.filename
-    if not path or not os.path.isfile(path) or not _is_supported(path):
+    # The file really written: image.already_saved_as has the "-N" of the "number suffix"
+    # replace action on Forge; an older file the save did not replace is never rewritten.
+    path = getattr(params.image, "already_saved_as", None) or params.filename
+    prev = getattr(params, "_mr_prev", None)
+    if prev and prev[1] is not None and path == prev[0] and _file_sig(path) == prev[1]:
+        if not (prev[2] and os.path.isfile(prev[2])):
+            _auto_clean_failed(p, path, "the new image was saved under another name; "
+                                        "this existing file was left untouched")
+            return
+        path = prev[2]
+    if not path or not os.path.isfile(path):
+        return
+    _sidecar_txt(params, path)
+    if not _is_supported(path):
+        # Not rewritable here (e.g. AVIF/JXL): clean only if the webui wrote no infotext.
+        if hasattr(params, "_mr_info") and all(v is None for v in (params.pnginfo or {}).values()):
+            _log(f"auto-clean: {os.path.basename(path)} was saved without metadata")
+        else:
+            _auto_clean_failed(p, path, "format not supported")
         return
 
     try:
@@ -952,6 +1106,8 @@ def on_ui_settings():
 # Callback registration
 # ---------------------------------------------------------------------------
 script_callbacks.on_image_saved(_on_image_saved)
+if hasattr(script_callbacks, "on_before_image_saved"):
+    script_callbacks.on_before_image_saved(_on_before_image_saved)
 script_callbacks.on_ui_tabs(on_ui_tabs)
 script_callbacks.on_ui_settings(on_ui_settings)
 script_callbacks.on_after_component(_on_after_component)

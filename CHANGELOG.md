@@ -4,6 +4,27 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Automatic cleaning** now also covers the **X/Y/Z plot grid**, PiD results and SD
+  Upscale's *Save to Extras folder* image of a generation with the checkbox on (they kept
+  the full prompt), and the images of such a generation saved with the gallery's *Save*
+  button while the web UI keeps running.
+- **Automatic cleaning**: the **JPG copy of large images** (*Save copies of large images
+  as JPG*, on by default) no longer keeps the prompt in its EXIF: the web UI is now told
+  to write no infotext at all when the checkbox is on.
+- **Automatic cleaning** of **AVIF/JXL** outputs: they are saved without the prompt; a
+  file in a format the extension cannot rewrite that may still hold metadata is now
+  reported instead of skipped silently.
+- **Automatic cleaning** with the *number suffix* replace action: the new `-1`, `-2`, …
+  file is cleaned, and an older file with the same name is no longer rewritten.
+- The sidecar `.txt` is deleted only when the web UI wrote it for that image: other `.txt`
+  files with the same name (e.g. training captions) are no longer deleted.
+- Images handed back without a file (gallery previews when saving is off, API images)
+  no longer carry the prompt when the checkbox is on.
+
 ## [1.0.0] — 2026-06-25
 
 First public release of **Metadata Removal**, an extension for **Stable Diffusion WebUI

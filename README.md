@@ -16,7 +16,11 @@ The extension works in **four places**:
    An accordion section with a checkbox:
    - **off by default** → images are saved normally;
    - **enabled** (*Strip metadata from saved images*) → every generated image is saved
-     **without metadata** (the file is cleaned in place).
+     **without metadata** (the file is cleaned in place). This includes the **X/Y/Z plot
+     grid**, the **JPG copy of large images** (*Save copies of large images as JPG*),
+     **AVIF/JXL** outputs and names given a **number suffix**; images shown or returned
+     without a file (gallery previews when saving is off, API images) carry no infotext
+     either. The API's JSON response still contains the prompt you sent.
 
 2. **Top "Metadata Removal" tab** (between **Extras** and **PNG Info**)
    Three *Extras*-style sub-tabs:
@@ -118,7 +122,9 @@ No extra dependencies are needed: it uses **Pillow**, already included in Forge.
   the source (e.g. `2026-05-28/keep/photo.png`). If off, all cleaned images go "flat" into
   the dedicated folder.
 - **Suffix** for clean copies (default `_clean`).
-- Also delete the sidecar `.txt` parameters file during automatic cleaning.
+- Also delete the sidecar `.txt` parameters file during automatic cleaning: only the one
+  the web UI writes for that image (*save_txt*); any other `.txt` with the same name, such
+  as a caption in a training dataset, is never touched. If off, the `.txt` is still written.
 
 ## Tab position (between Extras and PNG Info)
 
