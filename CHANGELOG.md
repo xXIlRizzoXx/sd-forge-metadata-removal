@@ -251,6 +251,29 @@ versioning follows [SemVer](https://semver.org/).
   write (e.g. an AVIF, HEIC, JXL or TGA file behind a `.png` link): that file is reported as an
   error and left as it is. It was rewritten as a PNG under its own name (an AVIF holding PNG
   data), under a report saying all was done.
+- **Overwrite mode** (*Batch from Directory*): an image whose other names (**hard links**) still
+  lead to the old file is named with its subfolder, and the console lists every one of them:
+  the summary named the first 20 by file name alone (the same name repeats in every date
+  folder) and the console none, so the images whose other names keep the prompt could not be
+  found.
+- **Automatic cleaning** of **Wan videos** (Forge Neo): the temporary file left behind when the
+  web UI is closed while a video is being cleaned is named `.metadata-removal-….mp4.tmp` (or
+  `.mkv.tmp`), like the images' ones: it ended in `.mp4` / `.mkv`, so the Image Browser listed
+  it as a broken video. ffmpeg is now given the container explicitly.
+- The Image Browser **Delete metadata** messages for an error and for an image in a format it
+  does not clean now name the image too: "Error while cleaning (see console)." named none, so
+  arriving after another image was selected it read as that image's failure, while the image
+  clicked kept its prompt.
+- The text below the **automatic cleaning** checkbox now says that the gallery's *Save* and
+  *Zip* buttons make clean copies only of the last 16 generations made with it on: it named
+  only their `log.csv`, so every copy those buttons make looked clean.
+- The *Batch from Directory* example folder names Forge Neo's images folder
+  (`<web UI folder>\output\txt2img-images`): it named AUTOMATIC1111's `outputs` folder, which
+  Forge Neo does not have.
+- The PNG Info **Remove metadata** button writes its clean copy through a temporary file and
+  refuses an empty save, like every other save: it wrote straight to the final name, so a web
+  UI closed (or a disk that filled up) during the save left a broken `<name>.png` in the
+  dedicated folder that looked like a clean copy, and an empty save was reported as done.
 
 ## [1.0.0] — 2026-06-25
 

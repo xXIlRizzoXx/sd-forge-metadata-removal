@@ -96,7 +96,8 @@ modes**:
   Through a file symlink, the image it points to is rewritten and the link stays (a link to a
   file in a format the extension does not write, e.g. an AVIF, is reported as an error and
   that file is left as it is); an image that also has other names (hard links) is reported,
-  because those names still lead to the old file with its metadata. A `.txt` file
+  because those names still lead to the old file with its metadata (*Batch from Directory*
+  names it with its subfolder, and the console lists all of them). A `.txt` file
   with the same name that holds the prompt (written by the web UI's *save_txt* option) is
   left as it is: the summary and the Image Browser button warn about it. The Image Browser's
   own index (its *EXIF keyword search* and the sorting by parameters) forgets the old

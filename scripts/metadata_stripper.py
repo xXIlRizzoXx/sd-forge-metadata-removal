@@ -66,7 +66,8 @@ three modes (an unknown value counts as the default):
     its modification date (and on Windows its Hidden flag), a file symlink has the image
     it points to rewritten (a file in a format not written here, e.g. an AVIF, is
     reported as an error and left as it is), and an image with other names (hard
-    links) is reported: those names still lead to the old file. The Image Browser's
+    links) is reported (by Batch from Directory with its subfolder, all of them in the
+    console): those names still lead to the old file. The Image Browser's
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones.
 Single Image, Batch Process and the PNG Info button work on uploads: they always save
 into the dedicated folder.
@@ -1113,13 +1114,18 @@ def _strip_video(path: str) -> None:
     """Rewrite a video without its container metadata: a stream copy (no re-encoding) with
     the ffmpeg the web UI itself used to write it; temporary file in the same folder, then
     os.replace, so a failure never touches the original."""
-    # The video's own extension: ffmpeg picks the container from it (not an image list either).
-    fd, tmp = _mkstemp(os.path.dirname(path) or ".", os.path.splitext(path)[1])
+    # The container is given to ffmpeg (-f), so the temporary file can end in ".tmp": named
+    # .mp4/.mkv, one left by a killed web UI would be listed by the Image Browser as a video.
+    # Another extension (not written by the web UI): ffmpeg picks the container from it.
+    ext = os.path.splitext(path)[1]
+    muxer = {".mp4": "mp4", ".mkv": "matroska"}.get(ext.lower())
+    fd, tmp = _mkstemp(os.path.dirname(path) or ".", ext + ".tmp" if muxer else ext)
     os.close(fd)
     try:
         done = subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", path,
-             "-map", "0", "-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy", tmp],
+             "-map", "0", "-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy"]
+            + (["-f", muxer] if muxer else []) + [tmp],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
         if done.returncode != 0:
             detail = (done.stderr or b"").decode("utf-8", "replace").strip()[-300:]
@@ -1229,7 +1235,9 @@ class MetadataRemovalScript(scripts.Script):
                 "When enabled, every image (and video) generated in this tab is saved without "
                 "prompt, parameters or any other data readable by «PNG Info» "
                 "(the file is cleaned in place). Leave it off to save normally. "
-                "The log.csv written by the gallery's Save and Zip buttons still holds the prompt.</div>"
+                "Copies made later with the gallery's Save and Zip buttons are clean only for the last "
+                f"{_MR_JOBS_MAX} generations made with this on since the web UI started; the log.csv "
+                "those buttons write still holds the prompt.</div>"
             )
         return [enabled]
 
@@ -1874,7 +1882,12 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                     rewrote = strip_file(src, dst) is not False  # False: left as it is (clean already)
                     used.add(real)
                     if shared_file and rewrote:
-                        linked.append(src)
+                        # Named with its folder, as the errors below; the console lists every one.
+                        try:
+                            linked.append(os.path.relpath(os.path.abspath(src), input_abs))
+                        except ValueError:
+                            linked.append(src)
+                        _log(f"Batch from Directory: other names (hard links) of {src} still lead to the old file")
                     if mode == MODE_OVERWRITE:
                         rewritten.append((src, dst))
                 txt = _params_txt(src) if mode == MODE_OVERWRITE else None
@@ -1921,11 +1934,25 @@ def pnginfo_clean(pil_image, fname=""):
         name = (os.path.splitext(cand)[0] if cand else "cleaned") or "cleaned"
         clean = _build_clean_static(pil_image)
         out_dir = _ensure_output_dir()
-        dst = _unique_dst(out_dir, f"{name}.png", set())
+        # A temporary file first, then its name (as every other save): an interrupted or empty
+        # save never leaves a broken copy under the image's name.
+        fd, tmp = _mkstemp(out_dir, ".png.tmp")
+        os.close(fd)
         try:
-            clean.save(dst, format="PNG", optimize=True)
+            clean.save(tmp, format="PNG", optimize=True)
+            if os.path.getsize(tmp) <= 0:
+                raise OSError("the cleaned file is unexpectedly empty (0 bytes)")
+            dst = _unique_dst(out_dir, f"{name}.png", set())
+            try:
+                os.replace(tmp, dst)
+            finally:
+                _release_dst(dst)
         finally:
-            _release_dst(dst)
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
         _log(f"PNG Info: cleaned → {os.path.basename(dst)}")
         residual = _residual_metadata(dst)
         head = (f"<b>Done.</b> Saved to <code>{html.escape(out_dir)}</code> as "
@@ -2006,10 +2033,11 @@ def _sidecar_block(sidecars):
 
 
 def _hardlink_block(linked):
+    """linked: names as shown; Batch from Directory shows the path inside the input folder."""
     if not linked:
         return ""
-    rows = "".join(f"<li><code>{html.escape(os.path.basename(p))}</code></li>" for p in linked[:20])
-    extra = f"<li>… and {len(linked) - 20} more</li>" if len(linked) > 20 else ""
+    rows = "".join(f"<li><code>{html.escape(p)}</code></li>" for p in linked[:20])
+    extra = f"<li>… and {len(linked) - 20} more (all listed in the console)</li>" if len(linked) > 20 else ""
     return (
         f"<p>❗ These images had other names (hard links): only the name cleaned here now leads to the "
         f"clean file, the other names still lead to the old one and may still hold its metadata "
@@ -2148,7 +2176,7 @@ def on_ui_tabs():
                 )
 
             with gr.TabItem("Batch from Directory", elem_id="mr_tab_dir"):
-                dir_in = gr.Textbox(label="Input directory", placeholder=r"e.g. <web UI folder>\outputs\txt2img-images")
+                dir_in = gr.Textbox(label="Input directory", placeholder=r"e.g. <web UI folder>\output\txt2img-images")
                 dir_recursive = gr.Checkbox(value=False, label="Include subfolders")
                 gr.HTML(
                     "<div style='opacity:.7;font-size:.9em;line-height:1.4'>"
@@ -2192,8 +2220,9 @@ def ib_delete_metadata(img_file_name):
         if not _is_supported(path):
             # The Image Browser also lists formats this extension does not rewrite (AVIF, SVG, videos).
             ext = os.path.splitext(path)[1] or "(none)"
-            return gr.update(), _msg(f"Not a supported image format (<code>{html.escape(ext)}</code>): this "
-                                     "image was NOT cleaned, any metadata in it is still there.", "warn")
+            return gr.update(), _msg(f"Not a supported image format (<code>{html.escape(ext)}</code>): "
+                                     f"<code>{html.escape(os.path.basename(path))}</code> was NOT cleaned, "
+                                     "any metadata in it is still there.", "warn")
         mode, suffix = _output_settings()
         reused, linked = False, []
         if mode == MODE_FOLDER:
@@ -2203,7 +2232,7 @@ def ib_delete_metadata(img_file_name):
             dst = _disk_dst(path, mode, suffix, set())
             shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
             rewrote = strip_file(path, dst) is not False  # False: left as it is (clean already)
-            linked = [path] if shared_file and rewrote else []
+            linked = [os.path.basename(path)] if shared_file and rewrote else []
         _log(f"Image Browser: cleaned {os.path.basename(path)} → {os.path.basename(dst)} (mode: {mode})")
         sidecar = []
         if mode == MODE_OVERWRITE:
@@ -2225,7 +2254,10 @@ def ib_delete_metadata(img_file_name):
     except Exception:
         _log(f"ERROR cleaning from Image Browser: {img_file_name}")
         traceback.print_exc()
-        return gr.update(), _msg("Error while cleaning (see console).", "err")
+        # Named: it can arrive after another image was selected.
+        name = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
+        what = f" <code>{html.escape(name)}</code>" if name else ""
+        return gr.update(), _msg(f"Error while cleaning{what} (see console).", "err")
 
 
 def _ib_clean(img_file_name):

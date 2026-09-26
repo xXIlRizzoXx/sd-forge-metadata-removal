@@ -1466,7 +1466,19 @@ class AutoClean(Base):
             self.assertEqual(cmd[cmd.index("-c") + 1], "copy")  # a stream copy: no re-encoding
             self.assertEqual(os.path.dirname(cmd[-1]), self.root)
             self.assertIs(kw.get("stdin"), subprocess.DEVNULL)
+            # The temporary file a killed web UI leaves behind ends in .tmp: named .mp4/.mkv, the
+            # Image Browser listed it as a video. ffmpeg then gets the container explicitly.
+            name = os.path.basename(cmd[-1])
+            self.assertTrue(name.startswith(self.mr._TMP_PREFIX) and name.endswith(".tmp"), name)
+            muxer = {".mp4": "mp4", ".mkv": "matroska"}[os.path.splitext(cmd[cmd.index("-i") + 1])[1]]
+            self.assertEqual(cmd[-3:-1], ["-f", muxer])
         self.assertEqual(p._mr_failed, [])
+        # A container the web UI does not write: ffmpeg still picks it from the temporary name.
+        calls.clear()
+        with self.fake_ffmpeg(calls):
+            self.mr._strip_video(self.write_video("clip.webm"))
+        self.assertNotIn("-f", calls[0][0])
+        self.assertTrue(calls[0][0][-1].endswith(".webm"), calls[0][0][-1])
 
     def test_videos_folder_unreadable_at_the_start_touches_only_the_reported_video(self):
         self.opts.outdir_videos = ""
@@ -2007,6 +2019,35 @@ class BatchFromDirectory(Base):
             fh.write(broken)
         with cp1252_console():
             self.assertIn("errors: 1", self.mr.clean_directory(os.path.dirname(odd), False))
+
+    def test_every_image_with_other_hard_links_is_named_with_its_folder(self):
+        # The other names (hard links) of an image overwritten clean still hold its prompt: the
+        # report listed 20 bare names (the same grid-0000.png of every date folder) and the
+        # console none, so the images whose other names keep the prompt could not be found.
+        days = [f"2026-09-{d:02d}" for d in range(1, 23)]
+        for n, day in enumerate(days):
+            src = self.path("grids", day, "grid-0000.png")
+            gradient().save(src, pnginfo=png_info(parameters=SECRET))
+            try:
+                os.link(src, self.path("favorites", f"{n}.png"))
+            except (AttributeError, NotImplementedError, OSError) as e:
+                self.skipTest(f"cannot make a hard link here: {e}")
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        console = io.StringIO()
+        with contextlib.redirect_stdout(console):
+            report = self.mr.clean_directory(os.path.join(self.tmp, "grids"), True)
+        self.assertIn(f"cleaned: {len(days)} — errors: 0", report)
+        for day in days:  # also the ones past the 20 the summary shows
+            self.assertIn(os.path.join(self.tmp, "grids", day, "grid-0000.png"), console.getvalue())
+        self.assertIn(f"<code>{html.escape(os.path.join(days[0], 'grid-0000.png'))}</code>", report)
+        self.assertIn("(all listed in the console)", report)
+        # The Image Browser button cleans one image: its name alone, never the whole path.
+        one = self.path("lib", "one.png")
+        gradient().save(one, pnginfo=png_info(parameters=SECRET))
+        os.link(one, self.path("favorites", "one.png"))
+        _, status = self.mr.ib_delete_metadata(one)
+        self.assertIn("<code>one.png</code></li>", status)
+        self.assertNotIn(os.path.dirname(one), status)
 
     def test_missing_and_empty_input(self):
         self.assertIn("Please enter", self.mr.clean_directory("", False))
@@ -2559,6 +2600,38 @@ class UploadsAndButtons(Base):
                 alpha = out.convert("RGBA").getchannel("A")
             self.assertEqual(alpha.crop((2, 2, 8, 8)).getextrema(), (255, 255), fmt)
 
+    def test_pnginfo_button_writes_through_a_temporary_file(self):
+        # It saved straight to its final name with no size check: an empty save was reported
+        # "Done." and offered for download, and a web UI closed during the save left a broken
+        # <name>.png in the dedicated folder that looked like a clean copy.
+        folder = os.path.join(self.root, "Metadata Removal")
+        real_save, targets, empty = Image.Image.save, [], [True]
+
+        def save(img, fp, *args, **kwargs):
+            if isinstance(fp, str) and os.path.basename(os.path.dirname(fp)) == "Metadata Removal":
+                targets.append(fp)
+                if empty[0]:  # a full disk, a failing encoder
+                    open(fp, "wb").close()
+                    return None
+            return real_save(img, fp, *args, **kwargs)
+
+        with mock.patch.object(Image.Image, "save", save):
+            download, status = self.mr.pnginfo_clean(gradient(), "shot.png")
+            self.assertIn("0 bytes", status)
+            self.assertNotIn("Done", status)
+            self.assertFalse(download.get("visible"))
+            self.assertEqual(os.listdir(folder), [])  # no empty copy, no temporary file left
+            empty[0] = False
+            targets.clear()
+            download, status = self.mr.pnginfo_clean(gradient(), "shot.png")
+        self.assertIn("Done", status)
+        self.assertEqual(len(targets), 1)
+        written = os.path.basename(targets[0])  # never the final name while being written
+        self.assertTrue(written.startswith(self.mr._TMP_PREFIX) and written.endswith(".png.tmp"), written)
+        self.assertEqual(os.listdir(folder), ["shot.png"])
+        self.assertEqual(os.path.basename(download.get("value")), "shot.png")
+        self.assertEqual(pages(download.get("value"), "RGB"), [("RGB", (48, 32), gradient().tobytes())])
+
     def test_image_browser_button_default_mode_keeps_original(self):
         src = self.path("lib", "00016-385795048.png")
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
@@ -2581,18 +2654,36 @@ class UploadsAndButtons(Base):
             self.assertNotIn("Select", status)
             self.assertIn("NOT cleaned", status)
             self.assertIn(f"<code>{os.path.splitext(name)[1]}</code>", status)
+            self.assertIn(f"<code>{name}</code>", status)  # the image it is about
             self.assertEqual(raw(src), b"never decoded " + SECRET_B)
         self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal")))
-        # The format is named escaped (it comes from a file name).
+        # The format and the name are shown escaped (they come from a file name).
         odd = self.path("lib", "x.a&b")
         with open(odd, "wb") as fh:
             fh.write(b"never decoded")
-        self.assertIn("<code>.a&amp;b</code>", self.mr.ib_delete_metadata(odd)[1])
+        status = self.mr.ib_delete_metadata(odd)[1]
+        self.assertIn("<code>.a&amp;b</code>", status)
+        self.assertIn("<code>x.a&amp;b</code>", status)
         # Nothing selected, or a file that is gone: still asked to select an image.
         for selected in ("", None, self.path("lib", "gone.png")):
             box, status = self.mr.ib_delete_metadata(selected)
             self.assertEqual(box, {"__type__": "update"})
             self.assertIn("Select a supported image first.", status)
+
+    def test_image_browser_error_message_names_the_image(self):
+        # "Error while cleaning (see console)." named no image: arriving after another image was
+        # selected, it read as that image's failure, while the one clicked kept its prompt.
+        src = self.path("lib", "a&b.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        before = raw(src)
+        for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER, self.mr.MODE_COPY):
+            self.opts.mr_output_mode = mode
+            with mock.patch.object(self.mr, "strip_file", side_effect=PermissionError("in use")), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                box, status = self.mr.ib_delete_metadata(src)
+            self.assertEqual(box, {"__type__": "update"}, mode)
+            self.assertIn("Error while cleaning <code>a&amp;b.png</code>", status, mode)
+            self.assertTrue(raw(src) == before, mode)
 
     def image_browser_tab(self):
         """The components the Image Browser creates for one of its tabs, in its order, handed to
@@ -3132,6 +3223,16 @@ class PublicTexts(Base):
                  for n, line in enumerate(repo_text(name).splitlines(), 1) if drive_path.search(line)]
         self.assertEqual(found, [])
 
+    def test_batch_from_directory_example_names_the_forge_neo_folder(self):
+        # The placeholder named AUTOMATIC1111's "outputs" folder: Forge Neo, the main host, keeps
+        # its images in "output" (its default_output_dir), so the example led to no folder.
+        start = len(forge_stubs.COMPONENTS)
+        self.mr.on_ui_tabs()
+        box = next(c for c in forge_stubs.COMPONENTS[start:] if c.label == "Input directory")
+        parts = re.split(r"[\\/]", box.kw["placeholder"])
+        self.assertIn("output", parts)
+        self.assertNotIn("outputs", parts)
+
     def test_tab_placement_names_the_one_time_setting(self):
         # The installation steps and the feature list said the tab appears between Extras and
         # PNG Info: the web UI puts an extension tab there only once it is added to Settings ->
@@ -3171,7 +3272,10 @@ class PublicTexts(Base):
                            ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
             text = " ".join(text.split())
             self.assertTrue("log.csv" in text and limit in text, name)
-        self.assertTrue("log.csv" in accordion, "accordion text")
+        # The text below the checkbox too: it named only the log.csv, so the Save copies looked
+        # always clean.
+        accordion = " ".join(accordion.split())
+        self.assertTrue("log.csv" in accordion and limit in accordion, "accordion text")
 
     def test_orientation_docs_name_the_16bit_png_exception(self):
         # The docs said without exception that the EXIF orientation is applied to the pixels: a
