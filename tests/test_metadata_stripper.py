@@ -1512,6 +1512,23 @@ class AutoClean(Base):
             self.assertTrue(os.path.isfile(caption), "the caption was deleted")
             self.assertEqual(self.read_text(caption), "a hand-written caption")
 
+    def test_caption_txt_survives_when_another_hook_adds_metadata(self):
+        # Another extension's hook (after ours) adds a key that is not the infotext: the host
+        # writes no .txt, but pnginfo is not empty. image1.txt is a caption and must be kept.
+        self.opts.save_txt = True
+        forge_stubs.REGISTERED.setdefault("on_before_image_saved", []).append(
+            lambda params: params.pnginfo.__setitem__("extras", "upscaler: 4x"))
+        for host in ("forge", "a1111"):
+            caption = self.out(f"dataset-{host}", "image1.txt")
+            self.write_text(caption, "a hand-written caption")
+            p, script = self.make_p(True)
+            path = self.out(f"dataset-{host}", "image1.png")
+            ForgeSave(self.mr, host)(gradient(), path, p)
+            self.done(p, script)
+            self.assertNoSecret(path)
+            self.assertTrue(os.path.isfile(caption), f"the caption was deleted ({host})")
+            self.assertEqual(self.read_text(caption), "a hand-written caption", host)
+
     def test_caption_txt_is_replaced_as_the_web_ui_does_when_the_setting_is_off(self):
         # Setting off: the .txt is written as the web UI's save_txt writes it, so a caption with
         # that name is replaced, as without the extension. The docs say so
