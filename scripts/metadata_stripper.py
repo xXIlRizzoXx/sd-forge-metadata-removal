@@ -26,9 +26,10 @@ What it adds:
   2) A top-level "Metadata Removal" tab (between «Extras» and «PNG Info» once it is placed
      there in Settings → UI Tab Order) with three Extras-style sub-tabs:
        - Single Image        → cleans a single uploaded image (saved into the dedicated
-         folder, also downloadable);
+         folder, also downloadable; with a preview, none for a TIFF, which web browsers
+         cannot show);
        - Batch Process       → cleans several uploaded images (saved into the dedicated
-         folder, also downloadable);
+         folder, also downloadable; an upload it cannot clean is named in the summary);
        - Batch from Directory → cleans every image in a folder on disk (with
          subfolders: also those reached through a junction or a symlink, each
          folder once). Images in a format it cannot clean (AVIF, JXL, HEIF), videos
@@ -71,7 +72,8 @@ three modes (an unknown value counts as the default):
     console): those names still lead to the old file. The Image Browser's
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones.
 Single Image, Batch Process and the PNG Info button work on uploads: they always save
-into the dedicated folder.
+into the dedicated folder. An upload whose name the web UI cut to 200 bytes (a long one
+loses its .png or .jpg) is cleaned by the format read from the file.
 
 What is removed (everything the "PNG Info" tab could read):
   - PNG : all text chunks (parameters, prompt, workflow, Comment,
@@ -89,7 +91,8 @@ What is kept:
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
     is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, is
     reported as an error and left as it is); JPEG keeps its own quality settings
-    (quantization tables, subsampling); lossy WebP is re-encoded at quality 95 (a JPEG
+    (quantization tables, subsampling) and its progressive layout, with coding tables made
+    for the image (about its size); lossy WebP is re-encoded at quality 95 (a JPEG
     or WebP that already holds nothing but the image is not encoded again when it is
     cleaned in place, by the overwrite mode or by auto-clean, so cleaning it again adds
     no loss); GIF animations without transparency keep their colours (GIFs with
@@ -348,31 +351,37 @@ def _bare_jpeg_or_webp(path: str) -> bool:
             head = fh.read(12)
             if head[:3] == b"\xff\xd8\xff":  # JPEG: the segments before the image data
                 fh.seek(2)
+                data = start = None
                 while True:
                     seg = fh.read(4)
                     if len(seg) < 4 or seg[0] != 0xFF or int.from_bytes(seg[2:], "big") < 2:
                         return False
                     marker, length = seg[1], int.from_bytes(seg[2:], "big")
                     body = fh.read(length - 2)
-                    if marker == 0xDA:  # the single scan of a baseline JPEG, then its end, last
-                        data = fh.read()
-                        i = data.find(b"\xff")
+                    if marker == 0xDA:  # a scan (a progressive JPEG has several), the end last
+                        pos = fh.tell()
+                        if data is None:  # the file from the first scan on, read once
+                            start, data = pos, fh.read()
+                        i = data.find(b"\xff", pos - start)
                         while i != -1:  # in the image data a 0xFF byte is followed by 0 or RSTn
                             code = data[i + 1:i + 2]
                             if code == b"\xd9":
                                 return i + 2 == len(data)
                             if not (code == b"\x00" or b"\xd0" <= code <= b"\xd7"):
-                                return False
+                                break  # a segment: checked as those before the first scan
                             i = data.find(b"\xff", i + 2)
-                        return False
+                        if i == -1:
+                            return False
+                        fh.seek(start + i)
+                        continue
                     if marker == 0xE0:  # JFIF header without a thumbnail
                         if body[:5] != b"JFIF\x00" or len(body) != 14:
                             return False
                     elif marker == 0xEE:  # the colour transform of a CMYK JPEG: 12 fixed bytes
                         if body[:5] != b"Adobe" or len(body) != 12:
                             return False
-                    elif marker not in (0xC0, 0xC1, 0xC4, 0xDB, 0xDD):  # frame, tables, restart
-                        return False  # APPn (EXIF, XMP, ICC, IPTC, ...), COM, a progressive scan
+                    elif marker not in (0xC0, 0xC1, 0xC2, 0xC4, 0xDB, 0xDD):  # frame, tables, restart
+                        return False  # APPn (EXIF, XMP, ICC, IPTC, ...), COM
             if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
                 chunks = _riff_chunks(fh, 12, size) if int.from_bytes(head[4:8], "little") + 8 == size else None
                 kinds = [kind for kind, _start, _n in chunks or ()]
@@ -687,10 +696,11 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             animated = getattr(im, "n_frames", 1) > 1
             kind = ".png" if ((see_through and ext in (".jpg", ".jpeg"))
                               or (animated and ext in (".jpg", ".jpeg", ".bmp"))) else ext
-        # A JPEG keeps its own quantization tables and subsampling (no bigger file, no
-        # added loss from a different quality).
+        # A JPEG keeps its own quantization tables and subsampling (no added loss from a
+        # different quality) and its progressive layout.
         qtables = getattr(im, "quantization", None) if src_format in ("JPEG", "MPO") else None
         sampling = _jpeg_sampling(im) if qtables else -1
+        progressive = bool(qtables) and bool(im.info.get("progressive") or im.info.get("progression"))
         # An MPO (phone JPEG with a second MPF image) is written as its primary image only.
         is_anim = (getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1
                    and src_format != "MPO")
@@ -722,9 +732,14 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     if kind in (".jpg", ".jpeg"):
         out_format, save_kwargs = "JPEG", {"quality": 95}
         if qtables:
-            save_kwargs = {"qtables": qtables}
+            # Huffman tables made for the image (as in most photos): only how the same values
+            # are stored changes, the pixels are those of a plain save, the size stays about
+            # the source's.
+            save_kwargs = {"qtables": qtables, "optimize": True}
             if sampling != -1:
                 save_kwargs["subsampling"] = sampling
+            if progressive:
+                save_kwargs["progressive"] = True
     elif kind == ".webp":
         out_format, save_kwargs = "WEBP", {"quality": 95, "method": 6}
         if src_format == "WEBP" and _webp_is_lossless(src_path):
@@ -781,7 +796,16 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
         elif png16:
             _save_png16(src_path, tmp, png16)
         else:
-            _save_static(frames[0] if is_anim else clean, tmp, out_format, save_kwargs)
+            try:
+                _save_static(frames[0] if is_anim else clean, tmp, out_format, save_kwargs)
+            except OSError:
+                # An optimized or progressive JPEG is encoded in one buffer of about 2 bytes per
+                # pixel: a bigger one (e.g. pure noise at quality 100) is written as a plain
+                # baseline JPEG with the standard tables.
+                if out_format != "JPEG" or not save_kwargs.pop("optimize", False):
+                    raise
+                save_kwargs.pop("progressive", None)
+                _save_static(frames[0] if is_anim else clean, tmp, out_format, save_kwargs)
         if os.path.getsize(tmp) <= 0:
             raise OSError("the cleaned file is unexpectedly empty (0 bytes)")
         if in_place:
@@ -1755,12 +1779,44 @@ def _clean_into(src: str, out_dir: str, base: str, used):
                 pass
 
 
+def _upload_name(path: str):
+    """The name an uploaded image is cleaned under, or None when it is not an image in a
+    supported format. Gradio cuts the name of an upload to 200 bytes from its end, so a long
+    one (e.g. with a prompt in Chinese or Russian) arrives without its extension: the format
+    is then read from the file and its extension added."""
+    name = os.path.basename(path)
+    if _is_supported(name):
+        return name
+    try:
+        with Image.open(path) as im:
+            fmt = im.format
+    except Exception:
+        return None
+    if fmt not in _FORMAT_EXT:
+        return None
+    stem, ext = os.path.splitext(name)
+    if ext and any(e.startswith(ext.lower()) for e in SUPPORTED_EXTS):
+        name = stem  # the start of an extension that was cut (".pn")
+    return name + _FORMAT_EXT[fmt]
+
+
+def _browser_shows(path: str) -> bool:
+    """False for a TIFF, also one under another name: web browsers other than Safari cannot show
+    it, so its preview would be a broken image."""
+    try:
+        with Image.open(path) as im:
+            return im.format != "TIFF"
+    except Exception:
+        return True
+
+
 def clean_single(file_path, progress=gr.Progress()):
     """Single Image: clean an uploaded image and give a preview + download."""
     src = file_path if isinstance(file_path, str) else getattr(file_path, "name", None)
     if not src:
         return _msg("Please upload an image.", "warn"), gr.update(visible=False), gr.update(visible=False)
-    if not _is_supported(src):
+    base = _upload_name(src)
+    if base is None:
         return _msg("Unsupported image format.", "warn"), gr.update(visible=False), gr.update(visible=False)
 
     progress(0.0, desc="Cleaning metadata")
@@ -1768,7 +1824,7 @@ def clean_single(file_path, progress=gr.Progress()):
     _log(f"Single Image: cleaning {os.path.basename(src)} → {out_dir}")
     try:
         # same name (+ suffix on collision; an identical earlier copy is reused)
-        dst, _ = _clean_into(src, out_dir, os.path.basename(src), set())
+        dst, _ = _clean_into(src, out_dir, base, set())
     except Exception as e:  # noqa: BLE001
         _log(f"Single Image: ERROR on {os.path.basename(src)}: {e}")
         return _msg(f"Error: {html.escape(str(e))}", "err"), gr.update(visible=False), gr.update(visible=False)
@@ -1777,9 +1833,12 @@ def clean_single(file_path, progress=gr.Progress()):
 
     residual = _residual_metadata(dst)
     head = f"<b>Done.</b> Saved to <code>{html.escape(out_dir)}</code> (also downloadable below)."
+    shown = _browser_shows(dst)
+    if not shown:
+        head += "<br>No preview: web browsers cannot show a TIFF image."
     return (
         _msg(head + _residual_block(residual), "warn" if residual else "info"),
-        gr.update(value=dst, visible=True),
+        gr.update(value=dst if shown else None, visible=shown),
         gr.update(value=dst, visible=True),
     )
 
@@ -1789,20 +1848,26 @@ def clean_batch(file_paths, progress=gr.Progress()):
     if not file_paths:
         return _msg("Please add one or more images.", "warn"), gr.update(visible=False)
     paths = [f if isinstance(f, str) else getattr(f, "name", None) for f in file_paths]
-    paths = [p for p in paths if p and _is_supported(p)]
+    paths = [(p, _upload_name(p)) for p in paths if p]
+    # Gradio 3, and a file dialog set to "All files", let any file through: named in the report.
+    skipped = [p for p, base in paths if base is None]
+    paths = [(p, base) for p, base in paths if base is not None]
+    for p in skipped:
+        _log(f"Batch Process: not cleaned (not a supported image): {os.path.basename(p)}")
     if not paths:
-        return _msg("No images in a supported format.", "warn"), gr.update(visible=False)
+        return (_msg("No images in a supported format." + _skipped_block(skipped, why=_UPLOAD_SKIPPED), "warn"),
+                gr.update(visible=False))
 
     out_dir = _ensure_output_dir()
     outputs, ok, errors, residual = [], 0, [], []
     used = set()
     n = len(paths)
     _log(f"Batch Process: cleaning {n} uploaded image(s) → {out_dir}")
-    for i, src in enumerate(_tqdm(paths, desc="[Metadata Removal] Batch", unit="img")):
+    for i, (src, base) in enumerate(_tqdm(paths, desc="[Metadata Removal] Batch", unit="img")):
         progress(i / n, desc=f"Cleaning metadata ({i + 1}/{n})")
         try:
             # same name (+ suffix on collision; an identical earlier copy is reused)
-            dst, _ = _clean_into(src, out_dir, os.path.basename(src), used)
+            dst, _ = _clean_into(src, out_dir, base, used)
             outputs.append(dst)
             ok += 1
             if _residual_metadata(dst):
@@ -1814,7 +1879,7 @@ def clean_batch(file_paths, progress=gr.Progress()):
     _log(f"Batch Process: done — {ok}/{n} cleaned, {len(errors)} error(s).")
 
     return (
-        _batch_report(ok, errors, residual, len(paths), out_dir),
+        _batch_report(ok, errors, residual, len(paths) + len(skipped), out_dir, skipped),
         gr.update(value=(outputs or None), visible=bool(outputs)),
     )
 
@@ -2068,14 +2133,17 @@ def _residual_block(residual, top=None):
     )
 
 
-def _skipped_block(skipped, top=None):
+_UPLOAD_SKIPPED = "not an image in a supported format (PNG, JPEG, WEBP, BMP, TIFF, GIF)"
+
+
+def _skipped_block(skipped, top=None, why="format not supported here (AVIF, JXL, HEIF; a video is "
+                                           "cleaned only by automatic cleaning)"):
     if not skipped:
         return ""
     rows = "".join(f"<li><code>{html.escape(_shown(p, top))}</code></li>" for p in skipped[:20])
     extra = _more(skipped, top)
     return (
-        f"<p>❗ Not cleaned, format not supported here (AVIF, JXL, HEIF; a video is cleaned only by "
-        f"automatic cleaning): any metadata in these files is still there ({len(skipped)}):</p>"
+        f"<p>❗ Not cleaned, {why}: any metadata in these files is still there ({len(skipped)}):</p>"
         f"<ul>{rows}{extra}</ul>"
     )
 
@@ -2130,14 +2198,17 @@ def _unreadable_block(unreadable, top):
     )
 
 
-def _batch_report(ok, errors, residual, total, out_dir):
+def _batch_report(ok, errors, residual, total, out_dir, skipped=()):
+    """total: every file received, also those skipped (not a supported image)."""
+    not_images = f" — not supported: {len(skipped)}" if skipped else ""
     head = (
         f"<b>Done.</b><br>"
-        f"Images received: {total} — cleaned: {ok} — errors: {len(errors)}.<br>"
+        f"Images received: {total} — cleaned: {ok} — errors: {len(errors)}{not_images}.<br>"
         f"Saved to <code>{html.escape(out_dir)}</code> — also downloadable below."
     )
-    kind = "err" if errors else ("warn" if residual else "info")
-    return _msg(head + _residual_block(residual) + _errors_block(errors), kind)
+    kind = "err" if errors else ("warn" if residual or skipped else "info")
+    return _msg(head + _residual_block(residual) + _skipped_block(list(skipped), why=_UPLOAD_SKIPPED)
+                + _errors_block(errors), kind)
 
 
 def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(), unreadable=(), top="",

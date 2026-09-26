@@ -37,8 +37,10 @@ The extension works in **four places**:
 2. **Top "Metadata Removal" tab** (can be placed between **Extras** and **PNG Info**, see
    *Tab position*)
    Three *Extras*-style sub-tabs:
-   - **Single Image** → clean an uploaded image and download it (with a preview);
-   - **Batch Process** → clean several uploaded images and download them;
+   - **Single Image** → clean an uploaded image and download it (with a preview; none for a
+     TIFF, which web browsers cannot show);
+   - **Batch Process** → clean several uploaded images and download them (an upload it cannot
+     clean, e.g. a HEIC photo from a phone, is named in the summary);
    - **Batch from Directory** → clean every image in a folder on disk
      (with a progress bar; *Include subfolders* option, which also enters subfolders
      reached through a junction or a symlink, each folder once). Images in a format it
@@ -126,7 +128,9 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > Single Image, Batch Process and the PNG Info button work on *uploaded* files (temporary
 > copies): they save the clean version into the **dedicated folder** and also offer it as
 > a **downloadable copy** (they cannot overwrite files on your disk, because they don't
-> know their origin).
+> know their origin). The web UI cuts the name of an uploaded file to 200 bytes, so a long
+> one (e.g. with a prompt in Chinese or Russian) arrives without its `.png` or `.jpg`: the
+> format is then read from the file itself, and the clean copy gets the matching ending.
 
 ## What is removed
 
@@ -153,7 +157,8 @@ Image Browser button and, for automatic cleaning, below the image gallery).
   is **lossless**. A 16-bit colour TIFF (e.g. a photo exported from a raw converter) is the
   exception: it cannot be rewritten without losing its bit depth, so it is listed as an
   error and left as it is. JPEG is re-encoded with its **original quality settings**
-  (quantization tables and chroma subsampling), so it does not grow; lossy WEBP is
+  (quantization tables and chroma subsampling), with coding tables made for the image and,
+  if it was progressive, still progressive, so it keeps about its size; lossy WEBP is
   re-encoded at quality 95. A JPEG or WEBP that already holds nothing but the image is not
   re-encoded when it is cleaned in place, so cleaning it again (e.g. the overwrite mode run twice on a folder) adds
   no loss, and automatic cleaning leaves a JPEG or WEBP the web UI wrote without any metadata
@@ -240,7 +245,8 @@ After cleaning, drag the image into the **PNG Info** tab: no parameter should ap
 extension also runs an automatic check and reports in the summary (and below the Image
 Browser button) any files where metadata might have remained, including a prompt hidden in
 the pixels. *Batch from Directory* also lists the images it cannot clean (AVIF, JXL, HEIF),
-the videos (only automatic cleaning cleans them) and any folder it could not read. In
+the videos (only automatic cleaning cleans them) and any folder it could not read; *Batch
+Process* names the uploads it cannot clean. In
 overwrite mode, the summary and the Image Browser button also list the `.txt` files next to
 the images that still hold the prompt, and the images whose other names (hard links) still
 lead to the old file.

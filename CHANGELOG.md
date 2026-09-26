@@ -294,6 +294,24 @@ versioning follows [SemVer](https://semver.org/).
 - **Single Image** and **Batch Process** on Forge Neo (Gradio 4) accept dropped images with
   an upper-case extension (e.g. a camera or phone photo `IMG_1234.JPG`, `Logo.PNG`): they
   were refused as "Invalid file type" (choosing them with a click worked).
+- **Batch Process** names the uploads it cannot clean (e.g. a HEIC photo from a phone, which
+  AUTOMATIC1111, or a file dialog set to "All files", lets through), counts them in the
+  summary, lists them in the console and uses the warning colour: they were left out without
+  a word, and the summary counted only the other files ("Images received: 1" for three), as
+  if all had gone well.
+- **Single Image** and **Batch Process** clean an image whose name is longer than 200 bytes
+  (e.g. with a prompt in Chinese or Russian in it): the web UI cuts such a name and it loses
+  its `.png` or `.jpg`, so the image was refused as "Unsupported image format." (and left out
+  of *Batch Process* without a word). Its format is now read from the file, and the clean copy
+  gets the matching ending.
+- **Single Image** no longer shows a broken preview of a cleaned **TIFF** (web browsers other
+  than Safari cannot show one): the preview is left out and the message says why; the
+  download is unchanged.
+- **JPEG** files with coding tables made for the image or saved as progressive (most photos
+  from a camera, a phone, the web or an image editor) no longer grow when cleaned (up to about
+  10 % bigger) and a progressive JPEG stays progressive; the cleaned pixels are the same as
+  until now. Like any JPEG without metadata, a clean progressive one is not encoded again when
+  it is cleaned in place once more.
 
 ## [1.0.0] — 2026-06-25
 

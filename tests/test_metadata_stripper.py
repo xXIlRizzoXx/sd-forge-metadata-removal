@@ -435,6 +435,74 @@ class CoreCleaning(Base):
         self.mr.strip_file(src, self.path("out", "not-a-jpeg.jpg"))
         self.assertNoSecret(self.path("out", "not-a-jpeg.jpg"))
 
+    def test_optimized_or_progressive_jpeg_does_not_grow(self):
+        # JPEGs from a camera, a phone, the web or an image editor have Huffman tables made for
+        # the image and are often progressive: they were rewritten with the standard tables as
+        # baseline JPEGs, up to about 10 % bigger than the same image without its metadata.
+        img = Image.effect_mandelbrot((256, 192), (-2.0, -1.2, 0.8, 1.2), 100).convert("RGB")
+        for name, image, kwargs in (("opt.jpg", img, {"optimize": True}),
+                                    ("prog.jpg", img, {"optimize": True, "progressive": True}),
+                                    ("grey-prog.jpg", img.convert("L"), {"progressive": True}),
+                                    ("q75-444-prog.jpg", img, {"quality": 75, "subsampling": 0, "progressive": True})):
+            kwargs = dict({"quality": 85}, **kwargs)
+            src = self.path("in", name)
+            image.save(src, exif=exif_bytes(), **kwargs)
+            bare = io.BytesIO()  # the same image as the source, without its metadata
+            image.save(bare, format="JPEG", **kwargs)
+            dst = self.path("out", name)
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            self.assertLessEqual(os.path.getsize(dst), len(bare.getvalue()) * 1.01, name)
+            with Image.open(src) as a, Image.open(dst) as b:
+                self.assertEqual(b.quantization, a.quantization, name)
+                self.assertEqual(JpegImagePlugin.get_sampling(b), JpegImagePlugin.get_sampling(a), name)
+                self.assertEqual(bool(b.info.get("progressive")), bool(a.info.get("progressive")), name)
+                # Only how the coefficients are stored changed: the pixels of a plain re-encode.
+                plain = io.BytesIO()
+                sampling = JpegImagePlugin.get_sampling(a)
+                a.save(plain, format="JPEG", qtables=a.quantization,
+                       **({"subsampling": sampling} if sampling != -1 else {}))
+                with Image.open(plain) as c:
+                    self.assertEqual(b.tobytes(), c.tobytes(), name)
+            # Cleaned again in place (the overwrite mode run twice): left as it is, no more loss.
+            before = raw(dst)
+            self.assertFalse(self.mr.strip_file(dst, dst), name)
+            self.assertTrue(raw(dst) == before, name)
+
+    def test_jpeg_too_big_for_an_optimized_encode_is_still_cleaned(self):
+        # An optimized (or progressive) JPEG is encoded in one buffer of about 2 bytes per pixel:
+        # pure noise at quality 100 does not fit in it, and must still lose its metadata.
+        src = self.path("in", "noise.jpg")
+        noise(size=(256, 256)).save(src, quality=100, subsampling=0, exif=exif_bytes())
+        self.assertGreater(os.path.getsize(src), 2 * 256 * 256)
+        for dst in (self.path("out", "noise.jpg"), src):  # a copy, then in place
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            with Image.open(dst) as out:
+                self.assertEqual((out.format, out.size), ("JPEG", (256, 256)))
+        # A progressive one gets the standard coding too (Pillow cannot write a progressive source
+        # that big: the failure is forced); any other format's error is not retried.
+        prog, png = self.path("in", "prog.jpg"), self.path("in", "a.png")
+        gradient().save(prog, quality=90, progressive=True, exif=exif_bytes())
+        gradient().save(png, pnginfo=png_info(parameters=SECRET))
+        real, calls = self.mr._save_static, []
+
+        def save(img, tmp, out_format, save_kwargs):
+            calls.append(("optimize" in save_kwargs, "progressive" in save_kwargs))
+            if len(calls) == 1:
+                raise OSError("broken data stream when writing image file")
+            real(img, tmp, out_format, save_kwargs)
+
+        with mock.patch.object(self.mr, "_save_static", save):
+            self.mr.strip_file(prog, self.path("out", "prog.jpg"))
+            self.assertEqual(calls, [(True, True), (False, False)])
+            self.assertNoSecret(self.path("out", "prog.jpg"))
+            calls.clear()
+            with self.assertRaises(OSError):
+                self.mr.strip_file(png, self.path("out", "a.png"))
+            self.assertEqual(len(calls), 1)
+        self.assertFalse(os.path.exists(self.path("out", "a.png")))
+
     def test_gif_comment_removed_frames_kept(self):
         src = self.path("in", "a.gif")
         frames = [Image.new("P", (16, 16), i) for i in range(3)]
@@ -1302,6 +1370,20 @@ class AutoClean(Base):
             path = self.path("bare", name)
             with open(path, "wb") as fh:
                 fh.write(data)
+            self.assertFalse(bare(path), name)
+        # A progressive JPEG (several scans, tables between them), as strip_file writes one from a
+        # progressive source; a comment or an APP segment between two scans is not bare.
+        prog = self.path("bare", "prog.jpg")
+        img.save(prog, quality=85, progressive=True)
+        self.assertTrue(bare(prog))
+        data = raw(prog)
+        second = data.index(b"\xff\xda", data.index(b"\xff\xda") + 2)  # the second scan
+        for name, marker in (("prog-com.jpg", b"\xff\xfe"), ("prog-app1.jpg", b"\xff\xe1")):
+            path = self.path("bare", name)
+            with open(path, "wb") as fh:
+                fh.write(data[:second] + marker + struct.pack(">H", len(SECRET_B) + 2) + SECRET_B + data[second:])
+            with Image.open(path) as im:
+                im.load()  # still a valid JPEG
             self.assertFalse(bare(path), name)
 
     # ---- formats the extension cannot rewrite (AVIF, JXL, ...)
@@ -2727,6 +2809,96 @@ class UploadsAndButtons(Base):
         self.assertEqual(len(files.get("value")), 2)
         for dst in files.get("value"):
             self.assertNoSecret(dst)
+
+    def test_batch_process_names_the_uploads_it_cannot_clean(self):
+        # An upload it cannot clean (a phone's HEIC photo: Gradio 3 lets any file through, and
+        # so does a file dialog set to "All files") was left out without a word: "Images
+        # received: 1" for three files, in the all-good colour, and nothing in the console.
+        one = self.path("upload", "one.png")
+        gradient().save(one, pnginfo=png_info(parameters=SECRET))
+        heic, notes = self.path("upload", "phone.heic"), self.path("upload", "notes")
+        for path in (heic, notes):
+            with open(path, "wb") as fh:
+                fh.write(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00" + SECRET_B)
+        clean = os.path.join(self.root, "Metadata Removal", "one.png")
+        for shape in (str, lambda p: types.SimpleNamespace(name=p)):  # Gradio 4, Gradio 3
+            with contextlib.redirect_stdout(io.StringIO()) as console:
+                status, files = self.mr.clean_batch([shape(p) for p in (one, heic, notes)])
+            self.assertIn("Images received: 3 — cleaned: 1 — errors: 0 — not supported: 2.", status)
+            for name in ("phone.heic", "notes"):
+                self.assertIn(f"<li><code>{name}</code></li>", status)
+                self.assertIn(name, console.getvalue())
+            self.assertIn("#d97706", status)  # the warning colour, not the all-good one
+            self.assertNotIn("#3b82f6", status)
+            self.assertEqual(files.get("value"), [clean])
+            self.assertNoSecret(clean)
+        status, files = self.mr.clean_batch([heic])
+        self.assertIn("No images in a supported format.", status)
+        self.assertIn("<li><code>phone.heic</code></li>", status)
+        self.assertFalse(files.get("visible"))
+        weird = self.path("upload", "a&b.heic")  # a name is shown as text, not as HTML
+        shutil.copyfile(heic, weird)
+        status, _ = self.mr.clean_batch([one, weird])
+        self.assertIn("<code>a&amp;b.heic</code>", status)
+
+    def test_an_upload_whose_name_lost_its_extension_is_cleaned(self):
+        # Gradio cuts an uploaded file's name to 200 bytes from the end: a name holding a long
+        # prompt in Chinese or Russian arrives without its ".png", and was refused as an
+        # "Unsupported image format." (Batch Process left it out without a word).
+        cut = "00001-1234-" + "猫" * 63  # exactly 200 bytes, as Gradio hands it over
+        self.assertEqual(len(cut.encode("utf-8")), 200)
+        long_png = self.path("upload", "a", cut)
+        gradient().save(long_png, format="PNG", pnginfo=png_info(parameters=SECRET))
+        part = "00002-1234-" + "猫" * 62  # the cut left ".pn" of a JPEG's name
+        long_jpg = self.path("upload", "b", part + ".pn")
+        noise().save(long_jpg, format="JPEG", exif=exif_bytes())
+        out = os.path.join(self.root, "Metadata Removal")
+        status, preview, download = self.mr.clean_single(long_png)
+        self.assertNotIn("Unsupported", status)
+        self.assertEqual(download.get("value"), os.path.join(out, cut + ".png"))
+        self.assertNoSecret(download.get("value"))
+        with Image.open(download.get("value")) as im:
+            self.assertEqual(im.format, "PNG")
+        one = self.path("upload", "one.png")
+        gradient().save(one, pnginfo=png_info(parameters=SECRET))
+        for shape in (str, lambda p: types.SimpleNamespace(name=p)):  # Gradio 4, Gradio 3
+            status, files = self.mr.clean_batch([shape(p) for p in (one, long_png, long_jpg)])
+            self.assertIn("Images received: 3 — cleaned: 3 — errors: 0", status)
+            self.assertEqual(files.get("value"), [os.path.join(out, "one.png"), os.path.join(out, cut + ".png"),
+                                                  os.path.join(out, part + ".jpg")])
+            for dst in files.get("value"):
+                self.assertNoSecret(dst)
+        # A file without an extension that is not an image is still refused.
+        junk = self.path("upload", "c", cut)
+        with open(junk, "wb") as fh:
+            fh.write(b"not an image " + SECRET_B)
+        status, _, download = self.mr.clean_single(junk)
+        self.assertIn("Unsupported image format.", status)
+        self.assertFalse(download.get("visible"))
+        status, files = self.mr.clean_batch([junk])
+        self.assertIn("No images in a supported format.", status)
+        self.assertFalse(files.get("visible"))
+
+    def test_single_image_shows_no_broken_preview_of_a_tiff(self):
+        # Browsers other than Safari cannot show a TIFF: the "Cleaned image" preview of a
+        # cleaned scan.tif was a broken-image icon next to "Done".
+        out = os.path.join(self.root, "Metadata Removal")
+        tif = self.path("upload", "scan.tif")
+        gradient().save(tif, compression="tiff_lzw", description=SECRET)
+        disguised = self.path("upload", "scan.png")  # TIFF data under a .png name stays a TIFF
+        shutil.copyfile(tif, disguised)
+        for src in (tif, disguised):
+            status, preview, download = self.mr.clean_single(src)
+            dst = os.path.join(out, os.path.basename(src))
+            self.assertEqual((download.get("value"), download.get("visible")), (dst, True))
+            self.assertNoSecret(dst)
+            self.assertEqual((preview.get("value"), preview.get("visible")), (None, False), src)
+            self.assertIn("TIFF", status)
+        png = self.path("upload", "photo.png")
+        gradient().save(png, pnginfo=png_info(parameters=SECRET))
+        status, preview, download = self.mr.clean_single(png)
+        self.assertEqual((preview.get("value"), preview.get("visible")), (download.get("value"), True))
+        self.assertNotIn("TIFF", status)
 
     def test_pnginfo_button_uses_the_uploaded_name(self):
         img = gradient("RGBA")
