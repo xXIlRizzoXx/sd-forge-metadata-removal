@@ -120,9 +120,13 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > and overwrite). If a file with that name already exists in the dedicated folder, a
 > **numeric suffix** (`_1`, `_2`, …) is added so nothing is ever overwritten, also when
 > several operations run at the same time (e.g. an Image Browser click during a *Batch from
-> Directory* run). Cleaning the
-> same image again (*Batch from Directory*, the Image Browser button, *Single Image*, *Batch
-> Process*) does not add duplicates: an identical clean copy already there is kept as it is.
+> Directory* run). Cleaning the same image again does not add duplicates in the same place:
+> an identical clean copy already there (same name, same subfolder) is kept as it is. The
+> Image Browser button, *Single Image* and *Batch Process* save at the top of the dedicated
+> folder, while *Batch from Directory* saves under the image's path relative to the folder it
+> scans (with *Recreate the source subfolder structure*, on by default): one image cleaned
+> both ways, or by *Batch from Directory* from two different folders, gets a clean copy in
+> each place.
 > Only the *«save a clean copy in the same folder»* mode uses the textual suffix (default `_clean`).
 > The **PNG Info** button also saves with the uploaded image's name, always with the `.png`
 > extension (e.g. `photo.jpg` → `photo.png`; `cleaned.png` if the web UI does not provide the
@@ -247,7 +251,8 @@ be inserted automatically among the native tabs, so it must be set **once** (the
 saved across restarts):
 
 1. **Settings → UI Tab Order**
-2. add **`Metadata Removal`** right after **`Extras`**
+2. pick, in this order, **`txt2img`**, **`img2img`**, **`Extras`** and **`Metadata Removal`**
+   (the tabs in the list come first, in its order, and all the others follow)
 3. **Apply settings** → **Reload UI**
 
 Result: `txt2img · img2img · Extras · Metadata Removal · PNG Info · …`

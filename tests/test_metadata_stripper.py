@@ -3655,6 +3655,33 @@ class PublicTexts(Base):
                 if placement.search(block):
                     self.assertTrue(manual.search(block), f"{name}: {' '.join(block.split())[:100]}")
 
+    def test_tab_position_steps_give_the_order_they_promise(self):
+        # Step 2 said to add Metadata Removal "right after Extras", but UI Tab Order is empty on
+        # a new install. Both hosts put the tabs in that list first, in its order, and every
+        # other tab after them in its own order (modules/ui.py: sorted(interfaces,
+        # key=lambda x: tab_order.get(x[1], 9999))): added alone, the tab became the first one.
+        title = self.mr.on_ui_tabs()[0][1]
+        native = ["txt2img", "img2img", "Extras", "PNG Info", "Checkpoint Merger",
+                  "Train", title, "Settings", "Extensions"]  # "Train": AUTOMATIC1111 only
+        readme = repo_text("README.md")
+        section = readme[readme.index("## Tab position"):]
+        section = section[:section.index("\n## ")]
+        steps = "\n".join(line for line in section.splitlines() if re.match(r"\d+\. ", line))
+        result = re.search(r"Result: `([^`]*)`", section).group(1)
+        promised = [t.strip() for t in result.split("·") if t.strip() != "…"]
+        self.assertEqual(promised[3:5], [title, "PNG Info"])
+        source = repo_text("scripts", "metadata_stripper.py")
+        comment = source[source.index("# Tab positioning"):]
+        comment = comment[comment.index("UI Tab Order ->"):comment.index("# ----")]
+        for name, picked in (("README Tab position steps", re.findall(r"`([^`]+)`", steps)),
+                             ("module comment", re.findall(r'"([^"]+)"', comment))):
+            order = {k: i for i, k in enumerate(picked)}
+            tabs = sorted(native, key=lambda t: order.get(t, 9999))
+            self.assertEqual(tabs[:len(promised)], promised, f"{name}: {picked}")
+        notes = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))]
+        self.assertTrue(any("Tab position" in b and "txt2img, img2img, Extras and Metadata Removal, in this order"
+                            in b for b in notes))
+
     def test_auto_clean_docs_name_what_keeps_the_prompt(self):
         # The docs said every generated image is saved without metadata. The gallery's Save
         # and Zip buttons make new copies later: clean only for the generations the extension
@@ -3844,6 +3871,38 @@ class PublicTexts(Base):
                     found += 1
                     self.assertTrue("8-bit" in block and "AUTOMATIC1111" in block, f"{name}: {block[:100]}")
         self.assertGreaterEqual(found, 5)
+
+    def test_reuse_docs_say_the_identical_copy_is_kept_at_the_same_place(self):
+        # The README said that cleaning the same image again with Batch from Directory, the Image
+        # Browser button, Single Image or Batch Process adds no duplicate. An identical copy is
+        # kept only at the same place: Batch from Directory (with the subfolder structure, the
+        # default) saves under the image's path relative to the folder it scans, the other tools
+        # at the top of the dedicated folder, so one image cleaned both ways has two clean copies.
+        src = self.path("outputs", "txt2img-images", "2026-09-23", "x.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        out = os.path.join(self.root, "Metadata Removal")
+        self.mr.clean_directory(self.root, True)
+        self.mr.ib_delete_metadata(src)
+        _, status = self.mr.ib_delete_metadata(src)
+        self.assertEqual(files_in(out), ["txt2img-images/2026-09-23/x.png", "x.png"])  # no x_1.png
+        self.assertIn("Identical clean copy already", status)
+        nested, flat = (os.path.join(out, *n.split("/")) for n in files_in(out))
+        self.assertEqual(raw(nested), raw(flat))
+        self.assertNoSecret(flat)
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        found = []
+        for name, text in texts:
+            for block in text_blocks(text):
+                block = " ".join(re.sub(r"(?m)^\s*>", "", block).split())  # README note: "> " lines
+                if "same image again" in block:
+                    found.append(name)
+                    self.assertIn("same place", block, f"{name}: {block[:100]}")
+                    if name == "README.md":
+                        self.assertIn("top of the dedicated folder", block)
+                        self.assertIn("relative to the folder", block)
+        self.assertEqual(found, ["README.md", "CHANGELOG.md (unreleased)", "module docstring"])
 
 
 if __name__ == "__main__":

@@ -61,9 +61,11 @@ Image Browser button) a single setting in Settings → Metadata Removal chooses 
 three modes (an unknown value counts as the default):
   - "Save to the «Metadata Removal» folder (in the images root)" (default): a dedicated
     folder next to txt2img-images, extras-images, ...; the originals stay intact.
-    Cleaning the same image again keeps the identical copy already there instead of
-    adding a duplicate, and two operations running at the same time never take the same
-    name.
+    Cleaning the same image again into the same place keeps the identical copy already
+    there instead of adding a duplicate (Batch from Directory saves under the image's path
+    relative to the folder it scans when the subfolder structure is kept, the other tools
+    at the top of the folder: one image cleaned both ways gets a copy in each place), and
+    two operations running at the same time never take the same name.
   - "Save a clean copy in the same folder": the copy has a suffix in its name. Images
     whose name ends with the suffix are treated as clean copies (the summary counts them
     and names any that still holds metadata a new cleaning would remove, without its
@@ -2588,7 +2590,8 @@ def on_ui_settings():
 # tab CANNOT be reliably inserted automatically among the native tabs: at extension
 # startup the tab is not yet a valid "choice" and would be dropped. To position it,
 # just set it ONCE (it stays saved):
-#   Settings -> UI Tab Order -> add "Metadata Removal" after "Extras"
+#   Settings -> UI Tab Order -> pick "txt2img", "img2img", "Extras", "Metadata Removal"
+#   in this order (listed tabs come first, the others after them)
 #   -> Apply settings -> Reload UI
 # ---------------------------------------------------------------------------
 

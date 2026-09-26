@@ -89,10 +89,11 @@ versioning follows [SemVer](https://semver.org/).
 - **Batch from Directory** on a folder that contains the dedicated folder (e.g. the images
   root) skips it also when the path is typed another way (a lowercase drive letter, through
   a junction or a symlink): every run cleaned the earlier copies again, doubling them.
-- Cleaning the **same image again** into the dedicated folder (re-running *Batch from
-  Directory*, the Image Browser button, *Single Image*, *Batch Process*) keeps the identical
-  clean copy already there instead of adding a `_1`, `_2`, … duplicate on every run. A
-  different file with the same name still gets a numeric suffix and is never replaced.
+- Cleaning the **same image again** into the same place of the dedicated folder (re-running
+  *Batch from Directory* on the same folder, the Image Browser button, *Single Image*, *Batch
+  Process*) keeps the identical clean copy already there instead of adding a `_1`, `_2`, …
+  duplicate on every run. A different file with the same name still gets a numeric suffix and
+  is never replaced.
 - **Batch from Directory** lists the images in a format it cannot clean (AVIF and JXL, which
   Forge Neo can save with the prompt inside, and HEIF) with a warning: they were skipped
   without a word and the summary looked complete.
@@ -324,6 +325,10 @@ versioning follows [SemVer](https://semver.org/).
   top tab now say that a prompt hidden **inside the pixels** (a *stealth* infotext) is kept
   and reported, not removed. Like the 1.0.0 notes, they promised that nothing the *PNG Info*
   tab can read is left, while a web UI whose *PNG Info* reads such a prompt still shows it.
+- Documentation: the *Tab position* steps in the README now say to pick, in *Settings → UI
+  Tab Order*, txt2img, img2img, Extras and Metadata Removal, in this order. They said to add
+  Metadata Removal right after Extras, but that list is empty on a new install, and a tab
+  added to it alone became the first tab, before txt2img.
 
 ## [1.0.0] — 2026-06-25
 
