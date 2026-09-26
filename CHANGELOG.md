@@ -39,8 +39,9 @@ versioning follows [SemVer](https://semver.org/).
 - On a console that is not UTF-8 (e.g. the web UI output redirected to a file on
   Windows), *Single Image* and *Batch Process* no longer fail, and *PNG Info*, the Image
   Browser button and automatic cleaning no longer report false errors.
-- **Multi-page TIFF** files keep every page with its own mode (e.g. 16-bit grayscale):
-  only the first page was kept, converted to RGBA, and 16-bit pages turned white.
+- **Multi-page TIFF** files keep every page with its own mode (e.g. 16-bit grayscale), each
+  page upright also when its EXIF orientation turns it sideways (e.g. a rotated scan): only
+  the first page was kept, converted to RGBA, and 16-bit pages turned white.
 - **Photos with an EXIF orientation** (e.g. from a phone, also JPEGs with a second MPF
   image) stay upright: the orientation tag is removed with the rest of the metadata, so
   it is now applied to the pixels (the cleaned image displayed sideways or upside down). A
@@ -142,11 +143,12 @@ versioning follows [SemVer](https://semver.org/).
 - The **temporary file** left behind when the web UI is closed while an image is being written
   is now named `.metadata-removal-….tmp`: it was an anonymous `tmpXXXXXXXX.png` that the Image
   Browser listed and that every later *Batch from Directory* run reported as an error.
-- **Batch from Directory** names each image that could not be cleaned with its subfolder, and
-  the console lists every one of them: the console gave only the count and the summary named
-  the first 20 by file name alone (the same name repeats in every date folder), so the others,
-  which keep their prompt in overwrite mode, could not be found. *Batch Process* failures are
-  logged too.
+- **Batch from Directory** names with its subfolder each image that could not be cleaned or
+  that still holds metadata, and each file of its other warnings (the `.txt` files with the
+  prompt, the images in a format it cannot clean, the copies that still hold metadata), and
+  the console lists every one of them: the summary named the first 20 by file name alone (the
+  same name repeats in every date folder) and the console gave at most a count, so the files
+  that keep their prompt could not be found. *Batch Process* failures are logged too.
 - The Image Browser **Delete metadata** button no longer empties the *Generation Info* box when
   the selected file was not rewritten (dedicated-folder or copy mode, an error, an unsupported
   image): a JPEG, WEBP or GIF original that still held its prompt looked clean, and the box is
@@ -274,6 +276,24 @@ versioning follows [SemVer](https://semver.org/).
   refuses an empty save, like every other save: it wrote straight to the final name, so a web
   UI closed (or a disk that filled up) during the save left a broken `<name>.png` in the
   dedicated folder that looked like a clean copy, and an empty save was reported as done.
+- A **16-bit colour TIFF** (e.g. a photo exported from a raw converter) is left as it is and
+  listed as an error: it was rewritten with 8 bits per sample (only the high byte of each)
+  and reported as cleaned, so in overwrite mode the 16-bit original was lost. 16-bit
+  grayscale TIFF pages still keep their depth.
+- An **uncompressed TIFF** (grayscale, RGBA or 16-bit grayscale) that its EXIF orientation
+  turns sideways keeps its picture on Forge Neo: a single-page one was rewritten with
+  scrambled pixels (the Pillow version of Forge Neo misreads such a file when it maps it into
+  memory, which the extension no longer lets it do).
+- **Copy mode**: the Image Browser **Delete metadata** button on a clean copy (the Image
+  Browser lists it next to its original) says it is already a clean copy: it wrote
+  `a_clean_clean.png`, then `a_clean_clean_clean.png`, one more file on every click.
+- A **dedicated folder name** that is not text in the settings (e.g. a number in
+  `config.json` edited by hand, or set through the API) now counts as `Metadata Removal`:
+  every upload, the PNG Info button and every *Batch from Directory* run, in any save mode,
+  failed.
+- **Single Image** and **Batch Process** on Forge Neo (Gradio 4) accept dropped images with
+  an upper-case extension (e.g. a camera or phone photo `IMG_1234.JPG`, `Logo.PNG`): they
+  were refused as "Invalid file type" (choosing them with a click worked).
 
 ## [1.0.0] — 2026-06-25
 

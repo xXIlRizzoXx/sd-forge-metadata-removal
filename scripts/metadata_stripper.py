@@ -33,8 +33,9 @@ What it adds:
          subfolders: also those reached through a junction or a symlink, each
          folder once). Images in a format it cannot clean (AVIF, JXL, HEIF), videos
          (cleaned by auto-clean only) and folders it cannot read are listed in the
-         summary, images that failed with their subfolder (all of them in the
-         console). Disabled when the web UI is launched with --hide-ui-dir-config.
+         summary; every file the summary names (e.g. an image that failed or still
+         holds metadata) is named with its subfolder (all of them in the console).
+         Disabled when the web UI is launched with --hide-ui-dir-config.
      The tab works with Gradio 3 (AUTOMATIC1111) and Gradio 4 (Forge Neo); on AUTOMATIC1111
      launched with --no-gradio-queue it has no progress bar.
 
@@ -60,7 +61,7 @@ three modes (an unknown value counts as the default):
   - "Save a clean copy in the same folder": the copy has a suffix in its name. Images
     whose name ends with the suffix are treated as clean copies (the summary counts them
     and names any that still holds metadata a new cleaning would remove, without its
-    original next to it).
+    original next to it; the Image Browser button makes no copy of a clean copy).
   - "Overwrite the original image": a <name>.txt next to an image that still holds the
     prompt (the web UI's "save_txt" file) is reported, never deleted; the image keeps
     its modification date (and on Windows its Hidden flag), a file symlink has the image
@@ -86,16 +87,18 @@ What is kept:
   - The alpha (transparency) channel, when present, also as a PNG colour key or
     in a 32-bit BMP.
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
-    is lossless; JPEG keeps its own quality settings (quantization tables,
-    subsampling); lossy WebP is re-encoded at quality 95 (a JPEG or WebP that already
-    holds nothing but the image is not encoded again when it is cleaned in place, by the
-    overwrite mode or by auto-clean, so cleaning it again adds no loss); GIF animations
-    without transparency keep their colours (GIFs with transparency may shift slightly).
+    is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, is
+    reported as an error and left as it is); JPEG keeps its own quality settings
+    (quantization tables, subsampling); lossy WebP is re-encoded at quality 95 (a JPEG
+    or WebP that already holds nothing but the image is not encoded again when it is
+    cleaned in place, by the overwrite mode or by auto-clean, so cleaning it again adds
+    no loss); GIF animations without transparency keep their colours (GIFs with
+    transparency may shift slightly).
   - The orientation of photos: the EXIF Orientation is removed with the rest, so
     it is applied to the pixels (not in a 16-bit colour PNG, kept bit for bit: it
     displays as it is stored).
   - Every frame of an animation (with its timings and loop) and every page of a
-    multi-page TIFF (the PNG Info button: the first frame, see 4).
+    multi-page TIFF, each page upright (the PNG Info button: the first frame, see 4).
   - The real format of a file whose name says otherwise (e.g. a PNG named .jpg; one in a
     format not written here, e.g. an AVIF or ICO named .jpg, follows its name, or becomes a
     PNG where that would lose its transparency or frames), and on Linux/macOS the
@@ -157,6 +160,8 @@ def _log(msg: str) -> None:
 # ---------------------------------------------------------------------------
 SUPPORTED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".gif"}
 _IMG_TYPES = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".gif"]
+# The upload boxes of Gradio 4 check a dropped file's extension letter case included (IMG_1234.JPG).
+_IMG_TYPES += [e.upper() for e in _IMG_TYPES]
 # Image formats the web UI can save (Forge Neo: AVIF, JXL, HEIF, with the prompt in the EXIF of
 # AVIF/JXL) that are not rewritten here: Batch from Directory lists them in its summary.
 _UNCLEANABLE_EXTS = {".avif", ".jxl", ".heif", ".heic"}
@@ -226,6 +231,22 @@ def _build_clean_static(src: Image.Image) -> Image.Image:
     return clean
 
 
+_TIFF_DEEP_ERROR = ("16-bit colour TIFF (more than 8 bits per sample): it cannot be rewritten here "
+                    "without losing its bit depth, so it is left as it is")
+
+
+def _tiff_depth_lost(im: Image.Image) -> bool:
+    """True for a TIFF page stored with more than 8 bits per sample that Pillow reads with 8
+    (16-bit RGB, RGBA, CMYK): rewritten, it would keep only the high byte of each sample. Pillow
+    keeps the depth of grayscale pages only (modes I;16, I, F)."""
+    try:
+        bits = im.tag_v2.get(258) or (1,)  # BitsPerSample of the current page
+        bits = bits if isinstance(bits, tuple) else (bits,)
+        return max(bits) > 8 and im.mode not in ("I", "F") and not im.mode.startswith("I;16")
+    except Exception:
+        return False
+
+
 def _clean_frames(im: Image.Image, keep_mode: bool = False):
     """Extract ALL frames of an animated image, cleaned of metadata.
 
@@ -246,6 +267,11 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False):
         if budget < 0:
             raise ValueError("Animated image exceeds the total-pixel safety budget.")
         if keep_mode:
+            if _tiff_depth_lost(im):
+                raise ValueError(_TIFF_DEEP_ERROR)
+            # Pillow 9.5 turns a page by its EXIF Orientation only when it decodes it, which
+            # changes its size: decoded first, the page and its copy have the same size.
+            im.load()
             frames.append(_build_clean_static(im))
             durations.append(0)
             continue
@@ -609,13 +635,24 @@ def _keep_file_dates(tmp: str, st) -> None:
             pass
 
 
+def _open_unmapped(fh, path: str) -> Image.Image:
+    """Image.open of an open file object, never by name: Pillow then does not memory-map the file
+    (see strip_file; Pillow 12 also decodes a mapped TIFF page turned by an EXIF Orientation of
+    5-8 into scrambled pixels). A file it cannot read is named by its path, as by name."""
+    try:
+        return Image.open(fh)
+    except Image.UnidentifiedImageError:
+        raise Image.UnidentifiedImageError(f"cannot identify image file {path!r}") from None
+
+
 def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     """Read src_path, remove every metadata field and write to dst_path.
 
     Writes to a temporary file first and then replaces it, so an interruption
     never leaves a corrupted file in place of the original.
     Animated images (GIF/WEBP/APNG) keep all frames, timings and the loop;
-    for PNG the rewrite is lossless. A multi-page TIFF keeps every page. The file keeps
+    for PNG the rewrite is lossless. A multi-page TIFF keeps every page; a 16-bit colour TIFF
+    raises ValueError (Pillow reads it with 8 bits per sample). The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
     not written here see `kind` below). A file rewritten in place keeps its dates. ext: the
     extension dst_path stands for, when it is a temporary name (default: its own).
@@ -631,7 +668,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     if in_place and _bare_jpeg_or_webp(src_path):
         return False
     text_free = _png_without_huge_text(src_path)  # None for almost every file
-    with Image.open(src_path if text_free is None else io.BytesIO(text_free)) as im:
+    source = open(src_path, "rb") if text_free is None else io.BytesIO(text_free)
+    with source, _open_unmapped(source, src_path) as im:
         _check_bomb(im.size)  # refuse oversized images (anti decompression-bomb)
         if im.format not in _FORMAT_EXT and ext not in SUPPORTED_EXTS:
             # Only through a file symlink (overwrite mode) to e.g. an AVIF, HEIC or TGA file: it
@@ -662,6 +700,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             hidden_default = bool(im.info.get("default_image"))
             frames, durations = _clean_frames(im, keep_mode=kind in (".tiff", ".tif"))
         else:
+            if src_format == "TIFF" and _tiff_depth_lost(im):
+                raise ValueError(_TIFF_DEEP_ERROR)
             clean = _build_clean_static(im)
             key = clean.info.get("transparency")
             depth = _png_grey_depth(src_path) if src_format == "PNG" and isinstance(key, int) else 0
@@ -673,9 +713,10 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             turn = _orientation_turn(im)
             if turn is not None:
                 clean = clean.transpose(turn)
-    # Pillow memory-maps uncompressed sources (8-bit BMP, raw TIFF) and the with-block closes
-    # only the file: on Windows the mapping would block the in-place os.replace below. The
-    # frames and the clean image are copies. (Not inside the block: Pillow 9.5 then fails.)
+    # Pillow memory-maps uncompressed sources (8-bit BMP, raw TIFF) opened by name, and a mapping
+    # would block the in-place os.replace below on Windows: read through a file object, nothing
+    # is mapped, and close() releases the source at once. The frames and the clean image are
+    # copies. (Not inside the block: Pillow 9.5 then fails.)
     im.close()
 
     if kind in (".jpg", ".jpeg"):
@@ -994,7 +1035,11 @@ def _extension_dir():
     character such as «:» or «?», a device name such as «NUL») falls back to the
     default too, and trailing dots and spaces are dropped as Windows does.
     """
-    raw = (getattr(shared.opts, "mr_folder_name", TAB_TITLE) or TAB_TITLE).strip() or TAB_TITLE
+    raw = getattr(shared.opts, "mr_folder_name", TAB_TITLE)
+    if not isinstance(raw, str):
+        # The web UI keeps any stored value (a hand-edited config.json, the API): not a name.
+        raw = TAB_TITLE
+    raw = raw.strip() or TAB_TITLE
     name = os.path.basename(raw.replace("\\", "/").rstrip("/")).strip()
     if os.name == "nt":
         name = name.rstrip(" .")
@@ -1829,15 +1874,20 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
             "clean copies are saved: its images are not cleaned again (that would only add more copies). "
             "To clean the images of this folder in place, choose «Overwrite the original image» in "
             "Settings → Metadata Removal.", "warn")
+    # The summary names the first 20 files of each list with their subfolder; the console, every one.
     if skipped:
         _log(f"Batch from Directory: {len(skipped)} file(s) in a format that cannot be cleaned here "
              "(AVIF/JXL/HEIF/video), left as they are")
+        for p in skipped:
+            _log(f"Batch from Directory: not cleaned (format not supported here): {p}")
     # Names ending with the copy suffix are the clean copies of earlier runs. One without its
     # original next to it that still holds metadata a new cleaning would remove is not: it is
     # named in the summary (and not cleaned, so that a re-run never copies the copies).
     dirty = [c for c in copies if not os.path.isfile(_copy_original(c, suffix)) and _removable_metadata(c)]
     if dirty:
         _log(f"Batch from Directory: {len(dirty)} image(s) named like clean copies still hold metadata, left as they are")
+        for p in dirty:
+            _log(f"Batch from Directory: named like a clean copy, still holds metadata, left as it is: {p}")
     if not files:
         if copies:
             head = (f"No images to clean here: {len(copies)} image(s) have a name ending with the copy suffix "
@@ -1848,7 +1898,7 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                     and _in_folder(skip_c, input_c, _dir_id(input_dir))):
                 head += (f" The dedicated folder <code>{html.escape(skip_dir)}</code> inside it is skipped: "
                          "it holds the clean copies.")
-        return _msg(head + _copies_block(dirty, suffix) + _skipped_block(skipped)
+        return _msg(head + _copies_block(dirty, suffix, input_dir) + _skipped_block(skipped, input_dir)
                     + _unreadable_block(unreadable, input_dir), "warn")
 
     # In dedicated-folder mode, if requested, recreate the source subfolder structure
@@ -1893,9 +1943,11 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                 txt = _params_txt(src) if mode == MODE_OVERWRITE else None
                 if txt:
                     sidecars.append(txt)
+                    _log(f"Batch from Directory: this .txt file still holds the prompt (left untouched): {txt}")
             ok += 1
             if _residual_metadata(dst):
                 residual.append(dst)
+                _log(f"Batch from Directory: metadata still detected on {dst}")
         except Exception as e:  # noqa: BLE001
             # Named with its folder (the same name repeats in every date folder); the console
             # lists every failed file, the summary the first 20.
@@ -1985,22 +2037,42 @@ def _errors_block(errors):
     return f"<p>⚠️ Errors ({len(errors)}):</p><ul>{rows}{extra}</ul>"
 
 
-def _residual_block(residual):
+def _shown(path, top=None):
+    """A file as a report names it: its name alone or, for Batch from Directory (top: the input
+    folder), its path inside top (the same name repeats in every date folder); the full path
+    when it lies outside top."""
+    if not top:
+        return os.path.basename(path)
+    try:
+        rel = os.path.relpath(path, top)
+    except ValueError:  # another drive
+        return path
+    return path if rel.startswith(os.pardir) else rel
+
+
+def _more(items, top=None):
+    """The last line of a list cut at 20 files (Batch from Directory logs every one of them)."""
+    if len(items) <= 20:
+        return ""
+    return f"<li>… and {len(items) - 20} more{' (all listed in the console)' if top else ''}</li>"
+
+
+def _residual_block(residual, top=None):
     if not residual:
         return ""
-    rows = "".join(f"<li><code>{html.escape(os.path.basename(p))}</code></li>" for p in residual[:20])
-    extra = f"<li>… and {len(residual) - 20} more</li>" if len(residual) > 20 else ""
+    rows = "".join(f"<li><code>{html.escape(_shown(p, top))}</code></li>" for p in residual[:20])
+    extra = _more(residual, top)
     return (
         f"<p>❗ Warning: metadata still detected on these files "
         f"({len(residual)}):</p><ul>{rows}{extra}</ul>"
     )
 
 
-def _skipped_block(skipped):
+def _skipped_block(skipped, top=None):
     if not skipped:
         return ""
-    rows = "".join(f"<li><code>{html.escape(os.path.basename(p))}</code></li>" for p in skipped[:20])
-    extra = f"<li>… and {len(skipped) - 20} more</li>" if len(skipped) > 20 else ""
+    rows = "".join(f"<li><code>{html.escape(_shown(p, top))}</code></li>" for p in skipped[:20])
+    extra = _more(skipped, top)
     return (
         f"<p>❗ Not cleaned, format not supported here (AVIF, JXL, HEIF; a video is cleaned only by "
         f"automatic cleaning): any metadata in these files is still there ({len(skipped)}):</p>"
@@ -2008,11 +2080,11 @@ def _skipped_block(skipped):
     )
 
 
-def _copies_block(dirty, suffix):
+def _copies_block(dirty, suffix, top=None):
     if not dirty:
         return ""
-    rows = "".join(f"<li><code>{html.escape(os.path.basename(p))}</code></li>" for p in dirty[:20])
-    extra = f"<li>… and {len(dirty) - 20} more</li>" if len(dirty) > 20 else ""
+    rows = "".join(f"<li><code>{html.escape(_shown(p, top))}</code></li>" for p in dirty[:20])
+    extra = _more(dirty, top)
     return (
         f"<p>❗ Not cleaned: named like clean copies (suffix <code>{html.escape(suffix)}</code>), but "
         f"metadata was detected and their original is not next to them; rename them to clean them "
@@ -2020,11 +2092,11 @@ def _copies_block(dirty, suffix):
     )
 
 
-def _sidecar_block(sidecars):
+def _sidecar_block(sidecars, top=None):
     if not sidecars:
         return ""
-    rows = "".join(f"<li><code>{html.escape(os.path.basename(p))}</code></li>" for p in sidecars[:20])
-    extra = f"<li>… and {len(sidecars) - 20} more</li>" if len(sidecars) > 20 else ""
+    rows = "".join(f"<li><code>{html.escape(_shown(p, top))}</code></li>" for p in sidecars[:20])
+    extra = _more(sidecars, top)
     return (
         f"<p>❗ These .txt files next to the cleaned images still contain the prompt and the "
         f"parameters (e.g. written by the web UI's «save_txt» option); they were left untouched "
@@ -2048,16 +2120,8 @@ def _hardlink_block(linked):
 def _unreadable_block(unreadable, top):
     if not unreadable:
         return ""
-
-    def shown(path):  # relative to the input folder when it lies inside it
-        try:
-            rel = os.path.relpath(path, top)
-        except ValueError:
-            return path
-        return path if rel.startswith(os.pardir) else rel
-
     rows = "".join(
-        f"<li><code>{html.escape(shown(p))}</code> — {html.escape(why)}</li>" for p, why in unreadable[:20]
+        f"<li><code>{html.escape(_shown(p, top))}</code> — {html.escape(why)}</li>" for p, why in unreadable[:20]
     )
     extra = f"<li>… and {len(unreadable) - 20} more</li>" if len(unreadable) > 20 else ""
     return (
@@ -2097,9 +2161,10 @@ def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(),
                  f"{copies}.")
     kind = "err" if errors else ("warn" if residual or skipped or unreadable or sidecars or dirty or linked
                                  else "info")
-    return _msg(head + _residual_block(residual) + _sidecar_block(list(sidecars)) + _hardlink_block(list(linked))
-                + _copies_block(list(dirty), suffix) + _skipped_block(list(skipped))
-                + _unreadable_block(list(unreadable), top) + _errors_block(errors), kind)
+    return _msg(head + _residual_block(residual, top) + _sidecar_block(list(sidecars), top)
+                + _hardlink_block(list(linked)) + _copies_block(list(dirty), suffix, top)
+                + _skipped_block(list(skipped), top) + _unreadable_block(list(unreadable), top)
+                + _errors_block(errors), kind)
 
 
 # ---------------------------------------------------------------------------
@@ -2127,8 +2192,9 @@ def on_ui_tabs():
         gr.HTML(
             "<p style='opacity:.75;margin:.4em 0 1em'>Removes everything readable by "
             "«PNG Info» (prompt, parameters, EXIF, XMP, …) from your images. "
-            "PNG, lossless WEBP and TIFF are rewritten losslessly; JPEG keeps its original "
-            "quality; lossy WEBP is re-encoded at high quality (95).</p>"
+            "PNG, lossless WEBP and TIFF are rewritten losslessly (a 16-bit colour TIFF is left "
+            "as it is and listed as an error); JPEG keeps its original quality; lossy WEBP is "
+            "re-encoded at high quality (95).</p>"
         )
         with gr.Tabs(elem_id="metadata_removal_tabs"):
 
@@ -2224,6 +2290,17 @@ def ib_delete_metadata(img_file_name):
                                      f"<code>{html.escape(os.path.basename(path))}</code> was NOT cleaned, "
                                      "any metadata in it is still there.", "warn")
         mode, suffix = _output_settings()
+        name = os.path.basename(path)
+        if (mode == MODE_COPY and os.path.splitext(name)[0].endswith(suffix)
+                and not _removable_metadata(path)):
+            # A clean copy (the Image Browser lists it next to its original): copying it again
+            # would only add a_clean_clean.png. As Batch from Directory, it is left as it is; one
+            # that still holds metadata a cleaning removes gets a clean copy below.
+            _log(f"Image Browser: {name} is already a clean copy, no new copy made")
+            residual = [path] if _residual_metadata(path) else []
+            return gr.update(), _msg(f"<code>{html.escape(name)}</code> is already a clean copy (its name ends "
+                                     f"with the copy suffix <code>{html.escape(suffix)}</code>): no new copy "
+                                     "was made." + _residual_block(residual), "warn" if residual else "info")
         reused, linked = False, []
         if mode == MODE_FOLDER:
             # original name (+ suffix on collision; an identical earlier copy is reused)

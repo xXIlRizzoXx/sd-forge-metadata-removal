@@ -113,6 +113,39 @@ def bmp_v4(img):
     return b"BM" + struct.pack("<IHHI", offset + len(pixels), 0, 0, offset) + header + pixels
 
 
+def tiff_rgb(samples, bits=(16,), size=(4, 2), description=SECRET):
+    """A TIFF whose pages (one per entry of bits) store that many bits per sample: RGB, or
+    RGBA with samples=4; uncompressed, little-endian, one strip per page. Pillow cannot write
+    16-bit colour TIFF (it reads it as 8 bits per sample)."""
+    w, h = size
+    data = bytearray(b"II*\x00" + struct.pack("<I", 8))
+    desc = description.encode() + b"\x00"
+    for page, depth in enumerate(bits):
+        count = w * h * samples
+        pixels = struct.pack(f"<{count}{'H' if depth == 16 else 'B'}",
+                             *[(i * 4099 + page * 257) % (1 << depth) for i in range(count)])
+        tags = [(256, 3, 1, w), (257, 3, 1, h), (258, 3, samples, None), (259, 3, 1, 1), (262, 3, 1, 2),
+                (270, 2, len(desc), None), (273, 4, 1, None), (277, 3, 1, samples), (278, 3, 1, h),
+                (279, 4, 1, len(pixels)), (284, 3, 1, 1)] + ([(338, 3, 1, 2)] if samples == 4 else [])
+        bits_at = len(data) + 2 + 12 * len(tags) + 4
+        desc_at = bits_at + 2 * samples
+        pixels_at = desc_at + len(desc) + len(desc) % 2
+        end = pixels_at + len(pixels) + len(pixels) % 2
+        places = {258: bits_at, 270: desc_at, 273: pixels_at}  # values that do not fit in the entry
+        data += struct.pack("<H", len(tags))
+        for tag, kind, count, value in tags:
+            if tag in places:
+                data += struct.pack("<HHII", tag, kind, count, places[tag])
+            elif kind == 3:
+                data += struct.pack("<HHIHH", tag, kind, count, value, 0)
+            else:
+                data += struct.pack("<HHII", tag, kind, count, value)
+        data += struct.pack("<I", end if page < len(bits) - 1 else 0)  # the next page
+        data += struct.pack(f"<{samples}H", *[depth] * samples) + desc + bytes(len(desc) % 2)
+        data += pixels + bytes(len(pixels) % 2)
+    return bytes(data)
+
+
 def mean_diff(a, b):
     """Mean absolute difference per sample of two RGB images of the same size."""
     return sum(ImageStat.Stat(ImageChops.difference(a.convert("RGB"), b.convert("RGB"))).mean) / 3
@@ -529,6 +562,68 @@ class CoreCleaning(Base):
                 for i, page in enumerate(before):
                     out.seek(i)
                     self.assertEqual((out.mode, out.size, out.tobytes()), page, f"{dst} page {i}")
+
+    def test_16bit_colour_tiff_is_left_as_it_is(self):
+        # Pillow reads a TIFF with 16 bits per colour sample (RGB, RGBA) as 8 bits per sample: it
+        # was written back with the high byte of each sample only (0/257/1000 -> 0/1/3) and
+        # reported as cleaned; in overwrite mode the 16-bit original was gone. It is refused.
+        cases = {"rgb.tif": tiff_rgb(3), "rgba.tif": tiff_rgb(4), "pages.tif": tiff_rgb(3, bits=(8, 16))}
+        folder = os.path.dirname(self.path("deep", "rgb.tif"))
+        out = os.path.dirname(self.path("out", "rgb.tif"))
+        for name, data in cases.items():
+            src = os.path.join(folder, name)
+            with open(src, "wb") as fh:
+                fh.write(data)
+            with Image.open(src) as im:  # what Pillow makes of it (last page)
+                im.seek(im.n_frames - 1)
+                self.assertEqual((im.mode, max(im.tag_v2[258])), ("RGBA" if name == "rgba.tif" else "RGB", 16))
+            for dst in (os.path.join(out, name), src):  # a copy, then in place
+                with self.subTest(name=name, dst=dst):
+                    with self.assertRaises(ValueError):
+                        self.mr.strip_file(src, dst)
+                    self.assertTrue(raw(src) == data)
+        self.assertEqual(os.listdir(out), [])
+        self.assertEqual(sorted(os.listdir(folder)), sorted(cases))  # no temporary file left
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("cleaned: 0 — errors: 3", report)
+        self.assertIn("16-bit colour TIFF", report)
+        self.assertTrue({n: raw(os.path.join(folder, n)) for n in cases} == cases)
+        # 16-bit grey (see test_multipage_tiff_keeps_every_page) and every other TIFF are cleaned.
+        for mode in ("1", "L", "LA", "RGB", "RGBA", "CMYK", "I;16", "I", "F"):
+            src = self.path("modes", f"{mode.replace(';', '')}.tif")
+            bands = len(Image.new(mode, (1, 1)).getbands())
+            Image.new(mode, (6, 4), 100 if bands == 1 else (100,) * bands).save(src, description=SECRET)
+            before = pages(src)
+            self.mr.strip_file(src, src)
+            self.assertNoSecret(src)
+            self.assertEqual(pages(src), before, mode)
+
+    def test_multipage_tiff_pages_are_turned_by_their_orientation(self):
+        # AUTOMATIC1111 (Pillow 9.5) turns a TIFF page by its EXIF Orientation only when it decodes
+        # it, which changes its size: every multi-page TIFF with Orientation 5-8 failed with "images
+        # do not match". Forge Neo (Pillow 12.3) decoded an uncompressed grey page with such an
+        # orientation into scrambled pixels when it read the file memory-mapped.
+        t = getattr(Image, "Transpose", Image)
+        for mode, compression in (("RGB", "tiff_lzw"), ("L", "raw")):
+            for count in (2, 1):
+                upright = [gradient(size=(8, 12)).convert(mode), noise(size=(8, 12)).convert(mode)][:count]
+                stored = [p.transpose(t.ROTATE_90) for p in upright]  # Orientation 6 turns them back
+                src = self.path("in", f"scan-{mode}-{count}.tif")
+                stored[0].save(src, save_all=True, append_images=stored[1:], compression=compression,
+                               tiffinfo={0x0112: 6, 0x010E: SECRET})
+                for dst in (self.path("out", os.path.basename(src)), src):  # a copy, then in place
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    self.assertEqual(pages(dst), [(p.mode, p.size, p.tobytes()) for p in upright], dst)
+        # The source is read through a file object (never memory-mapped): a file that is not an
+        # image is still named by its path in the error, not as a file object.
+        junk = self.path("in", "junk.tif")
+        with open(junk, "wb") as fh:
+            fh.write(b"not an image")
+        with self.assertRaises(OSError) as caught:
+            self.mr.strip_file(junk, junk)
+        self.assertEqual(str(caught.exception), f"cannot identify image file {junk!r}")
 
     def test_exif_orientation_is_applied_to_the_pixels(self):
         # A phone photo is stored sideways with an EXIF Orientation: the tag goes with the rest of
@@ -2049,6 +2144,58 @@ class BatchFromDirectory(Base):
         self.assertIn("<code>one.png</code></li>", status)
         self.assertNotIn(os.path.dirname(one), status)
 
+    def test_every_file_left_with_the_prompt_is_named_with_its_folder(self):
+        # The images that still hold metadata, the .txt files with the prompt, the images in a
+        # format it cannot clean and the copies holding metadata were named by file name alone
+        # (the same grid-0000.png of every date folder), 20 at most, and the console named none:
+        # the files that keep the prompt could not be found.
+        days = [f"2026-09-{d:02d}" for d in range(1, 23)]
+        info = f"{SECRET}\nSteps: 20, Sampler: Euler a, Seed: 1"
+        for day in days:
+            stealth(gradient("RGBA", (64, 64)), SECRET).save(self.path("grids", day, "grid-0000.png"))
+            gradient().save(self.path("grids", day, "00000-1.png"), pnginfo=png_info(parameters=info))
+            with open(self.path("grids", day, "00000-1.txt"), "w", encoding="utf8") as fh:
+                fh.write(f"{info}\n")  # as the web UI's save_txt writes it
+            with open(self.path("grids", day, "grid-0001.avif"), "wb") as fh:
+                fh.write(b"never decoded " + SECRET_B)
+        top = os.path.join(self.tmp, "grids")
+        names = ("grid-0000.png", "00000-1.txt", "grid-0001.avif")
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        console = io.StringIO()
+        with contextlib.redirect_stdout(console):
+            report = self.mr.clean_directory(top, True)
+        self.assertIn(f"cleaned: {2 * len(days)} — errors: 0", report)
+        for day in days:  # also the ones past the 20 the summary shows
+            for name in names:
+                self.assertIn(os.path.join(top, day, name), console.getvalue())
+        for name in names:
+            self.assertIn(f"<code>{html.escape(os.path.join(days[0], name))}</code>", report)
+            self.assertEqual(report.count(f"{name}</code>"), 20, name)
+        self.assertEqual(report.count("(all listed in the console)"), 3)
+        # Dedicated-folder mode: the copy that still holds metadata lies outside the scanned
+        # folder, so it is named with its full path.
+        self.opts.mr_output_mode = self.mr.MODE_FOLDER
+        report = self.mr.clean_directory(os.path.join(top, days[0]), False)
+        self.assertIn(html.escape(os.path.join(self.mr._extension_dir(), "grid-0000.png")), report)
+        # Copy mode: copies without their original that hold metadata, in any subfolder.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        for day in days[:2]:
+            gradient().save(self.path("copies", day, "x_clean.png"), pnginfo=png_info(parameters=SECRET))
+            with open(self.path("copies", day, "y.avif"), "wb") as fh:
+                fh.write(b"never decoded")
+        console = io.StringIO()
+        with contextlib.redirect_stdout(console):
+            report = self.mr.clean_directory(os.path.join(self.tmp, "copies"), True)  # nothing to clean
+        for day in days[:2]:
+            for name in ("x_clean.png", "y.avif"):
+                self.assertIn(f"<code>{html.escape(os.path.join(day, name))}</code>", report)
+                self.assertIn(os.path.join(self.tmp, "copies", day, name), console.getvalue())
+        # The buttons that clean one image still name it alone.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        _, status = self.mr.ib_delete_metadata(os.path.join(top, days[0], "grid-0000.png"))
+        self.assertIn("<code>grid-0000.png</code></li>", status)
+        self.assertNotIn(days[0], status)
+
     def test_missing_and_empty_input(self):
         self.assertIn("Please enter", self.mr.clean_directory("", False))
         self.assertIn("not found", self.mr.clean_directory(os.path.join(self.tmp, "nope"), False))
@@ -2425,8 +2572,8 @@ class BatchFromDirectory(Base):
                 self.opts.mr_output_mode = mode
                 report = self.mr.clean_directory(folder, True)
                 self.assertIn("cleaned: 3 — errors: 0", report)
-                for path in videos:
-                    self.assertIn(f"<code>{os.path.basename(path)}</code>", report)
+                for path in videos:  # named with its subfolder
+                    self.assertIn(f"<code>{html.escape(os.path.relpath(path, folder))}</code>", report)
                 self.assertIn("#d97706", report)  # the warning colour, not the all-good one
                 self.assertNotIn("#3b82f6", report)
                 self.assertEqual([raw(path) for path in videos], before)  # never touched
@@ -2481,6 +2628,32 @@ class BatchFromDirectory(Base):
                 _, status = self.mr.ib_delete_metadata(src)
                 self.assertEqual(os.listdir(folder), [f"a{n}.png"])
                 self.assertIn(html.escape(out), status)
+
+    def test_folder_name_that_is_not_text_falls_back_to_the_default(self):
+        # A number, true or a list stored as the folder name (config.json edited by hand, the
+        # API): every upload, the PNG Info button and every Batch from Directory run, in any
+        # mode, failed ("'int' object has no attribute 'strip'").
+        out = self.mr._extension_dir()
+        for n, bad in enumerate((2026, True, 1.5, ["clean"])):
+            with self.subTest(name=bad):
+                src = self.path(f"day{n}", "a.png")
+                gradient().save(src, pnginfo=png_info(parameters=SECRET))
+                self.opts.mr_folder_name = bad
+                self.opts.mr_output_mode = self.mr.MODE_FOLDER
+                self.assertEqual(self.mr._extension_dir(), out)
+                self.assertIn("cleaned: 1 — errors: 0", self.mr.clean_directory(os.path.dirname(src), False))
+                self.assertNoSecret(os.path.join(out, "a.png"))
+                _, _, download = self.mr.clean_single(src)
+                self.assertEqual(download.get("value"), os.path.join(out, "a.png"))
+                _, files = self.mr.clean_batch([src])
+                self.assertEqual(files.get("value"), [os.path.join(out, "a.png")])
+                download, _ = self.mr.pnginfo_clean(gradient(), "shot.png")
+                self.assertEqual(os.path.dirname(download.get("value")), out)
+                _, status = self.mr.ib_delete_metadata(src)
+                self.assertIn(html.escape(out), status)
+                self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+                self.assertIn("cleaned: 1 — errors: 0", self.mr.clean_directory(os.path.dirname(src), False))
+                self.assertNoSecret(src)
 
     def test_copy_suffix_cannot_leave_the_source_folder(self):
         # The suffix is glued to the file name: with a path separator in it the copies went to
@@ -2684,6 +2857,36 @@ class UploadsAndButtons(Base):
             self.assertEqual(box, {"__type__": "update"}, mode)
             self.assertIn("Error while cleaning <code>a&amp;b.png</code>", status, mode)
             self.assertTrue(raw(src) == before, mode)
+
+    def test_image_browser_button_makes_no_copy_of_a_clean_copy(self):
+        # Copy mode: the Image Browser lists the clean copy next to its original, and the button
+        # on it wrote a_clean_clean.png, then a_clean_clean_clean.png: one more file per click.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        folder = os.path.dirname(self.path("lib", "a.png"))
+        gradient().save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=SECRET))
+        stealth(gradient("RGBA"), SECRET).save(os.path.join(folder, "s.png"), pnginfo=png_info(parameters=SECRET))
+        for name in ("a.png", "s.png"):
+            self.mr.ib_delete_metadata(os.path.join(folder, name))
+        before = {name: raw(os.path.join(folder, name)) for name in ("a_clean.png", "s_clean.png")}
+        for _ in range(2):
+            for name in before:
+                box, status = self.mr.ib_delete_metadata(os.path.join(folder, name))
+                self.assertEqual(box, {"__type__": "update"})
+                self.assertIn(f"<code>{name}</code> is already a clean copy", status)
+                self.assertNotIn("_clean_clean", status)
+        # The prompt hidden in the pixels of s_clean.png (no cleaning removes it) is still reported.
+        self.assertIn("metadata still detected", status)
+        self.assertEqual(sorted(os.listdir(folder)), ["a.png", "a_clean.png", "s.png", "s_clean.png"])
+        self.assertTrue({name: raw(os.path.join(folder, name)) for name in before} == before)
+        # Named like a copy but holding metadata a cleaning removes, its original not next to it
+        # (e.g. a file the user named so): a clean copy is made, the file itself stays intact.
+        dirty = os.path.join(folder, "portrait_clean.png")
+        noise().save(dirty, pnginfo=png_info(parameters=SECRET))
+        kept = raw(dirty)
+        _, status = self.mr.ib_delete_metadata(dirty)
+        self.assertIn("portrait_clean_clean.png", status)
+        self.assertNoSecret(os.path.join(folder, "portrait_clean_clean.png"))
+        self.assertTrue(raw(dirty) == kept)
 
     def image_browser_tab(self):
         """The components the Image Browser creates for one of its tabs, in its order, handed to
@@ -3204,6 +3407,25 @@ class Settings(Base):
         self.mr = forge_stubs.load_extension(self.root)
         forge_stubs.CMD_OPTS.no_gradio_queue = True
         self.assertIn(self.mr.clean_directory, self.tab_handlers())
+
+    def test_uploads_take_dropped_images_with_an_upper_case_extension(self):
+        # Gradio 4 (Forge Neo) checks the extension of a DROPPED file against file_types letter
+        # case included: a camera or phone photo (IMG_1234.JPG), Logo.PNG or Scan.TIF was refused
+        # ("Invalid file type") by Single Image and Batch Process, which clean such files.
+        start = len(forge_stubs.COMPONENTS)
+        self.mr.on_ui_tabs()
+        uploads = [c for c in forge_stubs.COMPONENTS[start:] if "file_types" in c.kw]
+        self.assertEqual([c.label for c in uploads], ["Image", "Images (drop here or click to choose)"])
+        for c in uploads:
+            for ext in sorted(self.mr.SUPPORTED_EXTS):
+                self.assertIn(ext, c.kw["file_types"], c.label)
+                self.assertIn(ext.upper(), c.kw["file_types"], c.label)
+        src = self.path("upload", "IMG_1234.JPG")
+        gradient().save(src, format="JPEG", exif=exif_bytes())
+        _, _, download = self.mr.clean_single(src)
+        self.assertNoSecret(download.get("value"))
+        _, files = self.mr.clean_batch([src])
+        self.assertEqual(files.get("value"), [download.get("value")])
 
 
 # --------------------------------------------------------------------------- public texts
