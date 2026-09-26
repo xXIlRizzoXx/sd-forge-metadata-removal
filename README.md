@@ -2,7 +2,8 @@
 
 Removes **all** metadata from images generated with Stable Diffusion: prompt,
 parameters, model, seed, and any other information the **PNG Info** tab could read
-(including EXIF and XMP for JPEG/WEBP).
+(including EXIF and XMP for JPEG/WEBP), except a prompt hidden inside the pixels themselves
+(a *stealth* infotext), which is kept and reported (see *What is removed*).
 
 Compatible with **Stable Diffusion WebUI Forge – Neo**
 ([Haoming02/sd-webui-forge-classic](https://github.com/Haoming02/sd-webui-forge-classic), branch `neo`)
@@ -63,9 +64,13 @@ The extension works in **four places**:
 
 4. **"Remove metadata" button in the PNG Info tab**
    Below the *Source* image: cleans the uploaded image and offers it as a **clean
-   downloadable copy**. It always saves a **PNG of the first frame** (the web UI hands the
-   image over already decoded, one frame): use *Single Image* to keep the original format
-   and every frame of an animation. The message and the download go when another image is
+   downloadable copy**. It always saves an 8-bit **PNG of the first frame** as the web UI
+   decoded it (the web UI hands the image over already decoded, one frame): on AUTOMATIC1111
+   without transparency, and a 16-bit image loses its bit depth (a 16-bit grayscale one, e.g.
+   a depth map, comes out almost white). On AUTOMATIC1111 the copy of an uploaded image is
+   named `cleaned.png` (`cleaned_1.png`, …), because that web UI does not pass the upload's
+   name. Use *Single Image* to keep the original format, every frame of an animation, the
+   transparency and the bit depth. The message and the download go when another image is
    loaded.
 
 ## Where cleaned images are saved (a single setting)
@@ -121,7 +126,7 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > Only the *«save a clean copy in the same folder»* mode uses the textual suffix (default `_clean`).
 > The **PNG Info** button also saves with the uploaded image's name, always with the `.png`
 > extension (e.g. `photo.jpg` → `photo.png`; `cleaned.png` if the web UI does not provide the
-> name).
+> name, as for an upload on AUTOMATIC1111).
 
 > Note: automatic cleaning after generation (point 1) always cleans the freshly created
 > file **in place**, regardless of this setting.
@@ -134,7 +139,8 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 
 ## What is removed
 
-Everything that would appear in **PNG Info**:
+Everything that would appear in **PNG Info**, except a prompt hidden in the pixels (see
+below):
 
 - **PNG**: every text chunk (`parameters`, `prompt`, `workflow`, `Comment`,
   `Description`, `Software`, XMP and any key added by other nodes/extensions) and any
@@ -152,7 +158,8 @@ Image Browser button and, for automatic cleaning, below the image gallery).
 ## What is kept
 
 - The **transparency (alpha) channel**, when present, also when a PNG stores it as a
-  colour key (common for optimized logos) or a 32-bit BMP has one.
+  colour key (common for optimized logos) or a 32-bit BMP has one (not in the PNG Info
+  button's copy on AUTOMATIC1111, see point 4).
 - The **pixels**: for PNG (16-bit colour PNG included), lossless WEBP and TIFF the rewrite
   is **lossless**. A 16-bit colour TIFF (e.g. a photo exported from a raw converter) is the
   exception: it cannot be rewritten without losing its bit depth, so it is listed as an
@@ -162,9 +169,12 @@ Image Browser button and, for automatic cleaning, below the image gallery).
   re-encoded at quality 95. A JPEG or WEBP that already holds nothing but the image is not
   re-encoded when it is cleaned in place, so cleaning it again (e.g. the overwrite mode run twice on a folder) adds
   no loss, and automatic cleaning leaves a JPEG or WEBP the web UI wrote without any metadata
-  (the usual case with the checkbox on) exactly as saved. GIF
-  animations without transparency keep their colours; a GIF with transparency may
-  shift slightly in colour (the GIF encoder reduces its colours again).
+  (the usual case with the checkbox on) exactly as saved. A GIF
+  animation without transparency whose frames each show at most 256 colours (e.g. made with
+  Pillow, as most Stable Diffusion tools make them) keeps its exact colours and about its
+  size. The GIF encoder reduces the colours of any other GIF again: one whose small update
+  frames each carry their own palette (e.g. made with gifski), or one with transparency, may
+  shift slightly in colour and grow, up to several times its size.
 - The **orientation** of photos (e.g. from a phone): the EXIF orientation is removed with
   the rest of the metadata, so it is applied to the pixels and the image stays upright. The
   exception is a 16-bit colour PNG, which is kept bit for bit: its orientation tag is removed
@@ -173,7 +183,8 @@ Image Browser button and, for automatic cleaning, below the image gallery).
   that plays once still plays once, an APNG's still image for viewers without animation
   support stays out of the animation); **multi-page TIFF** files keep every page and its
   bit depth (e.g. 16-bit grayscale), each page upright. The PNG Info button is the
-  exception: it saves a PNG of the first frame (see point 4).
+  exception: it saves an 8-bit PNG of the first frame, on AUTOMATIC1111 without
+  transparency (see point 4).
 - The **real format** of each file, also when its name says otherwise (e.g. a transparent
   PNG saved as `.jpg`): it is rewritten in its own format under the same name. A file in a
   format the extension does not write (e.g. an AVIF, HEIC or ICO image saved as `.jpg`) is
@@ -225,7 +236,9 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
   (`: * ? " < > |`) falls back to `_clean`.
 - Also delete the sidecar `.txt` parameters file during automatic cleaning: only the one
   the web UI writes for that image (*save_txt*); any other `.txt` with the same name, such
-  as a caption in a training dataset, is never touched. If off, the `.txt` is still written.
+  as a caption in a training dataset, is never deleted. If off, the `.txt` is still written
+  as the web UI writes it, which replaces a file with that name (e.g. a caption `image1.txt`
+  next to `image1.png`).
 
 ## Tab position (between Extras and PNG Info)
 
@@ -241,7 +254,8 @@ Result: `txt2img · img2img · Extras · Metadata Removal · PNG Info · …`
 
 ## Verification
 
-After cleaning, drag the image into the **PNG Info** tab: no parameter should appear. The
+After cleaning, drag the image into the **PNG Info** tab: no parameter should appear (on a
+web UI whose PNG Info reads a prompt hidden in the pixels, such an image still shows it). The
 extension also runs an automatic check and reports in the summary (and below the Image
 Browser button) any files where metadata might have remained, including a prompt hidden in
 the pixels. *Batch from Directory* also lists the images it cannot clean (AVIF, JXL, HEIF),
@@ -258,7 +272,10 @@ publication) and includes several protections:
 
 - **Malicious images**: refuses images with disproportionate dimensions (*decompression
   bomb*, over about 268 megapixels, whatever other extensions set) and animations with a
-  huge number of frames, to avoid exhausting memory.
+  huge number of frames, to avoid exhausting memory. Below that, Pillow (the web UI's image
+  library) may refuse an image first: it refuses images over about 179 megapixels unless the
+  web UI or an extension has raised its limit (e.g. the *X/Y/Z plot* does when it runs); such
+  an image is reported as not cleaned.
 - **Animated GIFs**: if the encoder can't save the animation, it falls back to a single
   **still-cleaned** frame (the image never stays with its metadata).
 - **Paths**: the dedicated folder name is reduced to a simple name, so a wrong value in

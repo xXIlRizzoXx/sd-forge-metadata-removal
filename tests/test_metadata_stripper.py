@@ -1512,6 +1512,20 @@ class AutoClean(Base):
             self.assertTrue(os.path.isfile(caption), "the caption was deleted")
             self.assertEqual(self.read_text(caption), "a hand-written caption")
 
+    def test_caption_txt_is_replaced_as_the_web_ui_does_when_the_setting_is_off(self):
+        # Setting off: the .txt is written as the web UI's save_txt writes it, so a caption with
+        # that name is replaced, as without the extension. The docs say so
+        # (test_sidecar_docs_say_a_caption_can_be_replaced).
+        self.opts.save_txt, self.opts.mr_remove_sidecar_txt = True, False
+        caption = self.out("dataset", "image1.txt")
+        self.write_text(caption, "a hand-written caption")
+        p, script = self.make_p(True)
+        path = self.out("dataset", "image1.png")
+        ForgeSave(self.mr)(gradient(), path, p)
+        self.done(p, script)
+        self.assertNoSecret(path)
+        self.assertEqual(self.read_text(caption), SECRET + "\n")
+
     def test_sidecar_txt_not_left_by_default(self):
         self.opts.save_txt = True
         p, script = self.make_p(True)
@@ -3686,6 +3700,150 @@ class PublicTexts(Base):
                     found += 1
                     self.assertTrue("16-bit colour PNG" in " ".join(block.split()), f"{name}: {' '.join(block.split())[:100]}")
         self.assertEqual(found, 3)
+
+    def test_sidecar_docs_say_a_caption_can_be_replaced(self):
+        # The docs said a .txt with the image's name, such as a training caption, "is never
+        # touched": with the sidecar setting off the .txt is written as the web UI writes it,
+        # replacing a caption with that name (see
+        # test_caption_txt_is_replaced_as_the_web_ui_does_when_the_setting_is_off).
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__),
+                 ("_sidecar_txt docstring", self.mr._sidecar_txt.__doc__))
+        found = 0
+        for name, text in texts:
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if "caption" in block and ".txt" in block:
+                    found += 1
+                    self.assertNotIn("never touched", block, f"{name}: {block[:100]}")
+                    if "never" in block:
+                        self.assertIn("replac", block, f"{name}: {block[:100]}")
+        self.assertGreaterEqual(found, 3)
+
+    def test_gif_docs_name_the_256_colour_limit(self):
+        # The docs said every animated GIF without transparency keeps its exact colours and its
+        # size: only one whose frames each show at most 256 colours does (see
+        # test_gif_animation_keeps_its_colours_and_size). The GIF encoder reduces a frame with
+        # more (small update frames with their own palettes, e.g. from gifski) to 256 colours
+        # again, and a GIF with transparency can grow several times.
+        keeps = re.compile(r"GIF.*keeps? (its|their) (exact )?colours", re.I)
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        found = 0
+        for name, text in texts:
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if keeps.search(block):
+                    found += 1
+                    self.assertTrue("256 colours" in block and re.search(r"may [^.]*grow", block),
+                                    f"{name}: {block[:100]}")
+        self.assertEqual(found, 3)
+
+    def test_size_limit_docs_name_the_image_library_limit(self):
+        # The README said images are refused over about 268 megapixels "whatever other extensions
+        # set", the CHANGELOG that the limit "no longer depends on other extensions": unless the
+        # web UI or an extension raised Pillow's own limit (the X/Y/Z plot, some extensions),
+        # Pillow already refuses an image over about 179 megapixels when it is opened.
+        src = self.path("in", "big.png")  # 196 Mpx, header only (nothing could be decoded)
+        ihdr = struct.pack(">IIBBBBB", 14000, 14000, 8, 2, 0, 0, 0)
+        with open(src, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IEND", b""))
+        self.addCleanup(setattr, Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS)
+        Image.MAX_IMAGE_PIXELS = 89478485  # Pillow's default
+        dst = self.path("out", "big.png")
+        with self.assertRaisesRegex(Image.DecompressionBombError, "178956970"):
+            self.mr.strip_file(src, dst)
+        self.assertEqual(os.listdir(os.path.dirname(dst)), [])
+        readme = [b for b in text_blocks(repo_text("README.md")) if "Malicious images" in b]
+        changes = [b for b in text_blocks(unreleased(repo_text("CHANGELOG.md"))) if "268 megapixels" in b]
+        self.assertEqual((len(readme), len(changes)), (1, 1))
+        for name, block in (("README.md", readme[0]), ("CHANGELOG.md (unreleased)", changes[0])):
+            block = " ".join(block.split())
+            self.assertIn("179 megapixels", block, name)
+            self.assertNotIn("no longer depends on other extensions", block, name)
+
+    def test_docs_promising_what_png_info_reads_name_the_prompt_in_the_pixels(self):
+        # The README headline, the text below the checkbox and the tab header promised that
+        # nothing PNG Info can read is left: a prompt hidden in the pixels (a stealth infotext) is
+        # kept and only reported, and a web UI whose PNG Info reads it still shows it.
+        start = len(forge_stubs.COMPONENTS)
+        self.mr.MetadataRemovalScript().ui(False)
+        self.mr.on_ui_tabs()
+        ui = [a for c in forge_stubs.COMPONENTS[start:] for a in c.args if isinstance(a, str)]
+        texts = [("README.md", b) for b in text_blocks(repo_text("README.md"))]
+        texts += [("CHANGELOG.md (unreleased)", b) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))]
+        texts += [("module docstring", b) for b in text_blocks(self.mr.__doc__)] + [("UI text", t) for t in ui]
+        promise = re.compile(r"could read|can read|readable by|appears? in|should appear", re.I)
+        found = 0
+        for name, block in texts:
+            block = " ".join(block.split())
+            if "PNG Info" in block and promise.search(block):
+                found += 1
+                self.assertRegex(block, re.compile(r"pixel|stealth", re.I), f"{name}: {block[:100]}")
+        self.assertGreaterEqual(found, 6)
+
+    def test_docs_say_only_avif_and_jxl_are_saved_with_the_prompt(self):
+        # The CHANGELOG listed HEIF among the formats Forge Neo saves with the prompt inside: its
+        # save_image_with_geninfo writes the infotext into AVIF and JXL only (as EXIF), a HEIF
+        # file gets none. HEIF is still listed as a format the extension cannot clean.
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module source", repo_text("scripts", "metadata_stripper.py")))
+        found = 0
+        for name, text in texts:
+            text = " ".join(text.split())
+            for claim in re.findall(r"[^().;:]*with the prompt inside[^().;:]*", text):
+                found += 1
+                self.assertNotIn("HEI", claim.split("which")[0], f"{name}: {claim}")
+        self.assertGreaterEqual(found, 1)
+
+    def test_pnginfo_button_docs_name_what_its_copy_loses(self):
+        # The docs named only the lost frames. The web UI hands the button an image it already
+        # decoded and converted (AUTOMATIC1111: RGB, without the upload's name; Forge Neo:
+        # RGBA): the copy is an 8-bit PNG, without transparency on AUTOMATIC1111, and a 16-bit
+        # image (e.g. a depth map) comes out almost white. Single Image keeps all of it.
+        src = self.path("upload", "logo.png")
+        logo = gradient("RGBA")
+        logo.putpixel((0, 0), (255, 0, 0, 0))
+        logo.save(src)
+        with Image.open(src) as im:
+            handed = ImageOps.exif_transpose(im).convert("RGB")  # Gradio 3.41 (AUTOMATIC1111)
+        download, _ = self.mr.pnginfo_clean(handed, "")  # its upload box passes no name
+        dst = download.get("value")
+        self.assertEqual(os.path.basename(dst), "cleaned.png")
+        with Image.open(dst) as out:
+            self.assertEqual(out.mode, "RGB")
+        deep = self.path("upload", "depth.png")  # 16-bit grayscale, every sample 45000
+        rows = b"".join(b"\x00" + struct.pack(">H", 45000) * 8 for _ in range(4))
+        with open(deep, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 4, 16, 0, 0, 0, 0))
+                     + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+        with Image.open(deep) as im:
+            handed = ImageOps.exif_transpose(im).convert("RGBA")  # Gradio 4.40 (Forge Neo)
+        download, _ = self.mr.pnginfo_clean(handed, "depth.png")
+        dst = download.get("value")
+        self.assertEqual(png_chunks(dst)[0][1][8], 8)  # IHDR bit depth
+        with Image.open(dst) as out:
+            self.assertEqual(out.convert("L").getextrema(), (255, 255))
+        readme, doc = repo_text("README.md"), " ".join(self.mr.__doc__.split())
+        point4 = " ".join(readme[readme.index("4. **"):readme.index("## Where cleaned")].split())
+        item4 = doc[doc.index("4) A"):doc.index("Where are cleaned")]
+        for name, text in (("README point 4", point4), ("module docstring item 4", item4)):
+            for word in ("8-bit", "AUTOMATIC1111", "transparen", "16-bit", "cleaned.png"):
+                self.assertIn(word, text, name)
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        found = 0
+        for name, text in texts:
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if "PNG Info" in block and "first frame" in block:
+                    found += 1
+                    self.assertTrue("8-bit" in block and "AUTOMATIC1111" in block, f"{name}: {block[:100]}")
+        self.assertGreaterEqual(found, 5)
 
 
 if __name__ == "__main__":

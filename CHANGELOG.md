@@ -21,7 +21,9 @@ versioning follows [SemVer](https://semver.org/).
 - **Automatic cleaning** with the *number suffix* replace action: the new `-1`, `-2`, …
   file is cleaned, and an older file with the same name is no longer rewritten.
 - The sidecar `.txt` is deleted only when the web UI wrote it for that image: other `.txt`
-  files with the same name (e.g. training captions) are no longer deleted.
+  files with the same name (e.g. training captions) are no longer deleted. With the setting
+  that deletes it turned off, the `.txt` is written as the web UI writes it, which replaces a
+  file with that name (e.g. a caption `image1.txt` next to `image1.png`).
 - Images handed back without a file (gallery previews when saving is off, API images)
   no longer carry the prompt when the checkbox is on.
 - The warning for a file **automatic cleaning could not clean** now reaches the UI on
@@ -52,9 +54,12 @@ versioning follows [SemVer](https://semver.org/).
 - **16-bit colour PNG** files (RGB, RGBA, grey + alpha) keep their 16 bits per sample:
   they were reduced to 8 bits, although the PNG rewrite is lossless.
 - An animated **GIF that plays once** no longer becomes an endless loop.
-- **Animated GIF** files without transparency keep their exact colours and their size:
-  every frame shifted in colour and an optimized GIF could grow about ten times. GIF
-  files with transparency may still shift slightly in colour.
+- **Animated GIF** files without transparency whose frames each show at most 256 colours
+  (e.g. made with Pillow, as most Stable Diffusion tools make them) keep their exact colours
+  and about their size: every frame shifted in colour and an optimized GIF could grow about
+  ten times. The GIF encoder still reduces the colours of any other GIF again: one whose
+  small update frames each carry their own palette (e.g. made with gifski), or one with
+  transparency, may shift slightly in colour and grow, up to several times its size.
 - **APNG** files whose still image is meant only for viewers without animation support
   keep it out of the animation (it became a visible first frame on every loop).
 - Cleaning **in place** on Windows (the overwrite mode, automatic cleaning) works for 8-bit
@@ -68,11 +73,12 @@ versioning follows [SemVer](https://semver.org/).
   present (in the summary, by the Image Browser button and, for automatic cleaning, below
   the image gallery) instead of the file passing the check. It is not removed: the rewrite
   keeps the pixels exactly.
-- The **size limit** against decompression bombs no longer depends on other extensions: it
-  followed a global value that the X/Y/Z plot script resets (grids and upscales over about
-  89 megapixels then failed to clean) and that another extension can raise to 1 gigapixel
-  (a crafted file of a few MB then passed). The extension now always refuses images over
-  about 268 megapixels itself.
+- The extension's own **size limit** against decompression bombs no longer follows a global
+  value of the image library (Pillow) that the X/Y/Z plot script resets (grids and upscales
+  over about 89 megapixels then failed to clean) and that another extension can raise to 1
+  gigapixel (a crafted file of a few MB then passed). The extension now always refuses images
+  over about 268 megapixels itself, whatever other extensions set. Pillow itself still refuses
+  images over about 179 megapixels unless the web UI or an extension has raised that value.
 - On **Linux/macOS**, cleaned images (also the originals rewritten by automatic cleaning or
   the overwrite mode), sidecar `.txt` files and videos keep normal file permissions: they
   became readable only by their owner, so e.g. a web server or another user could no longer
@@ -87,9 +93,9 @@ versioning follows [SemVer](https://semver.org/).
   Directory*, the Image Browser button, *Single Image*, *Batch Process*) keeps the identical
   clean copy already there instead of adding a `_1`, `_2`, … duplicate on every run. A
   different file with the same name still gets a numeric suffix and is never replaced.
-- **Batch from Directory** lists the images in a format it cannot clean (AVIF, JXL, HEIF,
-  which Forge Neo can save with the prompt inside) with a warning: they were skipped without
-  a word and the summary looked complete.
+- **Batch from Directory** lists the images in a format it cannot clean (AVIF and JXL, which
+  Forge Neo can save with the prompt inside, and HEIF) with a warning: they were skipped
+  without a word and the summary looked complete.
 - **Batch from Directory** with *Include subfolders*: a folder reached through a junction or
   a symlink is scanned once (the same images were cleaned twice, up to 64 times with a link
   to a parent folder), subfolders that are directory symlinks (usual on Linux/macOS) are
@@ -169,10 +175,12 @@ versioning follows [SemVer](https://semver.org/).
   index forgets the old parameters of the rewritten images. Its *EXIF keyword search* still
   found them by their old prompt, its sorting used their old parameters, and its database kept
   the prompt, also after a restart.
-- Documentation: the PNG Info **Remove metadata** button saves a PNG of the first frame (e.g.
-  `photo.jpg` becomes `photo.png`, an animation becomes a still image), not the original format
-  with every frame "like Single Image"; the 1.0.0 note "keeping its original name" holds for the
-  name without its extension.
+- Documentation: the PNG Info **Remove metadata** button saves an 8-bit PNG of the first frame
+  as the web UI decoded it (e.g. `photo.jpg` becomes `photo.png`, an animation becomes a still
+  image, a 16-bit image loses its depth, and on AUTOMATIC1111 the copy has no transparency),
+  not the original format with every frame "like Single Image"; the 1.0.0 note "keeping its
+  original name" holds for the name without its extension, and on AUTOMATIC1111, which does
+  not pass the upload's name, the copy is named `cleaned.png`.
 - The description at the top of the source file now lists the three save modes (with the
   dedicated folder as the default) and the PNG Info button.
 - Documentation: the automatic cleaning checkbox (the 1.0.0 note "every generated image is
@@ -312,6 +320,10 @@ versioning follows [SemVer](https://semver.org/).
   10 % bigger) and a progressive JPEG stays progressive; the cleaned pixels are the same as
   until now. Like any JPEG without metadata, a clean progressive one is not encoded again when
   it is cleaned in place once more.
+- Documentation: the README headline, the text below the automatic cleaning checkbox and the
+  top tab now say that a prompt hidden **inside the pixels** (a *stealth* infotext) is kept
+  and reported, not removed. Like the 1.0.0 notes, they promised that nothing the *PNG Info*
+  tab can read is left, while a web UI whose *PNG Info* reads such a prompt still shows it.
 
 ## [1.0.0] — 2026-06-25
 

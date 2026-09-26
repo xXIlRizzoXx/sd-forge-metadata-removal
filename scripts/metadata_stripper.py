@@ -17,7 +17,9 @@ What it adds:
      button: when it was on for that click or for the generation it upscaled);
      the log.csv those buttons write keeps the prompt. The "save_txt" sidecar
      is not written (or kept, if the setting says so); any other .txt file with
-     the same name (e.g. a training caption) is never touched. The videos of Wan models
+     the same name (e.g. a training caption) is never deleted (with the setting
+     off the sidecar is written as the web UI would, replacing a file with that
+     name). The videos of Wan models
      (Forge Neo) are rewritten without their metadata by a stream copy with the
      web UI's own ffmpeg. A file that could not be cleaned is reported below the
      image gallery (and in the console; only there for the X/Y/Z plot's images
@@ -47,9 +49,12 @@ What it adds:
      when another image is selected.
 
   4) A "Remove metadata" button in the PNG Info tab, below the source image: it saves
-     a PNG of the first frame of the uploaded image (the web UI hands over one decoded
-     frame), under the uploaded name with the .png extension, into the dedicated folder,
-     and offers it for download. Single Image keeps the format and every frame.
+     an 8-bit PNG of the first frame of the uploaded image as the web UI decoded it (the
+     web UI hands over one decoded frame: on AUTOMATIC1111 without transparency; a 16-bit
+     image loses its depth), under the uploaded name with the .png extension (cleaned.png
+     when the web UI does not pass the name, as for an upload on AUTOMATIC1111), into the
+     dedicated folder, and offers it for download. Single Image keeps the format, every
+     frame, the transparency and the bit depth.
 
 Where are cleaned images saved? For ON-DISK operations (Batch from Directory and the
 Image Browser button) a single setting in Settings → Metadata Removal chooses one of
@@ -75,7 +80,8 @@ Single Image, Batch Process and the PNG Info button work on uploads: they always
 into the dedicated folder. An upload whose name the web UI cut to 200 bytes (a long one
 loses its .png or .jpg) is cleaned by the format read from the file.
 
-What is removed (everything the "PNG Info" tab could read):
+What is removed (everything the "PNG Info" tab could read, except a prompt hidden in
+the pixels, see below):
   - PNG : all text chunks (parameters, prompt, workflow, Comment,
           Description, Software, XMP, ...) and any embedded EXIF.
   - JPEG/WEBP : EXIF (including UserComment with prompt and parameters), XMP, comments.
@@ -95,13 +101,17 @@ What is kept:
     for the image (about its size); lossy WebP is re-encoded at quality 95 (a JPEG
     or WebP that already holds nothing but the image is not encoded again when it is
     cleaned in place, by the overwrite mode or by auto-clean, so cleaning it again adds
-    no loss); GIF animations without transparency keep their colours (GIFs with
-    transparency may shift slightly).
+    no loss); a GIF animation without transparency whose frames each show at most
+    256 colours keeps its exact colours and about its size (the GIF encoder reduces
+    the colours of any other GIF again, e.g. one with transparency or one whose update
+    frames carry their own palettes, as gifski makes them: it may shift slightly in
+    colour and grow).
   - The orientation of photos: the EXIF Orientation is removed with the rest, so
     it is applied to the pixels (not in a 16-bit colour PNG, kept bit for bit: it
     displays as it is stored).
   - Every frame of an animation (with its timings and loop) and every page of a
-    multi-page TIFF, each page upright (the PNG Info button: the first frame, see 4).
+    multi-page TIFF, each page upright (the PNG Info button: an 8-bit PNG of the first
+    frame, on AUTOMATIC1111 without transparency, see 4).
   - The real format of a file whose name says otherwise (e.g. a PNG named .jpg; one in a
     format not written here, e.g. an AVIF or ICO named .jpg, follows its name, or becomes a
     PNG where that would lose its transparency or frames), and on Linux/macOS the
@@ -1304,6 +1314,8 @@ class MetadataRemovalScript(scripts.Script):
                 "When enabled, every image (and video) generated in this tab is saved without "
                 "prompt, parameters or any other data readable by «PNG Info» "
                 "(the file is cleaned in place). Leave it off to save normally. "
+                "A prompt hidden in the pixels themselves (a stealth infotext) cannot be removed: "
+                "such an image is reported below the gallery. "
                 "Copies made later with the gallery's Save and Zip buttons are clean only for the last "
                 f"{_MR_JOBS_MAX} generations made with this on since the web UI started; the log.csv "
                 "those buttons write still holds the prompt.</div>"
@@ -1432,7 +1444,8 @@ def _sidecar_txt(params, path: str) -> None:
     With the infotext dropped by _on_before_image_saved the webui writes none. Setting on:
     a .txt the webui still wrote for THIS image (e.g. another extension put the infotext
     back) is deleted; any other .txt with that name, such as a caption in a training
-    dataset, is never touched. Setting off: it is written as the webui would have done."""
+    dataset, is never deleted. Setting off: it is written as the webui would have done
+    (replacing a file with that name)."""
     if not getattr(shared.opts, "save_txt", False):
         return
     written = [f"{v}\n" for v in (params.pnginfo or {}).values() if v is not None]
@@ -2262,7 +2275,8 @@ def on_ui_tabs():
     with gr.Blocks(analytics_enabled=False) as ui_tab:
         gr.HTML(
             "<p style='opacity:.75;margin:.4em 0 1em'>Removes everything readable by "
-            "«PNG Info» (prompt, parameters, EXIF, XMP, …) from your images. "
+            "«PNG Info» (prompt, parameters, EXIF, XMP, …) from your images, except a prompt "
+            "hidden in the pixels themselves (a stealth infotext), which is only reported. "
             "PNG, lossless WEBP and TIFF are rewritten losslessly (a 16-bit colour TIFF is left "
             "as it is and listed as an error); JPEG keeps its original quality; lossy WEBP is "
             "re-encoded at high quality (95).</p>"
