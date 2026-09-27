@@ -609,6 +609,65 @@ class CoreCleaning(Base):
                 seen.append((out.convert("RGBA").getpixel((0, 0)), out.info.get("duration")))
             self.assertEqual(seen, [((255, 0, 0, 255), 40), ((0, 0, 255, 255), 80)])
 
+    def test_animation_that_cannot_be_written_is_never_flattened_in_silence(self):
+        # An animation the encoder could not write was saved as its first frame alone and reported
+        # as cleaned: on AUTOMATIC1111 (Pillow 9.5 cannot write an APNG frame shown for 65.5 seconds
+        # or more) such a slideshow lost its animation, for good in overwrite mode. Only a GIF falls
+        # back to one clean still frame (as documented); an APNG or a WebP is left as it is.
+        def rows(colour):
+            return zlib.compress((b"\x00" + bytes(colour) * 4) * 4)
+
+        data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 6, 0, 0, 0))
+                + png_chunk(b"acTL", struct.pack(">II", 3, 0)) + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B))
+        seq = 0
+        for i, (colour, delay) in enumerate(zip(((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255)), (1, 70, 1))):
+            data += png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, 4, 4, 0, 0, delay, 1, 0, 0))  # delay/1 s
+            seq += 1
+            if i:
+                data += png_chunk(b"fdAT", struct.pack(">I", seq) + rows(colour))
+                seq += 1
+            else:
+                data += png_chunk(b"IDAT", rows(colour))
+        data += png_chunk(b"IEND", b"")
+        src = self.path("in", "slides.png")
+        with open(src, "wb") as fh:
+            fh.write(data)
+        with Image.open(src) as im:
+            self.assertEqual(im.n_frames, 3)
+        try:
+            self.mr.strip_file(src, src)  # in place, as the overwrite mode
+        except struct.error:  # Pillow 9.5: left as it is (listed as an error)
+            self.assertTrue(raw(src) == data)
+        else:
+            self.assertNoSecret(src)
+            with Image.open(src) as out:
+                self.assertEqual(out.n_frames, 3)
+                out.seek(1)
+                self.assertEqual(out.info.get("duration"), 70000)
+        # Any animation the encoder cannot write, on every host.
+        def cannot_write(*args, **kwargs):
+            raise struct.error("the animation cannot be written")
+
+        Image.init()
+        frames = [gradient("RGBA"), gradient("RGBA").transpose(Image.FLIP_LEFT_RIGHT)]
+        for name, fmt, extra in (("anim.png", "PNG", {"pnginfo": png_info(parameters=SECRET)}),
+                                 ("anim.webp", "WEBP", {"lossless": True, "exif": exif_bytes()}),
+                                 ("anim.gif", "GIF", {"comment": SECRET_B})):
+            src = self.path("anim", name)
+            frames[0].save(src, save_all=True, append_images=frames[1:], duration=[100, 150], loop=0, **extra)
+            before = raw(src)
+            with mock.patch.dict(Image.SAVE_ALL, {fmt: cannot_write}):
+                if fmt == "GIF":
+                    self.mr.strip_file(src, src)
+                    self.assertNoSecret(src)
+                    with Image.open(src) as out:
+                        self.assertEqual(getattr(out, "n_frames", 1), 1)
+                else:
+                    with self.assertRaises(struct.error):
+                        self.mr.strip_file(src, src)
+                    self.assertTrue(raw(src) == before, name)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(src))), ["anim.gif", "anim.png", "anim.webp"])
+
     def test_multipage_tiff_keeps_every_page(self):
         # Pages 2..n were dropped, and a 16-bit page became solid white (RGBA conversion).
         pages = [noise(), Image.new("L", (20, 10), 90), Image.new("I;16", (8, 8), 25000),
@@ -1688,6 +1747,44 @@ class AutoClean(Base):
         self.assertNotIn("-f", calls[0][0])
         self.assertTrue(calls[0][0][-1].endswith(".webm"), calls[0][0][-1])
 
+    def test_videos_written_over_older_ones_of_the_same_name_are_cleaned(self):
+        # With "Append an ascending number to the filename" off, the web UI names a video after
+        # the file name pattern alone (the seed by default) and ffmpeg writes over a video with
+        # that name: generated again with the same seed and Batch count 2 or more, every video
+        # but the last one kept the prompt, and nothing was reported.
+        self.opts.outdir_videos = ""
+        frames = 81  # a Wan video: its frames are the batch, one video per Batch count
+        names = ("1234.mp4", "1315.mp4", "1396.mp4", "7.mp4")
+        for number in (False, True):
+            self.opts.save_images_add_number = number
+            videos = {name: self.write_video(name) for name in names}  # left by an earlier run
+            p = HostP()
+            p.batch_size, p.n_iter = frames, 3
+            p.all_seeds, p.all_prompts = [1234 + i for i in range(3 * frames)], [SECRET] * (3 * frames)
+            script = self.mr.MetadataRemovalScript()
+            script.process(p, True)
+            # The job writes its first two videos (the third one is not written: the job was
+            # stopped), and an unrelated older video changes meanwhile (e.g. being copied).
+            for name in names[:2]:
+                self.write_video(name, b"new-video-" + SECRET_B + b"-frames")
+            with open(videos["7.mp4"], "ab") as fh:
+                fh.write(b"-more")
+            calls = []
+            processed = types.SimpleNamespace(images=[], comments="", video_path=None if number else videos["1315.mp4"])
+            with self.fake_ffmpeg(calls):
+                script.postprocess(p, processed, True)
+            if number:  # the web UI never writes over a video: these are not the job's videos
+                self.assertIn(SECRET_B, raw(videos["1234.mp4"]))
+                self.assertEqual(calls, [])
+            else:
+                for name in names[:2]:
+                    self.assertEqual(raw(videos[name]), b"new-video--frames", name)
+                self.assertEqual(len(calls), 2)
+            for name in names[2:]:
+                self.assertIn(SECRET_B, raw(videos[name]), name)  # not written by this job
+            self.assertEqual(p._mr_failed, [])
+            self.assertEqual(sorted(os.listdir(self.root)), sorted(names))
+
     def test_videos_folder_unreadable_at_the_start_touches_only_the_reported_video(self):
         self.opts.outdir_videos = ""
         older = self.write_video("00000-1.mp4")
@@ -1881,6 +1978,70 @@ class AutoClean(Base):
         script.postprocess(p, processed, True)
         self.assertIn("1 image(s) could NOT be cleaned", processed.comments)
         self.assertEqual(len(forge_stubs.WARNINGS), 2)
+
+    def test_failure_notice_is_shown_once_with_adetailer(self):
+        # ADetailer calls the scripts' postprocess on a copy of p before it works on the first
+        # image of every batch, and process on another copy after the last one: the copies share
+        # p's lists. The failure of SD Upscale's "Save to Extras folder" image (saved without p)
+        # was reported with the dead copy, so nothing appeared below the gallery; a failure in
+        # the first batch of two was reported twice.
+        self.fail_cleaning()
+        script = self.mr.MetadataRemovalScript()
+
+        def adetailer_batch(p):  # what ADetailer does around the images of one batch
+            script.postprocess(copy.copy(p), types.SimpleNamespace(images=[], comments=""), True)
+            copy_p = copy.copy(p)
+            script.process(copy_p, True)
+
+        self.start_job()
+        p = HostP()
+        script.process(p, True)
+        adetailer_batch(p)
+        self.done(p, script)
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("extras-images", "00000.png"), None, section="extras")
+        self.assertIn("could NOT be cleaned", "".join(f"{c}\n" for c in p.comments))
+        self.assertEqual(len(forge_stubs.WARNINGS), 1)
+        self.end_job()
+        # Batch count 2, an image of the first batch fails.
+        forge_stubs.WARNINGS.clear()
+        self.start_job(ts="20260919121000", start=3000.0)
+        p = HostP()
+        script.process(p, True)
+        adetailer_batch(p)
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("txt2img-images", "00001-123.png"), p)
+        adetailer_batch(p)
+        result = types.SimpleNamespace(images=[], comments="".join(f"{c}\n" for c in p.comments))
+        script.postprocess(p, result, True)
+        self.assertEqual(result.comments.count("could NOT be cleaned"), 1, result.comments)
+        self.assertEqual(len(forge_stubs.WARNINGS), 1)
+        # A copy of the job's p that goes through a whole generation of its own (process, a save,
+        # postprocess) is not skipped: its result names its failure and carries no infotext.
+        own_copy = copy.copy(p)
+        script.process(own_copy, True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("txt2img-images", "00002-123.png"), own_copy)
+        image = gradient()
+        image.info["parameters"] = SECRET
+        result = types.SimpleNamespace(images=[image], comments="")
+        script.postprocess(own_copy, result, True)
+        self.assertIn("1 image(s) could NOT be cleaned", result.comments)
+        self.assertNotIn("parameters", image.info)
+        self.assertEqual(len(forge_stubs.WARNINGS), 2)
+        # Wan videos (Forge Neo): the copy leaves the videos of the batches before to p, which
+        # cleans each video of the job once.
+        self.opts.outdir_videos = ""
+        calls = []
+        with self.fake_ffmpeg(calls):
+            p = HostP()
+            script.process(p, True)
+            self.write_video("00001-1.mp4")
+            adetailer_batch(p)
+            last = self.write_video("00002-1.mp4")
+            script.postprocess(p, types.SimpleNamespace(images=[], comments="", video_path=last), True)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(p._mr_failed, [])
 
     # ---- console log
     def test_auto_clean_works_on_a_console_that_is_not_utf8(self):
@@ -2303,6 +2464,15 @@ class BatchFromDirectory(Base):
             for name in ("x_clean.png", "y.avif"):
                 self.assertIn(f"<code>{html.escape(os.path.join(day, name))}</code>", report)
                 self.assertIn(os.path.join(self.tmp, "copies", day, name), console.getvalue())
+        # With images to clean next to them, the full summary names them with their folder too.
+        for day in days[:2]:
+            gradient().save(self.path("copies", day, "z.png"), pnginfo=png_info(parameters=SECRET))
+        with contextlib.redirect_stdout(io.StringIO()):
+            report = self.mr.clean_directory(os.path.join(self.tmp, "copies"), True)
+        self.assertIn("cleaned: 2 — errors: 0", report)
+        for day in days[:2]:
+            for name in ("x_clean.png", "y.avif"):
+                self.assertIn(f"<code>{html.escape(os.path.join(day, name))}</code>", report)
         # The buttons that clean one image still name it alone.
         self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
         _, status = self.mr.ib_delete_metadata(os.path.join(top, days[0], "grid-0000.png"))
@@ -2910,6 +3080,46 @@ class UploadsAndButtons(Base):
         self.assertIn("No images in a supported format.", status)
         self.assertFalse(files.get("visible"))
 
+    def test_an_upload_is_not_decoded_to_learn_its_format(self):
+        # Forge Neo loads an image plugin (JPEG XL) that decodes the whole image while it opens
+        # it: an upload without a supported extension (a .jxl picked with "All files") was
+        # decoded before any size check (hundreds of MB for a file of a few KB), only to be
+        # refused. Only the formats cleaned here may be opened to read the format.
+        opened = []
+
+        class DecodesWhenOpened(ImageFile.ImageFile):
+            format = "MRPROBE"
+
+            def _open(self):
+                opened.append(self.fp.tell())
+                raise SyntaxError("not a format cleaned here")
+
+        def unregister():
+            Image.OPEN.pop("MRPROBE", None)
+            if "MRPROBE" in Image.ID:
+                Image.ID.remove("MRPROBE")
+
+        Image.init()
+        Image.register_open("MRPROBE", DecodesWhenOpened, lambda prefix: prefix[:8] == b"MRPROBE!")
+        self.addCleanup(unregister)
+        probe = self.path("upload", "x.fake")
+        with open(probe, "wb") as fh:
+            fh.write(b"MRPROBE!" + bytes(64))
+        with self.assertRaises(Exception):  # the plugin is registered and reached by a plain open
+            Image.open(probe)
+        opened.clear()
+        status, _, download = self.mr.clean_single(probe)
+        self.assertIn("Unsupported image format.", status)
+        status, files = self.mr.clean_batch([probe])
+        self.assertIn("No images in a supported format.", status)
+        self.assertEqual(opened, [])
+        # A phone JPEG with a second image (MPO) under a cut name is still read as a JPEG.
+        mpo = self.path("upload", "photo.jp")
+        noise().save(mpo, format="MPO", save_all=True, append_images=[gradient()])
+        with Image.open(mpo) as im:
+            self.assertEqual(im.format, "MPO")
+        self.assertEqual(self.mr._upload_name(mpo), "photo.jpg")
+
     def test_single_image_shows_no_broken_preview_of_a_tiff(self):
         # Browsers other than Safari cannot show a TIFF: the "Cleaned image" preview of a
         # cleaned scan.tif was a broken-image icon next to "Done".
@@ -3090,6 +3300,44 @@ class UploadsAndButtons(Base):
         self.assertIn("portrait_clean_clean.png", status)
         self.assertNoSecret(os.path.join(folder, "portrait_clean_clean.png"))
         self.assertTrue(raw(dirty) == kept)
+
+    def test_copy_named_file_the_image_library_cannot_open_is_never_called_clean(self):
+        # Copy mode: a copy-named PNG with the prompt that the image library refuses to open (a
+        # compressed text chunk over 1 MiB once inflated, a text chunk with a bad checksum) or a
+        # damaged file was called "already a clean copy": no copy made, the prompt still inside.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        folder = os.path.dirname(self.path("lib", "w_clean.png"))
+        info = png_info(parameters=SECRET)
+        info.add_text("workflow", (SECRET + " ") * (PngImagePlugin.MAX_TEXT_CHUNK // len(SECRET) + 1), zip=True)
+        gradient().save(os.path.join(folder, "w_clean.png"), pnginfo=info)
+        buf = io.BytesIO()
+        gradient().save(buf, format="PNG")
+        data = buf.getvalue()
+        bad = bytearray(png_chunk(b"tEXt", b"parameters\x00" + SECRET_B))
+        bad[-1] ^= 0xFF  # a wrong checksum: the prompt is still readable in the file
+        with open(os.path.join(folder, "crc_clean.png"), "wb") as fh:
+            fh.write(data[:33] + bytes(bad) + data[33:])  # after the signature and IHDR
+        with open(os.path.join(folder, "broken_clean.png"), "wb") as fh:
+            fh.write(b"not an image " + SECRET_B)
+        before = {name: raw(os.path.join(folder, name)) for name in os.listdir(folder)}
+        for name in ("w_clean.png", "crc_clean.png"):
+            with self.assertRaises(Exception):
+                Image.open(os.path.join(folder, name))
+        # Batch from Directory names the two PNG files among the copies that still hold metadata.
+        report = self.mr.clean_directory(folder, False)
+        for name in ("w_clean.png", "crc_clean.png"):
+            self.assertIn(f"<code>{name}</code>", report)
+        with contextlib.redirect_stderr(io.StringIO()):
+            _, status = self.mr.ib_delete_metadata(os.path.join(folder, "w_clean.png"))
+            self.assertNotIn("already a clean copy", status)
+            self.assertIn("w_clean_clean.png", status)
+            self.assertNoSecret(os.path.join(folder, "w_clean_clean.png"))
+            for name in ("crc_clean.png", "broken_clean.png"):
+                _, status = self.mr.ib_delete_metadata(os.path.join(folder, name))
+                self.assertNotIn("already a clean copy", status)
+                self.assertIn(f"Error while cleaning <code>{name}</code>", status)
+        self.assertTrue({name: raw(os.path.join(folder, name)) for name in before} == before)
+        self.assertEqual(sorted(os.listdir(folder)), sorted(before) + ["w_clean_clean.png"])
 
     def image_browser_tab(self):
         """The components the Image Browser creates for one of its tabs, in its order, handed to

@@ -6,7 +6,8 @@ Only what scripts/metadata_stripper.py touches is modelled: settings (`shared.op
 + `OptionInfo`), the job state (`shared.state`), the command-line flags
 (`shared.cmd_opts`), the `Script` base class, callback
 registration, the modules of the loaded extension scripts
-(`script_loading.loaded_scripts`, empty: a test adds the ones it needs), and the
+(`script_loading.loaded_scripts`, empty: a test adds the ones it needs), the file name
+patterns of the web UI's saves (`images.FilenameGenerator`), and the
 Gradio components/events used to build the UI (recorded, never rendered).
 
 The fake gradio emulates one Gradio version (`load_extension(..., gradio_version=...)`,
@@ -139,6 +140,17 @@ class Script:
     pass
 
 
+class FilenameGenerator:
+    """modules.images.FilenameGenerator: fills in a file name pattern (here only the hosts'
+    default ones, [seed] and [prompt_spaces])."""
+
+    def __init__(self, p, seed, prompt, image, zip=False, basename=""):
+        self.p, self.seed, self.prompt, self.image, self.basename = p, seed, prompt, image, basename
+
+    def apply(self, x):
+        return x.replace("[seed]", str(self.seed)).replace("[prompt_spaces]", str(self.prompt))
+
+
 OPTS = Options(_infos={})
 STATE = types.SimpleNamespace(job="", job_timestamp="0", job_count=0, time_start=None)
 CMD_OPTS = types.SimpleNamespace(hide_ui_dir_config=False, no_gradio_queue=False)  # command-line flags (shared.cmd_opts)
@@ -147,6 +159,8 @@ shared = types.ModuleType("modules.shared")
 scripts = types.ModuleType("modules.scripts")
 script_callbacks = types.ModuleType("modules.script_callbacks")
 script_loading = types.ModuleType("modules.script_loading")
+images = types.ModuleType("modules.images")
+images.FilenameGenerator = FilenameGenerator
 script_loading.loaded_scripts = {}  # script path -> module of every script the web UI loaded
 shared.opts, shared.OptionInfo, shared.state, shared.cmd_opts = OPTS, OptionInfo, STATE, CMD_OPTS
 scripts.Script, scripts.AlwaysVisible = Script, object()
@@ -157,6 +171,7 @@ for _cb in ("on_image_saved", "on_before_image_saved", "on_ui_tabs", "on_ui_sett
             (lambda name: lambda fn: REGISTERED.setdefault(name, []).append(fn))(_cb))
 modules.shared, modules.scripts, modules.script_callbacks = shared, scripts, script_callbacks
 modules.script_loading = script_loading
+modules.images = images
 
 
 def load_extension(images_root: str, gradio_version: str = "4.40.0"):
@@ -169,6 +184,7 @@ def load_extension(images_root: str, gradio_version: str = "4.40.0"):
         "modules.scripts": scripts,
         "modules.script_callbacks": script_callbacks,
         "modules.script_loading": script_loading,
+        "modules.images": images,
     })
     for key in list(vars(OPTS)):
         if key != "_infos":

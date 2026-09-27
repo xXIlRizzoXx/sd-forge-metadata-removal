@@ -295,7 +295,11 @@ versioning follows [SemVer](https://semver.org/).
   memory, which the extension no longer lets it do).
 - **Copy mode**: the Image Browser **Delete metadata** button on a clean copy (the Image
   Browser lists it next to its original) says it is already a clean copy: it wrote
-  `a_clean_clean.png`, then `a_clean_clean_clean.png`, one more file on every click.
+  `a_clean_clean.png`, then `a_clean_clean_clean.png`, one more file on every click. A
+  copy-named image that still holds metadata, or that cannot be read (e.g. a damaged file, or
+  a PNG whose compressed text is over 1 MiB once unpacked), still gets a clean copy or an
+  error message, never "already a clean copy"; *Batch from Directory* names such a PNG among
+  the copies that still hold metadata.
 - A **dedicated folder name** that is not text in the settings (e.g. a number in
   `config.json` edited by hand, or set through the API) now counts as `Metadata Removal`:
   every upload, the PNG Info button and every *Batch from Directory* run, in any save mode,
@@ -312,7 +316,9 @@ versioning follows [SemVer](https://semver.org/).
   (e.g. with a prompt in Chinese or Russian in it): the web UI cuts such a name and it loses
   its `.png` or `.jpg`, so the image was refused as "Unsupported image format." (and left out
   of *Batch Process* without a word). Its format is now read from the file, and the clean copy
-  gets the matching ending.
+  gets the matching ending. Only the formats it cleans are tried, so an upload in another
+  format (e.g. a JPEG XL image on Forge Neo, whose image library decodes it whole just to open
+  it) is refused without being decoded first.
 - **Single Image** no longer shows a broken preview of a cleaned **TIFF** (web browsers other
   than Safari cannot show one): the preview is left out and the message says why; the
   download is unchanged.
@@ -329,6 +335,19 @@ versioning follows [SemVer](https://semver.org/).
   Tab Order*, txt2img, img2img, Extras and Metadata Removal, in this order. They said to add
   Metadata Removal right after Extras, but that list is empty on a new install, and a tab
   added to it alone became the first tab, before txt2img.
+- **Automatic cleaning** with **ADetailer** enabled: the warning below the gallery about a
+  file that could not be cleaned appears once. ADetailer runs the steps of the other
+  extensions again on copies of the generation, so the warning appeared twice (Batch count 2
+  or more), or not at all for the *SD upscale* *Save to Extras folder* image and for PiD
+  results after the first batch.
+- **Wan videos** (Forge Neo) with *Append an ascending number to the filename* off: a video
+  the generation writes over an older one with the same name (the same seed generated again)
+  is cleaned too. With Batch count 2 or more, every video but the last one kept the prompt,
+  and nothing was reported.
+- An **animated PNG or WebP** that cannot be written back as an animation (e.g. on
+  AUTOMATIC1111 an APNG frame shown for 65.5 seconds or more) is listed as an error and left
+  as it is: it was saved as its first frame alone and reported as cleaned, so in overwrite
+  mode the animation was lost. Only a GIF still falls back to one clean still frame.
 
 ## [1.0.0] — 2026-06-25
 

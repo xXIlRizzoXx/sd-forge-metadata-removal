@@ -21,9 +21,10 @@ What it adds:
      off the sidecar is written as the web UI would, replacing a file with that
      name). The videos of Wan models
      (Forge Neo) are rewritten without their metadata by a stream copy with the
-     web UI's own ffmpeg. A file that could not be cleaned is reported below the
-     image gallery (and in the console; only there for the X/Y/Z plot's images
-     after the first cell).
+     web UI's own ffmpeg (also one written over an older video with the same name, when
+     "Append an ascending number to the filename" is off). A file that could not be
+     cleaned is reported below the image gallery (and in the console; only there for
+     the X/Y/Z plot's images after the first cell).
 
   2) A top-level "Metadata Removal" tab (between «Extras» and «PNG Info» once it is placed
      there in Settings → UI Tab Order) with three Extras-style sub-tabs:
@@ -69,7 +70,8 @@ three modes (an unknown value counts as the default):
   - "Save a clean copy in the same folder": the copy has a suffix in its name. Images
     whose name ends with the suffix are treated as clean copies (the summary counts them
     and names any that still holds metadata a new cleaning would remove, without its
-    original next to it; the Image Browser button makes no copy of a clean copy).
+    original next to it; the Image Browser button makes no copy of a clean copy, but one
+    that holds such metadata or cannot be read is copied clean or reported as an error).
   - "Overwrite the original image": a <name>.txt next to an image that still holds the
     prompt (the web UI's "save_txt" file) is reported, never deleted; the image keeps
     its modification date (and on Windows its Hidden flag), a file symlink has the image
@@ -80,7 +82,8 @@ three modes (an unknown value counts as the default):
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones.
 Single Image, Batch Process and the PNG Info button work on uploads: they always save
 into the dedicated folder. An upload whose name the web UI cut to 200 bytes (a long one
-loses its .png or .jpg) is cleaned by the format read from the file.
+loses its .png or .jpg) is cleaned by the format read from the file (only the formats
+cleaned here are tried: a file in another one is refused without being decoded).
 
 What is removed (everything the "PNG Info" tab could read, except a prompt hidden in
 the pixels, see below):
@@ -113,7 +116,9 @@ What is kept:
     displays as it is stored).
   - Every frame of an animation (with its timings and loop) and every page of a
     multi-page TIFF, each page upright (the PNG Info button: an 8-bit PNG of the first
-    frame, on AUTOMATIC1111 without transparency, see 4).
+    frame, on AUTOMATIC1111 without transparency, see 4). An animated PNG or WebP that
+    cannot be written as an animation (e.g. on AUTOMATIC1111 an APNG frame of 65.5 s or
+    more) is reported as an error and left as it is; only a GIF becomes one clean frame.
   - The real format of a file whose name says otherwise (e.g. a PNG named .jpg; one in a
     format not written here, e.g. an AVIF or ICO named .jpg, follows its name, or becomes a
     PNG where that would lose its transparency or frames), and on Linux/macOS the
@@ -671,7 +676,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
 
     Writes to a temporary file first and then replaces it, so an interruption
     never leaves a corrupted file in place of the original.
-    Animated images (GIF/WEBP/APNG) keep all frames, timings and the loop;
+    Animated images (GIF/WEBP/APNG) keep all frames, timings and the loop (an APNG or WebP
+    the encoder cannot write raises; a GIF falls back to one clean frame);
     for PNG the rewrite is lossless. A multi-page TIFF keeps every page; a 16-bit colour TIFF
     raises ValueError (Pillow reads it with 8 bits per sample). The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
@@ -802,8 +808,12 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             try:
                 frames[0].save(tmp, format=out_format, **anim_kwargs)
             except Exception:
-                # Robust fallback: if the animation encoder still fails, save a single
-                # CLEAN frame (what matters is removing the metadata).
+                # Robust fallback for a GIF only: if the GIF encoder still fails, save a single
+                # CLEAN frame (what matters is removing the metadata). An APNG or WebP (e.g. an
+                # APNG frame of 65.5 s or more, which Pillow 9.5 cannot write) is not flattened
+                # in silence: the error keeps the original untouched, as for a TIFF.
+                if out_format != "GIF":
+                    raise
                 _save_static(frames[0], tmp, out_format, save_kwargs)
         elif png16:
             _save_png16(src_path, tmp, png16)
@@ -936,7 +946,9 @@ def _removable_metadata(path: str):
     """The metadata a new cleaning of the file would remove, found without decoding the image
     (quick enough for every clean copy of a folder, checked before its progress bar starts): what
     Pillow reads when it opens the file and, for a PNG, its text chunks wherever they are. A
-    prompt hidden in the pixels is not looked for: cleaning cannot remove it."""
+    prompt hidden in the pixels is not looked for: cleaning cannot remove it. None when the file
+    cannot be read (unknown, never "nothing to remove"), unless it is a PNG with text chunks
+    (e.g. one Pillow refuses to open: a huge compressed text, a damaged chunk)."""
     try:
         with Image.open(path) as im:
             leftovers = [key for key in _LEAK_KEYS if key in im.info]
@@ -946,7 +958,7 @@ def _removable_metadata(path: str):
             if tagv2:  # the TIFF tags checked by _residual_metadata
                 leftovers += [f"tiff:{t}" for t in (270, 305, 315, 33432, 700, 33723, 37510) if t in tagv2]
     except Exception:
-        return []
+        return _png_text_keys(path) or None
     return leftovers
 
 
@@ -1160,13 +1172,19 @@ def _video_folder():
 
 
 def _video_files(folder):
-    """{normalized path: path} of the videos in folder; None if it cannot be read."""
+    """{normalized path: (path, (modification time, size))} of the videos in folder; None if it
+    cannot be read."""
     found = {}
     try:
         with os.scandir(folder) as entries:
             for entry in entries:
                 if os.path.splitext(entry.name)[1].lower() in _VIDEO_EXTS and entry.is_file():
-                    found[os.path.normcase(os.path.abspath(entry.path))] = entry.path
+                    try:
+                        st = entry.stat()
+                        sig = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        sig = None
+                    found[os.path.normcase(os.path.abspath(entry.path))] = (entry.path, sig)
     except FileNotFoundError:
         pass  # the web UI creates it with the first video
     except OSError:
@@ -1174,17 +1192,48 @@ def _video_files(folder):
     return found
 
 
+def _own_video_names(p, folder):
+    """{normalized path} of the videos of this job that the web UI names without a number (the
+    setting "Append an ascending number to the filename" off): named after the file name pattern
+    alone (e.g. the seed), each one is written over a video with that name left by an earlier run
+    (the same seed generated again). Named as the web UI's images.save_video names them, one per
+    Batch count; empty when the names are new anyway or cannot be known."""
+    opts = shared.opts
+    if getattr(opts, "save_images_add_number", True):
+        return set()  # every video gets a new name
+    try:
+        from modules.images import FilenameGenerator
+        pattern = (getattr(opts, "samples_filename_pattern", "")
+                   or ("[seed]" if getattr(opts, "save_to_dirs", True) else "[seed]-[prompt_spaces]"))
+        ext = getattr(opts, "video_container", "mp4")
+        size = max(int(getattr(p, "batch_size", 1) or 1), 1)  # a Wan video: its frames are the batch
+        names = set()
+        for seed, prompt in zip(p.all_seeds[::size], p.all_prompts[::size]):  # each batch's first
+            name = FilenameGenerator(p, seed, prompt, image=None, basename="").apply(pattern)
+            if name:
+                names.add(os.path.normcase(os.path.abspath(os.path.join(folder, f"{name}.{ext}"))))
+        return names
+    except Exception:
+        return set()
+
+
 def _job_videos(p, processed):
     """The videos this job wrote: the ones new in the videos folder since process() (one
-    per Batch count), plus processed.video_path (the last one). Older videos are never
-    touched."""
+    per Batch count), the ones it wrote over a video with the same name (see _own_video_names),
+    plus processed.video_path (the last one). Older videos are never touched."""
     found = {}
     snapshot = getattr(p, "_mr_videos", None)
     if snapshot:
         folder, before = snapshot
-        for key, path in (_video_files(folder) or {}).items():
+        rewritten = {}
+        for key, (path, sig) in (_video_files(folder) or {}).items():
             if key not in before:
                 found[key] = path
+            elif before[key][1] != sig:  # a file with that name written again during the job
+                rewritten[key] = path
+        if rewritten:
+            for key in _own_video_names(p, folder) & set(rewritten):
+                found[key] = rewritten[key]
     last = getattr(processed, "video_path", None)
     if isinstance(last, str) and os.path.isfile(last):
         found.setdefault(os.path.normcase(os.path.abspath(last)), last)
@@ -1325,6 +1374,11 @@ class MetadataRemovalScript(scripts.Script):
         return [enabled]
 
     def process(self, p, enabled):
+        # ADetailer runs process() again on a copy of the p this job already set up (and
+        # postprocess() on another copy, see there): such a copy never takes p's place as the
+        # job's p, where saves made without a p report their failures.
+        copy_of_job = getattr(p, "_mr_owner", id(p)) != id(p)
+        p._mr_owner = id(p)
         # Read by the global callbacks _on_before_image_saved / _on_image_saved.
         p._mr_enabled = bool(enabled)
         p._mr_stripped = []
@@ -1333,11 +1387,15 @@ class MetadataRemovalScript(scripts.Script):
         folder = _video_folder() if p._mr_enabled else None
         videos = _video_files(folder) if folder else None
         p._mr_videos = (folder, videos) if videos is not None else None
-        _remember_job(p._mr_enabled, p)
+        if not copy_of_job:
+            _remember_job(p._mr_enabled, p)
 
     def postprocess(self, p, processed, enabled):
         if not getattr(p, "_mr_enabled", False):
             return
+        # ADetailer calls postprocess() on a copy of the job's p before the first image of every
+        # batch: the copy shares p's lists, and p itself lists the job's videos and failures.
+        own = getattr(p, "_mr_owner", id(p)) == id(p)
 
         # The hires-fix Upscale button: its images go back into the gallery of the generation
         # they upscale, whose Save copies then carry the infotexts recorded here.
@@ -1365,7 +1423,7 @@ class MetadataRemovalScript(scripts.Script):
 
         # Videos (Forge Neo, Wan models) never reach the image callbacks and carry the
         # infotext in their "description" tag.
-        for video in _job_videos(p, processed):
+        for video in (_job_videos(p, processed) if own else ()):
             try:
                 _strip_video(video)
             except Exception as e:
@@ -1376,7 +1434,7 @@ class MetadataRemovalScript(scripts.Script):
         if getattr(p, "_mr_result", None) is None:
             p._mr_result = processed  # not reset by process(): the first result made with this p
         failed = getattr(p, "_mr_failed", []) or []
-        if failed:
+        if failed and own:
             _log("WARNING: %d image(s) could NOT be cleaned "
                  "and may still contain metadata:" % len(failed))
             for f in failed:
@@ -1798,12 +1856,14 @@ def _upload_name(path: str):
     """The name an uploaded image is cleaned under, or None when it is not an image in a
     supported format. Gradio cuts the name of an upload to 200 bytes from its end, so a long
     one (e.g. with a prompt in Chinese or Russian) arrives without its extension: the format
-    is then read from the file and its extension added."""
+    is then read from the file and its extension added. Only the formats cleaned here are tried
+    (an MPO opens as a JPEG): some plugins, e.g. Forge Neo's JPEG XL one, decode the whole image
+    while opening it, before any size check."""
     name = os.path.basename(path)
     if _is_supported(name):
         return name
     try:
-        with Image.open(path) as im:
+        with Image.open(path, formats=("PNG", "JPEG", "WEBP", "TIFF", "BMP", "GIF")) as im:
             fmt = im.format
     except Exception:
         return None
@@ -2379,10 +2439,11 @@ def ib_delete_metadata(img_file_name):
         mode, suffix = _output_settings()
         name = os.path.basename(path)
         if (mode == MODE_COPY and os.path.splitext(name)[0].endswith(suffix)
-                and not _removable_metadata(path)):
+                and _removable_metadata(path) == []):
             # A clean copy (the Image Browser lists it next to its original): copying it again
             # would only add a_clean_clean.png. As Batch from Directory, it is left as it is; one
-            # that still holds metadata a cleaning removes gets a clean copy below.
+            # that still holds metadata a cleaning removes gets a clean copy below, and one that
+            # cannot be read (None) is not called clean: it is cleaned or reported as an error.
             _log(f"Image Browser: {name} is already a clean copy, no new copy made")
             residual = [path] if _residual_metadata(path) else []
             return gr.update(), _msg(f"<code>{html.escape(name)}</code> is already a clean copy (its name ends "

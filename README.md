@@ -30,8 +30,10 @@ The extension works in **four places**:
      off its setting in *Settings → Saving images/grids* (on by default) if you share that
      folder.
      With a **Wan** video model (Forge Neo) the generated **video** is rewritten without its
-     metadata too, by a lossless stream copy with the web UI's own `ffmpeg`; the `.txt` the
-     web UI's *save_txt* option writes next to a video is not removed.
+     metadata too, by a lossless stream copy with the web UI's own `ffmpeg` (also a video
+     written over an older one with the same name, when *Append an ascending number to the
+     filename* is off); the `.txt` the web UI's *save_txt* option writes next to a video is
+     not removed.
      If a file cannot be cleaned, a warning appears **below the image gallery** (see
      *Security and robustness* for the few cases where only the console lists it).
 
@@ -99,8 +101,8 @@ modes**:
   and names any that still holds metadata a new cleaning would remove while its original is
   not next to it (a prompt hidden in the pixels, which cleaning cannot remove, is reported
   when the copy is made). The Image Browser button on such an image says it is already a
-  clean copy instead of copying it again (one that still holds such metadata gets a clean
-  copy, the image itself stays intact).
+  clean copy instead of copying it again (one that still holds such metadata, or that cannot
+  be read, gets a clean copy or an error message; the image itself stays intact).
 - **Overwrite the original image** → rewrites the file directly, no copies. The file keeps
   its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
   Through a file symlink, the image it points to is rewritten and the link stays (a link to a
@@ -139,7 +141,8 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > a **downloadable copy** (they cannot overwrite files on your disk, because they don't
 > know their origin). The web UI cuts the name of an uploaded file to 200 bytes, so a long
 > one (e.g. with a prompt in Chinese or Russian) arrives without its `.png` or `.jpg`: the
-> format is then read from the file itself, and the clean copy gets the matching ending.
+> format is then read from the file itself, and the clean copy gets the matching ending (only
+> the formats it cleans are tried: a file in another format is refused without being decoded).
 
 ## What is removed
 
@@ -282,7 +285,9 @@ publication) and includes several protections:
   web UI or an extension has raised its limit (e.g. the *X/Y/Z plot* does when it runs); such
   an image is reported as not cleaned.
 - **Animated GIFs**: if the encoder can't save the animation, it falls back to a single
-  **still-cleaned** frame (the image never stays with its metadata).
+  **still-cleaned** frame (the image never stays with its metadata). An animated PNG or WEBP
+  that can't be saved as an animation (e.g. on AUTOMATIC1111 an APNG frame shown for 65.5
+  seconds or more) is instead listed as an error and left as it is.
 - **Paths**: the dedicated folder name is reduced to a simple name, so a wrong value in
   Settings cannot write outside the images root, and a copy suffix that is not a plain name
   part is not used, so a copy is never written into another folder; with *Include
