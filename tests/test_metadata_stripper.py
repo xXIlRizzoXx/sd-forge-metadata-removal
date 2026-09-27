@@ -1229,6 +1229,46 @@ class CoreCleaning(Base):
             with self.assertRaises(ValueError):
                 self.mr._check_bomb((30000, 30000))
 
+    def test_animation_with_too_many_frames_is_refused_without_output(self):
+        # A file of a few tens of KB can declare thousands of frames, each decoded whole: the
+        # frame cap refuses it before any frame is decoded. Consecutive frames differ, so the
+        # image library keeps them all.
+        frames = [Image.new("P", (2, 2), i % 2) for i in range(self.mr._MAX_FRAMES + 1)]
+        for f in frames:
+            f.putpalette([255, 0, 0, 0, 0, 255])
+        src = self.path("in", "many.gif")
+        frames[0].save(src, save_all=True, append_images=frames[1:], duration=20, loop=0, comment=SECRET_B)
+        with Image.open(src) as im:
+            self.assertEqual(im.n_frames, self.mr._MAX_FRAMES + 1)
+        before = raw(src)
+        dst = self.path("out", "many.gif")
+        with self.assertRaisesRegex(ValueError, "too many frames"):
+            self.mr.strip_file(src, dst)
+        self.assertEqual(os.listdir(os.path.dirname(dst)), [])  # no output, no temporary file
+        self.assertTrue(raw(src) == before)
+
+    def test_animation_over_the_total_pixel_budget_is_refused_without_output(self):
+        # Below the frame cap, the pixels of all frames together are capped too (a big canvas in
+        # every frame). A lower budget stands in for the real one, which only a decode of about
+        # 1 GB could reach.
+        frames = [Image.new("P", (16, 16), i % 2) for i in range(3)]
+        for f in frames:
+            f.putpalette([255, 0, 0, 0, 0, 255])
+        src = self.path("in", "big.gif")
+        frames[0].save(src, save_all=True, append_images=frames[1:], duration=20, loop=0, comment=SECRET_B)
+        before = raw(src)
+        dst = self.path("out", "big.gif")
+        with mock.patch.object(self.mr, "_MAX_ANIM_TOTAL_PIXELS", 2 * 16 * 16), \
+                self.assertRaisesRegex(ValueError, "total-pixel"):
+            self.mr.strip_file(src, dst)
+        self.assertEqual(os.listdir(os.path.dirname(dst)), [])  # no output, no temporary file
+        self.assertTrue(raw(src) == before)
+        with mock.patch.object(self.mr, "_MAX_ANIM_TOTAL_PIXELS", 3 * 16 * 16):  # just enough
+            self.mr.strip_file(src, dst)
+        self.assertNoSecret(dst)
+        with Image.open(dst) as out:
+            self.assertEqual(out.n_frames, 3)
+
     def test_residual_check_detects_metadata(self):
         src = self.path("in", "a.png")
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
@@ -3216,6 +3256,10 @@ class UploadsAndButtons(Base):
             for name in ("phone.heic", "notes"):
                 self.assertIn(f"<li><code>{name}</code></li>", status)
                 self.assertIn(name, console.getvalue())
+            # The reason given for an upload, not the one of Batch from Directory (formats the web
+            # UI saves, videos), which does not fit a text file.
+            self.assertIn("not an image in a supported format (PNG, JPEG, WEBP, BMP, TIFF, GIF)", status)
+            self.assertNotIn("AVIF, JXL, HEIF", status)
             self.assertIn("#d97706", status)  # the warning colour, not the all-good one
             self.assertNotIn("#3b82f6", status)
             self.assertEqual(files.get("value"), [clean])
@@ -3223,11 +3267,25 @@ class UploadsAndButtons(Base):
         status, files = self.mr.clean_batch([heic])
         self.assertIn("No images in a supported format.", status)
         self.assertIn("<li><code>phone.heic</code></li>", status)
+        self.assertIn("not an image in a supported format (PNG, JPEG, WEBP, BMP, TIFF, GIF)", status)
+        self.assertNotIn("AVIF, JXL, HEIF", status)
         self.assertFalse(files.get("visible"))
         weird = self.path("upload", "a&b.heic")  # a name is shown as text, not as HTML
         shutil.copyfile(heic, weird)
         status, _ = self.mr.clean_batch([one, weird])
         self.assertIn("<code>a&amp;b.heic</code>", status)
+        # An image the image library reads but that is not cleaned here (a TGA) is named too; it
+        # is not saved as sticker.tga.png, and Single Image refuses it.
+        tga = self.path("upload", "sticker.tga")
+        gradient().save(tga, format="TGA", id_section=SECRET_B)
+        status, files = self.mr.clean_batch([one, tga])
+        self.assertIn("Images received: 2 — cleaned: 1 — errors: 0 — not supported: 1.", status)
+        self.assertIn("<li><code>sticker.tga</code></li>", status)
+        self.assertEqual(files.get("value"), [clean])
+        status, _, download = self.mr.clean_single(tga)
+        self.assertIn("Unsupported image format.", status)
+        self.assertFalse(download.get("visible"))
+        self.assertEqual(os.listdir(os.path.dirname(clean)), ["one.png"])
 
     def test_an_upload_whose_name_lost_its_extension_is_cleaned(self):
         # Gradio cuts an uploaded file's name to 200 bytes from the end: a name holding a long
@@ -3251,7 +3309,7 @@ class UploadsAndButtons(Base):
         gradient().save(one, pnginfo=png_info(parameters=SECRET))
         for shape in (str, lambda p: types.SimpleNamespace(name=p)):  # Gradio 4, Gradio 3
             status, files = self.mr.clean_batch([shape(p) for p in (one, long_png, long_jpg)])
-            self.assertIn("Images received: 3 — cleaned: 3 — errors: 0", status)
+            self.assertIn("Images received: 3 — cleaned: 3 — errors: 0.", status)  # nothing "not supported"
             self.assertEqual(files.get("value"), [os.path.join(out, "one.png"), os.path.join(out, cut + ".png"),
                                                   os.path.join(out, part + ".jpg")])
             for dst in files.get("value"):
@@ -3548,6 +3606,24 @@ class UploadsAndButtons(Base):
         _, status = self.mr.ib_delete_metadata(dirty)
         self.assertIn("portrait_clean_clean.png", status)
         self.assertEqual(sorted(os.listdir(folder)), listed)
+        # Only a file named like a copy is left as it is: an original without metadata still
+        # gets its copy...
+        gradient().save(os.path.join(folder, "b.png"))
+        _, status = self.mr.ib_delete_metadata(os.path.join(folder, "b.png"))
+        self.assertNotIn("already a clean copy", status)
+        self.assertIn("Clean copy saved as <code>b_clean.png</code>", status)
+        self.assertNoSecret(os.path.join(folder, "b_clean.png"))
+        # ...and only in copy mode: the other modes clean a file named like a copy as any other
+        # (the dedicated folder gets its copy, overwrite mode cleans it in place).
+        self.opts.mr_output_mode = self.mr.MODE_FOLDER
+        _, status = self.mr.ib_delete_metadata(os.path.join(folder, "a_clean.png"))
+        self.assertNotIn("already a clean copy", status)
+        self.assertIn("Cleaned copy saved in", status)
+        self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "a_clean.png"))
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        _, status = self.mr.ib_delete_metadata(os.path.join(folder, "a_clean.png"))
+        self.assertNotIn("already a clean copy", status)
+        self.assertIn("Metadata removed from <code>a_clean.png</code> (original overwritten).", status)
 
     def test_image_browser_button_makes_no_copy_of_a_copy_in_the_dedicated_folder(self):
         # Default mode, the Image Browser showing the dedicated folder (its Others tab, or a tab
