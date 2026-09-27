@@ -378,6 +378,21 @@ versioning follows [SemVer](https://semver.org/).
 - **Overwrite mode**: a `.txt` file shared by an image and its JPG copy (*Save copies of large
   images as JPG*) is named once in the *Batch from Directory* summary and in the console: it
   was named twice and counted as two files that still hold the prompt.
+- The Image Browser **Delete metadata** button in the default dedicated-folder mode, on an
+  image already in the dedicated folder (e.g. shown in the Image Browser's *Others* tab) that
+  holds no metadata a cleaning would remove, says so and makes no new copy: it encoded a JPEG
+  or WEBP copy there once more as `x_1.webp`, then `x_1_1.webp`, …, one more file and a little
+  more lost detail on every click. One that still holds such metadata still gets a clean copy.
+- The **PNG Info** **Remove metadata** button keeps the identical clean copy already in the
+  dedicated folder: every click, or the image loaded again later, added a byte-identical
+  `photo_1.png`, `photo_2.png`, … (`cleaned_1.png`, … on AUTOMATIC1111). A different picture
+  under the same name still gets a numeric suffix and never replaces the other one.
+- Documentation: the text below the **automatic cleaning** checkbox, the README and the
+  description at the top of the source file now say that file and folder names are not
+  changed: they follow the web UI's naming settings, so the default image name holds the
+  seed, and with *Save images to a subdirectory* off (and an empty file name pattern), a
+  prompt token such as `[prompt_words]` in a name pattern or an empty folder name pattern,
+  the prompt's words too. They said only that every image is saved without prompt.
 
 ## [1.0.0] — 2026-06-25
 

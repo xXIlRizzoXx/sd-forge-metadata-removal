@@ -24,7 +24,11 @@ What it adds:
      web UI's own ffmpeg (also one written over an older video with the same name, when
      "Append an ascending number to the filename" is off). A file that could not be
      cleaned is reported below the image gallery (and in the console; only there for
-     the X/Y/Z plot's images after the first cell).
+     the X/Y/Z plot's images after the first cell). File and folder names are not
+     changed: they follow the web UI's naming settings, so the default image name holds
+     the seed, and the names hold the prompt's words too with "Save images to a
+     subdirectory" off (and an empty file name pattern), with a prompt token such as
+     [prompt_words] in a name pattern, or with an empty folder name pattern.
 
   2) A top-level "Metadata Removal" tab (between «Extras» and «PNG Info» once it is placed
      there in Settings → UI Tab Order) with three Extras-style sub-tabs:
@@ -66,7 +70,9 @@ three modes (an unknown value counts as the default):
     there instead of adding a duplicate (Batch from Directory saves under the image's path
     relative to the folder it scans when the subfolder structure is kept, the other tools
     at the top of the folder: one image cleaned both ways gets a copy in each place), and
-    two operations running at the same time never take the same name.
+    two operations running at the same time never take the same name. The Image Browser
+    button on an image already in the dedicated folder makes no new copy of it (one that
+    still holds metadata a cleaning would remove gets a clean copy).
   - "Save a clean copy in the same folder": the copy has a suffix in its name (a file already
     under that name is replaced only when it can be a clean copy made here: one with metadata
     of its own, or on Windows one named so in another letter case, is reported as an error and
@@ -1418,6 +1424,8 @@ class MetadataRemovalScript(scripts.Script):
                 "When enabled, every image (and video) generated in this tab is saved without "
                 "prompt, parameters or any other data readable by «PNG Info» "
                 "(the file is cleaned in place). Leave it off to save normally. "
+                "File and folder names are not changed: the default name holds the seed and, with some "
+                "Saving settings (e.g. images not saved to a subdirectory), the prompt's words too. "
                 "A prompt hidden in the pixels themselves (a stealth infotext) cannot be removed: "
                 "such an image is reported below the gallery. "
                 "Copies made later with the gallery's Save and Zip buttons are clean only for the last "
@@ -1879,30 +1887,38 @@ def _clean_into(src: str, out_dir: str, base: str, used):
     first = os.path.join(out_dir, base)
     folder = os.path.dirname(first) or "."
     os.makedirs(folder, exist_ok=True)
-    name, ext = os.path.splitext(base)
+    ext = os.path.splitext(base)[1]
     fd, tmp = _mkstemp(folder, (ext or ".png") + ".tmp")  # the clean file, before choosing its name
     os.close(fd)
     try:
         strip_file(src, tmp, ext)
-        dst, i = first, 1
-        with _DST_LOCK:  # the name is chosen and taken in one step (see _DST_LOCK)
-            while True:
-                if dst not in used and os.path.normcase(dst) not in _DST_BUSY:
-                    if not os.path.lexists(dst):
-                        os.replace(tmp, dst)
-                        used.add(dst)
-                        return dst, False
-                    if os.path.isfile(dst) and _same_bytes(tmp, dst):
-                        used.add(dst)
-                        return dst, True
-                dst = os.path.join(out_dir, f"{name}_{i}{ext}")
-                i += 1
+        return _place_clean(tmp, out_dir, base, used)
     finally:
         if os.path.exists(tmp):
             try:
                 os.remove(tmp)
             except OSError:
                 pass
+
+
+def _place_clean(tmp: str, out_dir: str, base: str, used):
+    """Give the clean file tmp (written in the folder of out_dir/base) its name, as described in
+    _clean_into; returns (path, reused). When an identical file is reused, tmp is left for the
+    caller to remove."""
+    name, ext = os.path.splitext(base)
+    dst, i = os.path.join(out_dir, base), 1
+    with _DST_LOCK:  # the name is chosen and taken in one step (see _DST_LOCK)
+        while True:
+            if dst not in used and os.path.normcase(dst) not in _DST_BUSY:
+                if not os.path.lexists(dst):
+                    os.replace(tmp, dst)
+                    used.add(dst)
+                    return dst, False
+                if os.path.isfile(dst) and _same_bytes(tmp, dst):
+                    used.add(dst)
+                    return dst, True
+            dst = os.path.join(out_dir, f"{name}_{i}{ext}")
+            i += 1
 
 
 def _upload_name(path: str):
@@ -2204,11 +2220,8 @@ def pnginfo_clean(pil_image, fname=""):
             clean.save(tmp, format="PNG", optimize=True)
             if os.path.getsize(tmp) <= 0:
                 raise OSError("the cleaned file is unexpectedly empty (0 bytes)")
-            dst = _unique_dst(out_dir, f"{name}.png", set())
-            try:
-                os.replace(tmp, dst)
-            finally:
-                _release_dst(dst)
+            # same name (+ suffix on collision; an identical earlier copy is reused)
+            dst, _ = _place_clean(tmp, out_dir, f"{name}.png", set())
         finally:
             if os.path.exists(tmp):
                 try:
@@ -2521,8 +2534,21 @@ def ib_delete_metadata(img_file_name):
                                      "was made." + _residual_block(residual), "warn" if residual else "info")
         reused, linked = False, []
         if mode == MODE_FOLDER:
+            ext_dir = _extension_dir()
+            if (_in_folder(_canon(os.path.dirname(path)), _canon(ext_dir), _dir_id(ext_dir))
+                    and _removable_metadata(path) == []):
+                # Already in the dedicated folder (the Image Browser can list it, e.g. in its Others
+                # tab): cleaning it into that folder again would only add x_1.webp, a JPEG or WEBP
+                # encoded once more. As Batch from Directory, it is left as it is; one that still
+                # holds metadata a cleaning removes (e.g. put there by hand) gets a clean copy below.
+                _log(f"Image Browser: {name} is already in the dedicated folder, no new copy made")
+                residual = [path] if _residual_metadata(path) else []
+                return gr.update(), _msg(f"<code>{html.escape(name)}</code> is already in the dedicated folder "
+                                         f"<code>{html.escape(ext_dir)}</code>, with no metadata a cleaning "
+                                         "would remove: no new copy was made." + _residual_block(residual),
+                                         "warn" if residual else "info")
             # original name (+ suffix on collision; an identical earlier copy is reused)
-            dst, reused = _clean_into(path, _extension_dir(), os.path.basename(path), set())
+            dst, reused = _clean_into(path, ext_dir, os.path.basename(path), set())
         else:
             dst = _disk_dst(path, mode, suffix, set())
             taken = _copy_taken(dst, suffix) if mode == MODE_COPY else None

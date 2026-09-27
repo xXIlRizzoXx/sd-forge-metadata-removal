@@ -3404,6 +3404,28 @@ class UploadsAndButtons(Base):
         self.assertEqual(os.path.basename(download.get("value")), "shot.png")
         self.assertEqual(pages(download.get("value"), "RGB"), [("RGB", (48, 32), gradient().tobytes())])
 
+    def test_pnginfo_button_adds_no_duplicate_of_the_same_image(self):
+        # Every click on the same image (or the same image loaded again later) wrote another
+        # byte-identical copy into the dedicated folder: shot.png, shot_1.png, shot_2.png, ...
+        out = self.mr._extension_dir()
+        for _ in range(3):
+            download, status = self.mr.pnginfo_clean(gradient(), "shot.png")
+            self.assertEqual(download.get("value"), os.path.join(out, "shot.png"))
+            self.assertIn("<code>shot.png</code>", status)
+        kept = raw(os.path.join(out, "shot.png"))
+        for _ in range(2):  # another picture under the same name: the next free name, then reused
+            download, status = self.mr.pnginfo_clean(noise(seed=1), "shot.png")
+            self.assertEqual(download.get("value"), os.path.join(out, "shot_1.png"))
+            self.assertIn("<code>shot_1.png</code>", status)
+        self.assertTrue(raw(os.path.join(out, "shot.png")) == kept)
+        # AUTOMATIC1111 passes no name: image A, image B, then A again.
+        names = [os.path.basename(self.mr.pnginfo_clean(img, "")[0].get("value"))
+                 for img in (gradient(), noise(seed=2), gradient())]
+        self.assertEqual(names, ["cleaned.png", "cleaned_1.png", "cleaned.png"])
+        self.assertEqual(files_in(out), ["cleaned.png", "cleaned_1.png", "shot.png", "shot_1.png"])  # no temp file
+        for name in files_in(out):
+            self.assertNoSecret(os.path.join(out, name))
+
     def test_image_browser_button_default_mode_keeps_original(self):
         src = self.path("lib", "00016-385795048.png")
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
@@ -3485,6 +3507,45 @@ class UploadsAndButtons(Base):
         _, status = self.mr.ib_delete_metadata(dirty)
         self.assertIn("portrait_clean_clean.png", status)
         self.assertNoSecret(os.path.join(folder, "portrait_clean_clean.png"))
+        self.assertTrue(raw(dirty) == kept)
+
+    def test_image_browser_button_makes_no_copy_of_a_copy_in_the_dedicated_folder(self):
+        # Default mode, the Image Browser showing the dedicated folder (its Others tab, or a tab
+        # whose folder holds it): the button on a clean copy there encoded it again as a_1.webp,
+        # then a_1_1.webp, ..., one more file and one more lossy generation per click (Batch
+        # from Directory refuses that folder).
+        out = self.mr._extension_dir()
+        lib = os.path.dirname(self.path("lib", "a.webp"))
+        noise(size=(96, 64)).save(os.path.join(lib, "a.webp"), exif=exif_bytes(), quality=80)
+        noise(size=(96, 64)).save(os.path.join(lib, "b.jpg"), exif=exif_bytes(), quality=85, progressive=True)
+        stealth(gradient("RGBA"), SECRET).save(os.path.join(lib, "s.png"), pnginfo=png_info(parameters=SECRET))
+        for name in ("a.webp", "b.jpg", "s.png"):
+            self.mr.ib_delete_metadata(os.path.join(lib, name))
+        self.mr.clean_directory(self.tmp, True)  # also the copies Batch from Directory keeps in subfolders
+        copies = files_in(out)
+        self.assertIn("lib/a.webp", copies)
+        before = {name: raw(os.path.join(out, *name.split("/"))) for name in copies}
+        typed = [out]
+        if out.upper() != out and os.path.isfile(os.path.join(out.upper(), "a.webp")):
+            typed.append(out.upper())  # a tab folder typed in another letter case (Windows)
+        for folder in typed:
+            for name in copies:
+                box, status = self.mr.ib_delete_metadata(os.path.join(folder, *name.split("/")))
+                self.assertEqual(box, {"__type__": "update"}, name)
+                self.assertIn(f"<code>{os.path.basename(name)}</code> is already in the dedicated folder", status)
+                self.assertNotIn("Cleaned copy saved", status)
+                # The prompt hidden in the pixels of s.png (no cleaning removes it) is still reported.
+                self.assertEqual("metadata still detected" in status, name.endswith("s.png"), name)
+        self.assertEqual(files_in(out), copies)
+        self.assertTrue({name: raw(os.path.join(out, *name.split("/"))) for name in copies} == before)
+        # A file there that still holds metadata a cleaning removes (e.g. put there by hand) still
+        # gets a clean copy; the file itself stays as it is.
+        dirty = os.path.join(out, "c.png")
+        noise().save(dirty, pnginfo=png_info(parameters=SECRET))
+        kept = raw(dirty)
+        _, status = self.mr.ib_delete_metadata(dirty)
+        self.assertIn("<code>c_1.png</code>", status)
+        self.assertNoSecret(os.path.join(out, "c_1.png"))
         self.assertTrue(raw(dirty) == kept)
 
     def test_copy_named_file_the_image_library_cannot_open_is_never_called_clean(self):
@@ -3852,7 +3913,7 @@ class UploadsAndButtons(Base):
         self.assertEqual(sorted(colours), [(0, 0, 255), (255, 0, 0)])
         self.assertIn("errors: 0", results["dir"])
         self.assertIn(f"<code>{colours[(0, 0, 255)]}</code>", results["ib"][1])
-        # A PNG Info click still writing its file: an upload of the same name gets another one.
+        # A name handed out and not written yet: an upload of the same name gets another one.
         held = self.mr._unique_dst(out, "photo.png", set())
         upload = self.path("upload", "photo.png")
         gradient().save(upload, pnginfo=png_info(parameters=SECRET))
@@ -4397,6 +4458,30 @@ class PublicTexts(Base):
                         self.assertIn("top of the dedicated folder", block)
                         self.assertIn("relative to the folder", block)
         self.assertEqual(found, ["README.md", "CHANGELOG.md (unreleased)", "module docstring"])
+
+    def test_docs_say_file_names_keep_the_seed_and_can_keep_the_prompt(self):
+        # The text below the checkbox said every image is saved "without prompt": the web UI names
+        # the files and folders and every cleaning keeps those names. The default name holds the
+        # seed (00012-1234567890.png) and, with "Save images to a subdirectory" off, a [prompt_words]
+        # pattern or an empty folder name pattern, the prompt's words too.
+        start = len(forge_stubs.COMPONENTS)
+        self.mr.MetadataRemovalScript().ui(False)
+        accordion = " ".join(a for c in forge_stubs.COMPONENTS[start:] for a in c.args if isinstance(a, str))
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        note = readme[readme.index("> **File names:**"):]
+        note = note[:note.index("\n\n")]
+        texts = (("text below the checkbox", accordion),
+                 ("README point 1", readme[readme.index("1. **"):readme.index("2. **")]),
+                 ("README File names note", note),
+                 ("module docstring item 1", doc[doc.index("1)"):doc.index("2)")]),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))))
+        for name, text in texts:
+            text = " ".join(re.sub(r"(?m)^\s*>", "", text).split())
+            self.assertRegex(text, r"names are not changed\b.{0,300}\bseed\b.{0,300}prompt's words", name)
+        for name, text in texts[1:2] + texts[3:4]:  # the settings that put the prompt in a name
+            text = " ".join(text.split())
+            for setting in ("Save images to a subdirectory", "[prompt_words]", "folder name pattern"):
+                self.assertIn(setting, text, name)
 
 
 if __name__ == "__main__":

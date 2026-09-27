@@ -22,6 +22,12 @@ The extension works in **four places**:
      **AVIF/JXL** outputs and names given a **number suffix**; images shown or returned
      without a file (gallery previews when saving is off, API images) carry no infotext
      either. The API's JSON response still contains the prompt you sent.
+     File and folder names are not changed: they follow the web UI's naming settings, so the
+     default image name holds the seed (e.g. `00012-1234567890.png`), and the names hold the
+     prompt's words too with *Save images to a subdirectory* off (Forge Neo: *Save Images to
+     Subdirectory*) and an empty file name pattern, with a prompt token such as `[prompt_words]`
+     in a name pattern, or with an empty folder name pattern: rename such files before you
+     share them.
      The gallery's **Save** and **Zip** buttons make new copies later: they are saved without
      metadata when the images come from one of the last 16 generations made with the checkbox
      on since the web UI was started (an image made by the hires-fix *Upscale* button is clean
@@ -92,7 +98,9 @@ modes**:
   images root), the dedicated folder itself is skipped, however the path is written
   (letter case, junction or symlink). Pointed at the dedicated folder itself (or a folder
   inside it), *Batch from Directory* cleans nothing and says so: use the overwrite mode to
-  clean the files there in place.
+  clean the files there in place. The Image Browser button on an image already in the
+  dedicated folder (e.g. shown in its *Others* tab) says so instead of copying it again (one
+  that still holds metadata a cleaning would remove, e.g. put there by hand, gets a clean copy).
 - **Save a clean copy in the same folder** → creates a clean copy in the same folder as
   the original, with a suffix in the name (default `_clean`); the original stays intact.
   The suffix is **reserved** for clean copies: if a file with that name already exists it
@@ -123,16 +131,17 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 (default: `Metadata Removal`).
 
 > **File names:** cleaned images keep the **same name** as the original (dedicated folder
-> and overwrite). If a file with that name already exists in the dedicated folder, a
-> **numeric suffix** (`_1`, `_2`, …) is added so nothing is ever overwritten, also when
-> several operations run at the same time (e.g. an Image Browser click during a *Batch from
-> Directory* run). Cleaning the same image again does not add duplicates in the same place:
-> an identical clean copy already there (same name, same subfolder) is kept as it is. The
-> Image Browser button, *Single Image* and *Batch Process* save at the top of the dedicated
-> folder, while *Batch from Directory* saves under the image's path relative to the folder it
-> scans (with *Recreate the source subfolder structure*, on by default): one image cleaned
-> both ways, or by *Batch from Directory* from two different folders, gets a clean copy in
-> each place.
+> and overwrite). File and folder names are not changed, so a name that holds the seed or the
+> prompt's words (see point 1) keeps them in every clean copy. If a file with that name
+> already exists in the dedicated folder, a **numeric suffix** (`_1`, `_2`, …) is added so
+> nothing is ever overwritten, also when several operations run at the same time (e.g. an
+> Image Browser click during a *Batch from Directory* run). Cleaning the same image again does
+> not add duplicates in the same place: an identical clean copy already there (same name,
+> same subfolder) is kept as it is. The Image Browser button, the PNG Info button, *Single
+> Image* and *Batch Process* save at the top of the dedicated folder, while *Batch from
+> Directory* saves under the image's path relative to the folder it scans (with *Recreate
+> the source subfolder structure*, on by default): one image cleaned both ways, or by *Batch
+> from Directory* from two different folders, gets a clean copy in each place.
 > Only the *«save a clean copy in the same folder»* mode uses the textual suffix (default `_clean`).
 > The **PNG Info** button also saves with the uploaded image's name, always with the `.png`
 > extension (e.g. `photo.jpg` → `photo.png`; `cleaned.png` if the web UI does not provide the
