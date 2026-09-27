@@ -67,8 +67,11 @@ three modes (an unknown value counts as the default):
     relative to the folder it scans when the subfolder structure is kept, the other tools
     at the top of the folder: one image cleaned both ways gets a copy in each place), and
     two operations running at the same time never take the same name.
-  - "Save a clean copy in the same folder": the copy has a suffix in its name. Images
-    whose name ends with the suffix are treated as clean copies (the summary counts them
+  - "Save a clean copy in the same folder": the copy has a suffix in its name (a file already
+    under that name is replaced only when it can be a clean copy made here: one with metadata
+    of its own, or on Windows one named so in another letter case, is reported as an error and
+    left as it is, and no copy is made). Images whose name ends with the suffix are treated
+    as clean copies (the summary counts them
     and names any that still holds metadata a new cleaning would remove, without its
     original next to it; the Image Browser button makes no copy of a clean copy, but one
     that holds such metadata or cannot be read is copied clean or reported as an error).
@@ -103,7 +106,9 @@ What is kept:
     is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, is
     reported as an error and left as it is); JPEG keeps its own quality settings
     (quantization tables, subsampling) and its progressive layout, with coding tables made
-    for the image (about its size); lossy WebP is re-encoded at quality 95 (a JPEG
+    for the image (about its size; a subsampling Pillow cannot write, 4:4:0 or 4:1:1, and a
+    4:2:2 photo turned upright by its orientation get every colour sample, 4:4:4, and may
+    grow a little); lossy WebP is re-encoded at quality 95 (a JPEG
     or WebP that already holds nothing but the image is not encoded again when it is
     cleaned in place, by the overwrite mode or by auto-clean, so cleaning it again adds
     no loss); a GIF animation without transparency whose frames each show at most
@@ -312,12 +317,14 @@ _FORMAT_EXT = {"PNG": ".png", "JPEG": ".jpg", "MPO": ".jpg", "WEBP": ".webp", "T
 
 
 def _jpeg_sampling(im: Image.Image) -> int:
-    """Chroma subsampling of a JPEG (-1 when unknown, e.g. grayscale or CMYK)."""
+    """The chroma subsampling a JPEG is written with: its own (-1: the encoder's default, e.g. for
+    grayscale or CMYK), or 4:4:4 (every colour sample) for one Pillow cannot write (4:4:0, 4:1:1)."""
     try:
         from PIL import JpegImagePlugin
-        return JpegImagePlugin.get_sampling(im)
+        sampling = JpegImagePlugin.get_sampling(im)
     except Exception:
         return -1
+    return 0 if sampling == -1 and getattr(im, "layers", 0) == 3 else sampling
 
 
 def _webp_is_lossless(path: str) -> bool:
@@ -356,6 +363,17 @@ def _riff_chunks(fh, start: int, end: int):
         found.append((head[:4], pos + 8, size))
         pos += 8 + size + (size & 1)
     return found if pos == end else None
+
+
+def _webp_flag_alpha(path: str) -> None:
+    """Set the alpha flag of an extended (VP8X) WebP file that lacks it. The animation encoder
+    leaves it out when no frame it writes holds transparency (e.g. a first frame cropped to an
+    opaque rectangle on the transparent canvas): readers then show the see-through part opaque."""
+    with open(path, "r+b") as fh:
+        head = fh.read(21)
+        if len(head) == 21 and head[:4] == b"RIFF" and head[8:16] == b"WEBPVP8X" and not head[20] & 0x10:
+            fh.seek(20)
+            fh.write(bytes((head[20] | 0x10,)))
 
 
 def _bare_jpeg_or_webp(path: str) -> bool:
@@ -741,6 +759,11 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             turn = _orientation_turn(im)
             if turn is not None:
                 clean = clean.transpose(turn)
+                t = getattr(Image, "Transpose", Image)
+                if sampling == 1 and turn in (t.TRANSPOSE, t.ROTATE_270, t.TRANSVERSE, t.ROTATE_90):
+                    # 4:2:2 turned a quarter: kept, it would also halve the colour detail the
+                    # source keeps whole (along its height). 4:4:4 keeps every colour sample.
+                    sampling = 0
     # Pillow memory-maps uncompressed sources (8-bit BMP, raw TIFF) opened by name, and a mapping
     # would block the in-place os.replace below on Windows: read through a file object, nothing
     # is mapped, and close() releases the source at once. The frames and the clean image are
@@ -815,6 +838,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 if out_format != "GIF":
                     raise
                 _save_static(frames[0], tmp, out_format, save_kwargs)
+            if out_format == "WEBP" and any(f.getchannel("A").getextrema()[0] < 255 for f in frames):
+                _webp_flag_alpha(tmp)  # the frames are RGBA: see-through pixels stay see-through
         elif png16:
             _save_png16(src_path, tmp, png16)
         else:
@@ -945,15 +970,20 @@ def _png_text_keys(path: str):
 def _removable_metadata(path: str):
     """The metadata a new cleaning of the file would remove, found without decoding the image
     (quick enough for every clean copy of a folder, checked before its progress bar starts): what
-    Pillow reads when it opens the file and, for a PNG, its text chunks wherever they are. A
-    prompt hidden in the pixels is not looked for: cleaning cannot remove it. None when the file
-    cannot be read (unknown, never "nothing to remove"), unless it is a PNG with text chunks
-    (e.g. one Pillow refuses to open: a huge compressed text, a damaged chunk)."""
+    Pillow reads when it opens the file, for a PNG its text chunks wherever they are and, for a
+    JPEG, every segment besides its JFIF or Adobe header (also those Pillow keeps out of its info:
+    IPTC, C2PA, and XMP on Pillow 9.5). A prompt hidden in the pixels is not looked for: cleaning
+    cannot remove it. None when the file cannot be read (unknown, never "nothing to remove"),
+    unless it is a PNG with text chunks (e.g. one Pillow refuses to open: a huge compressed text,
+    a damaged chunk)."""
     try:
         with Image.open(path) as im:
             leftovers = [key for key in _LEAK_KEYS if key in im.info]
             if im.format == "PNG":
                 leftovers += [key for key in _png_text_keys(path) if key not in leftovers]
+            for app, data in getattr(im, "applist", None) or ():  # a JPEG (strip_file writes only the header)
+                if not (app == "APP0" and data[:5] == b"JFIF\x00" or app == "APP14" and data[:5] == b"Adobe"):
+                    leftovers.append(f"jpeg:{app}")
             tagv2 = getattr(im, "tag_v2", None)
             if tagv2:  # the TIFF tags checked by _residual_metadata
                 leftovers += [f"tiff:{t}" for t in (270, 305, 315, 33432, 700, 33723, 37510) if t in tagv2]
@@ -1142,7 +1172,8 @@ def _disk_dst(src_path: str, mode: str, suffix: str, used=None) -> str:
     # «Copy» mode: name = <original><suffix><.ext> in the same folder. The suffix
     # (default «_clean») is RESERVED for clean copies: if a file with that name
     # already exists it is replaced (idempotent — re-cleaning updates the copy,
-    # without creating duplicates «_clean_1», «_clean_2», …).
+    # without creating duplicates «_clean_1», «_clean_2», …), unless it cannot be
+    # a copy made here (see _copy_taken).
     root, ext = os.path.splitext(src_path)
     return f"{root}{suffix}{ext}"
 
@@ -1151,6 +1182,28 @@ def _copy_original(copy_path: str, suffix: str) -> str:
     """The original a «copy» mode name <original><suffix><.ext> is made from (see _disk_dst)."""
     root, ext = os.path.splitext(copy_path)
     return f"{root[: len(root) - len(suffix)]}{ext}"
+
+
+def _copy_taken(dst: str, suffix: str, listed=None):
+    """«Copy» mode: why the clean copy must not be written over the file already at dst, else None.
+    A file there is replaced only when it can be a clean copy made here: its name as it is on disk
+    ends with the suffix (on Windows dst also names photo_CLEAN.png, an image cleaned as an
+    original) and it holds no metadata a cleaning would remove (a copy made here holds none).
+    listed: normcase(path) -> path of the images of dst's folder as on disk (else it is listed)."""
+    if not os.path.lexists(dst):
+        return None
+    folder = os.path.dirname(dst) or "."
+    if listed is None:
+        try:
+            listed = {os.path.normcase(os.path.join(folder, e)): os.path.join(folder, e) for e in os.listdir(folder)}
+        except OSError:
+            listed = {}
+    name = os.path.basename(listed.get(os.path.normcase(dst)) or "")
+    if os.path.splitext(name)[0].endswith(suffix) and _removable_metadata(dst) == []:
+        return None
+    return (f"its clean copy would replace {name or os.path.basename(dst)}, an image this extension did not "
+            "make (it holds metadata of its own, or its name differs only in letter case), so both are left "
+            "as they are; rename that image to make the copy")
 
 
 # ---------------------------------------------------------------------------
@@ -1654,8 +1707,8 @@ def _is_within(canon_path: str, canon_folder: str) -> bool:
 
 
 def _dir_id(path: str):
-    """(device, inode) of a folder on disk: the same whatever the letter case its path is typed
-    in. None when unknown (a missing folder, a filesystem without inode numbers)."""
+    """(device, inode) of a folder (or file) on disk: the same whatever the letter case its path is
+    typed in. None when unknown (a missing folder, a filesystem without inode numbers)."""
     try:
         st = os.stat(path)
     except (OSError, ValueError):
@@ -1866,7 +1919,8 @@ def _upload_name(path: str):
         with Image.open(path, formats=("PNG", "JPEG", "WEBP", "TIFF", "BMP", "GIF")) as im:
             fmt = im.format
     except Exception:
-        return None
+        # A PNG with a compressed text Pillow refuses to read (see strip_file) is cleaned anyway.
+        fmt = "PNG" if _png_without_huge_text(path) is not None else None
     if fmt not in _FORMAT_EXT:
         return None
     stem, ext = os.path.splitext(name)
@@ -2048,9 +2102,13 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
     input_abs = os.path.abspath(input_dir)
 
     used = set()
+    listed = {os.path.normcase(p): p for p in files + copies} if mode == MODE_COPY else None  # see _copy_taken
     ok, reused, errors, residual = 0, 0, [], []
     sidecars = []  # overwrite mode: <name>.txt files next to the images that still hold the prompt
-    linked = []  # overwrite mode: images with other names (hard links) that still lead to the old file
+    seen_txt = set()  # their normcase paths
+    # Overwrite mode: images with other names (hard links) that still lead to the old file, by the
+    # (device, inode) of that old file, until all its names are cleaned in this run.
+    linked = {}
     rewritten = []  # overwrite mode: (image, file rewritten: the image or the file its link leads to)
     n = len(files)
     _log(f"Batch from Directory: cleaning {n} image(s) from {input_abs} (mode: {mode}, preserve structure: {preserve})")
@@ -2065,23 +2123,31 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                 reused += same
             else:
                 dst = _disk_dst(src, mode, suffix, used)
+                taken = _copy_taken(dst, suffix, listed) if mode == MODE_COPY else None
+                if taken:
+                    raise FileExistsError(taken)
                 # Overwrite: a file symlink and the file it points to are one file, rewritten once.
                 real = _canon(dst) if mode == MODE_OVERWRITE else dst
                 if real not in used:
+                    old = _dir_id(dst) if mode == MODE_OVERWRITE else None  # the file before its rewrite
                     shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
                     rewrote = strip_file(src, dst) is not False  # False: left as it is (clean already)
                     used.add(real)
+                    if rewrote and not shared_file and old in linked:
+                        del linked[old]  # the last name of that old file, cleaned too: none leads to it now
                     if shared_file and rewrote:
                         # Named with its folder, as the errors below; the console lists every one.
                         try:
-                            linked.append(os.path.relpath(os.path.abspath(src), input_abs))
+                            shown = os.path.relpath(os.path.abspath(src), input_abs)
                         except ValueError:
-                            linked.append(src)
-                        _log(f"Batch from Directory: other names (hard links) of {src} still lead to the old file")
+                            shown = src
+                        linked.setdefault(old or object(), []).append((shown, src))
                     if mode == MODE_OVERWRITE:
                         rewritten.append((src, dst))
                 txt = _params_txt(src) if mode == MODE_OVERWRITE else None
-                if txt:
+                # Named once: x.png and its JPG copy x.jpg ("export_for_4chan") share x.txt.
+                if txt and os.path.normcase(txt) not in seen_txt:
+                    seen_txt.add(os.path.normcase(txt))
                     sidecars.append(txt)
                     _log(f"Batch from Directory: this .txt file still holds the prompt (left untouched): {txt}")
             ok += 1
@@ -2097,6 +2163,10 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                 shown = src
             errors.append((shown, str(e)))
             _log(f"Batch from Directory: ERROR on {src}: {e}")
+    linked = [entry for group in linked.values() for entry in group]
+    for _shown, path in linked:
+        _log(f"Batch from Directory: other names (hard links) of {path} still lead to the old file")
+    linked = [shown for shown, _src in linked]
     still = set(residual)
     forget = [p for src, dst in rewritten if dst not in still for p in (src, dst)]
     if forget:
@@ -2455,6 +2525,11 @@ def ib_delete_metadata(img_file_name):
             dst, reused = _clean_into(path, _extension_dir(), os.path.basename(path), set())
         else:
             dst = _disk_dst(path, mode, suffix, set())
+            taken = _copy_taken(dst, suffix) if mode == MODE_COPY else None
+            if taken:
+                _log(f"Image Browser: {name} not copied: {taken}")
+                return gr.update(), _msg(f"<code>{html.escape(name)}</code> was not copied: {html.escape(taken)}.",
+                                         "err")
             shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
             rewrote = strip_file(path, dst) is not False  # False: left as it is (clean already)
             linked = [os.path.basename(path)] if shared_file and rewrote else []

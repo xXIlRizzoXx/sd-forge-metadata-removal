@@ -96,8 +96,12 @@ modes**:
 - **Save a clean copy in the same folder** → creates a clean copy in the same folder as
   the original, with a suffix in the name (default `_clean`); the original stays intact.
   The suffix is **reserved** for clean copies: if a file with that name already exists it
-  is replaced (so re-cleaning updates the copy, without creating duplicates). Images whose
-  name already ends with the suffix are skipped as clean copies: the summary counts them
+  is replaced (so re-cleaning updates the copy, without creating duplicates), unless it cannot
+  be a clean copy made by the extension: an image there that holds metadata of its own (e.g.
+  your retouched `photo_clean.jpg`), or on Windows one whose name differs only in letter case
+  (`photo_CLEAN.jpg`), is left as it is and reported as an error, and no copy is made until it
+  is renamed. Images whose name already ends with the suffix are skipped as clean copies: the
+  summary counts them
   and names any that still holds metadata a new cleaning would remove while its original is
   not next to it (a prompt hidden in the pixels, which cleaning cannot remove, is reported
   when the copy is made). The Image Browser button on such an image says it is already a
@@ -172,7 +176,9 @@ Image Browser button and, for automatic cleaning, below the image gallery).
   exception: it cannot be rewritten without losing its bit depth, so it is listed as an
   error and left as it is. JPEG is re-encoded with its **original quality settings**
   (quantization tables and chroma subsampling), with coding tables made for the image and,
-  if it was progressive, still progressive, so it keeps about its size; lossy WEBP is
+  if it was progressive, still progressive, so it keeps about its size (a chroma subsampling
+  the encoder cannot write, 4:4:0 or 4:1:1, and a 4:2:2 photo turned upright by its
+  orientation get full colour resolution, 4:4:4, so they may grow a little); lossy WEBP is
   re-encoded at quality 95. A JPEG or WEBP that already holds nothing but the image is not
   re-encoded when it is cleaned in place, so cleaning it again (e.g. the overwrite mode run twice on a folder) adds
   no loss, and automatic cleaning leaves a JPEG or WEBP the web UI wrote without any metadata
@@ -298,7 +304,9 @@ publication) and includes several protections:
   batch-from-directory features.
 - **No accidental overwrites**: in the dedicated folder, names that already exist
   automatically get a numeric suffix, without deleting pre-existing files, also when
-  several operations run at the same time.
+  several operations run at the same time; in the same-folder copy mode an image under the
+  copy's name that holds metadata of its own, or whose name differs only in letter case, is
+  not replaced (see the save modes above).
 - **Safe writing**: each file is written to a temporary file first and then replaced
   atomically; an empty (0-byte) save is refused so the original is never ruined. If the web
   UI is closed in the middle of a write, the unfinished temporary file keeps a name that says

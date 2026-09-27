@@ -348,6 +348,36 @@ versioning follows [SemVer](https://semver.org/).
   AUTOMATIC1111 an APNG frame shown for 65.5 seconds or more) is listed as an error and left
   as it is: it was saved as its first frame alone and reported as cleaned, so in overwrite
   mode the animation was lost. Only a GIF still falls back to one clean still frame.
+- **JPEG** photos with 4:2:2 colour (as many cameras write them) that their EXIF orientation
+  turns sideways (e.g. a portrait shot), and JPEGs with a 4:4:0 or 4:1:1 colour layout (e.g. a
+  4:2:2 file turned losslessly), keep their colour detail: they are written with every colour
+  sample (4:4:4) and may grow a little. The turned photos were written 4:2:2 again, which
+  halved the colour detail along the side the source kept whole, and the others got the
+  encoder's default 4:2:0: colours bled at coloured edges.
+- An **animated WEBP** whose first frame is an opaque rectangle on a transparent background
+  (e.g. a banner or a clip with transparent margins) keeps its transparency: the WebP encoder
+  wrote it without its alpha flag, so the web UI and other programs showed the transparent
+  part as opaque black.
+- **Copy mode**: a copy-named JPEG whose only metadata is an IPTC caption, a C2PA (content
+  credentials) segment or, on AUTOMATIC1111, XMP is no longer taken for a clean copy: *Batch
+  from Directory* names it among the copies that still hold metadata, and the Image Browser
+  button makes a clean copy of it instead of saying it is already one.
+- **Single Image** and **Batch Process** clean a PNG whose compressed text is over 1 MiB once
+  unpacked (e.g. a big workflow) also when the web UI cut its name before the `.png`: it was
+  refused as "Unsupported image format.".
+- **Copy mode** no longer replaces an image the extension did not make: the clean copy of
+  `photo.jpg` replaced the user's own `photo_clean.jpg` (e.g. a retouched version) and, on
+  Windows, `photo_CLEAN.jpg`, which the same run had just cleaned as an original, so the
+  user's picture was lost under a report without errors. An image under the copy's name that
+  holds metadata of its own, or whose name differs only in letter case, is now left as it is
+  and reported as an error; a clean copy made earlier is still replaced as before.
+- **Overwrite mode**: *Batch from Directory* no longer reports an image whose other names
+  (hard links) were all cleaned in the same run (e.g. a "best" folder of hard links inside the
+  scanned folder) as having names that still lead to the old file: the summary and the console
+  sent the user looking for a file that was already clean.
+- **Overwrite mode**: a `.txt` file shared by an image and its JPG copy (*Save copies of large
+  images as JPG*) is named once in the *Batch from Directory* summary and in the console: it
+  was named twice and counted as two files that still hold the prompt.
 
 ## [1.0.0] — 2026-06-25
 

@@ -415,6 +415,37 @@ class CoreCleaning(Base):
                         out.seek(i)
                         self.assertEqual(out.convert("RGBA").tobytes(), pixels, f"{dst} frame {i}")
 
+    def test_animated_webp_keeps_its_transparency(self):
+        # The WebP encoder crops the first frame of an animation to what differs from its
+        # transparent canvas: with an opaque rectangle there, no frame it wrote held transparency
+        # and the file lost its alpha flag, so it was read without alpha (the see-through part black).
+        frames = []
+        for k in range(3):
+            frame = Image.new("RGBA", (64, 48), (255, 255, 255, 0))  # a colour under the see-through part
+            frame.paste((30, 120, 200, 255), (16, 8, 48, 40))  # an even corner, as the encoder places frames
+            frame.paste((250, 200, 0, 255), (20 + 6 * k, 12, 26 + 6 * k, 18))
+            frames.append(frame)
+        src = self.path("in", "banner.webp")
+        frames[0].save(src, save_all=True, append_images=frames[1:], duration=100, loop=0, lossless=True,
+                       exact=True, exif=exif_bytes())
+        before = pages(src, "RGBA")
+        with Image.open(src) as im:
+            self.assertEqual(im.mode, "RGBA")
+        for dst in (self.path("out", "banner.webp"), src):  # a copy, then in place
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            with Image.open(dst) as out:
+                self.assertEqual(out.mode, "RGBA", dst)
+            self.assertTrue(pages(dst, "RGBA") == before, dst)
+        self.assertFalse(self.mr.strip_file(src, src))  # clean now: left as it is
+        # An opaque animation is not given the flag.
+        opaque = self.path("in", "opaque.webp")
+        noise().save(opaque, save_all=True, append_images=[noise(seed=2)], duration=100, lossless=True,
+                     exif=exif_bytes())
+        self.mr.strip_file(opaque, self.path("out", "opaque.webp"))
+        with Image.open(self.path("out", "opaque.webp")) as out:
+            self.assertEqual((out.mode, getattr(out, "n_frames", 1)), ("RGB", 2))
+
     def test_jpeg_keeps_its_quality_settings(self):
         # Re-encoding a quality-85 JPEG at 95 made it bigger and added a second loss.
         for name, img, kwargs in (("q85.jpg", noise(), {"quality": 85}),
@@ -434,6 +465,50 @@ class CoreCleaning(Base):
         noise().save(src, pnginfo=png_info(parameters=SECRET))
         self.mr.strip_file(src, self.path("out", "not-a-jpeg.jpg"))
         self.assertNoSecret(self.path("out", "not-a-jpeg.jpg"))
+
+    def test_jpeg_colour_detail_is_not_halved_again(self):
+        # A 4:2:2 JPEG (as many cameras write) turned upright by its EXIF Orientation 5-8 was
+        # written 4:2:2 again: the colour detail the source kept whole along one axis was halved
+        # (1-pixel colour rows lost their colours). 4:2:0 and 4:4:4 are the same both ways.
+        rows = Image.new("RGB", (64, 48))
+        rows.putdata([(255, 0, 0) if y % 2 else (0, 0, 255) for y in range(48) for x in range(64)])
+        for o, sampling, want in ((5, 1, 0), (6, 1, 0), (7, 1, 0), (8, 1, 0), (1, 1, 1), (3, 1, 1),
+                                  (6, 2, 2), (6, 0, 0)):
+            exif = Image.Exif()
+            exif[0x0112], exif[0x010E] = o, SECRET
+            src = self.path("in", f"o{o}-{sampling}.jpg")
+            rows.save(src, quality=95, subsampling=sampling, exif=exif.tobytes())
+            dst = self.path("out", os.path.basename(src))
+            with self.subTest(orientation=o, sampling=sampling):
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                with Image.open(src) as a, Image.open(dst) as b:
+                    self.assertEqual(b.quantization, a.quantization)
+                    self.assertEqual(JpegImagePlugin.get_sampling(b), want)
+                    if sampling != 2:  # 4:2:0 lost these colours in the source already
+                        self.assertLess(mean_diff(b, ImageOps.exif_transpose(a)), 2)
+        # 4:4:0 (a 4:2:2 file turned losslessly) and 4:1:1: Pillow can neither read their layout
+        # nor write it, and the encoder's default 4:2:0 was used. Made from Pillow files by
+        # changing the luma sampling factors and the size (the same number of blocks: still valid).
+        for name, sampling, size, factors in (("440.jpg", 1, (32, 64), 0x12), ("411.jpg", 2, (128, 16), 0x41)):
+            src = self.path("in", name)
+            noise(size=(64, 32)).save(src, quality=90, subsampling=sampling, exif=exif_bytes())
+            data = bytearray(raw(src))
+            sof = data.index(b"\xff\xc0")  # length, precision, height, width, 3 components
+            struct.pack_into(">HH", data, sof + 5, size[1], size[0])
+            data[sof + 11] = factors  # the luma component's horizontal and vertical factors
+            with open(src, "wb") as fh:
+                fh.write(data)
+            dst = self.path("out", name)
+            with self.subTest(name):
+                with Image.open(src) as a:
+                    self.assertEqual((a.size, JpegImagePlugin.get_sampling(a)), (size, -1))
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                with Image.open(src) as a, Image.open(dst) as b:
+                    self.assertEqual(b.quantization, a.quantization)
+                    self.assertEqual(JpegImagePlugin.get_sampling(b), 0)  # 4:4:4: every colour sample
+                    self.assertLess(mean_diff(b, a), 7)
 
     def test_optimized_or_progressive_jpeg_does_not_grow(self):
         # JPEGs from a camera, a phone, the web or an image editor have Huffman tables made for
@@ -2122,6 +2197,52 @@ class BatchFromDirectory(Base):
         self.assertNotIn("No supported images found", report)
         self.assertNotIn("<code>a_clean.png</code>", report)
 
+    def test_copy_mode_never_replaces_an_image_it_did_not_make(self):
+        # Copy mode: the clean copy of dsc.jpg replaced the user's own, different dsc_clean.jpg (e.g.
+        # a retouched version, which holds metadata of its own), and on Windows the copy of
+        # photo.png replaced photo_CLEAN.png, which the same run had cleaned as an original: the
+        # user's picture was gone, under a report without any error.
+        folder = os.path.dirname(self.path("shots", "photo.png"))
+        noise(seed=1).save(os.path.join(folder, "photo.png"), pnginfo=png_info(parameters=SECRET))
+        noise(seed=1).save(os.path.join(folder, "dsc.jpg"), quality=90, exif=exif_bytes())
+        edited = Image.Exif()
+        edited[0x0131] = "an image editor"  # Software
+        noise(seed=2).save(os.path.join(folder, "dsc_clean.jpg"), quality=90, exif=edited.tobytes())
+        mine = {"dsc_clean.jpg"}
+        if os.path.exists(os.path.join(folder, "PHOTO.PNG")):  # a volume that ignores the letter case
+            noise(seed=3).save(os.path.join(folder, "photo_CLEAN.png"))
+            mine.add("photo_CLEAN.png")
+        before = {name: raw(os.path.join(folder, name)) for name in mine}
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        listing = None
+        for _ in range(2):  # a second run changes nothing either
+            report = self.mr.clean_directory(folder, False)
+            self.assertIn(f"errors: {len(mine)}", report)
+            self.assertIn("#dc2626", report)
+            for name in mine:
+                self.assertIn(html.escape(name), report.split("Errors")[1])
+            self.assertTrue({name: raw(os.path.join(folder, name)) for name in mine} == before)
+            self.assertLessEqual(mine, set(os.listdir(folder)))  # also the letter case of their names
+            listing = listing or sorted(os.listdir(folder))
+            self.assertEqual(sorted(os.listdir(folder)), listing)
+        for name in ("photo.png", "dsc.jpg"):
+            box, status = self.mr.ib_delete_metadata(os.path.join(folder, name))
+            if name == "dsc.jpg" or "photo_CLEAN.png" in mine:
+                self.assertIn("#dc2626", status)
+                self.assertIn(name.replace(".", "_clean.", 1) if name == "dsc.jpg" else "photo_CLEAN.png", status)
+        self.assertTrue({name: raw(os.path.join(folder, name)) for name in mine} == before)
+        self.assertEqual(sorted(os.listdir(folder)), listing)
+        # A copy made here (no metadata of its own, the exact name) is still replaced by the new one.
+        noise(seed=4).save(os.path.join(folder, "dsc.jpg"), quality=90, exif=exif_bytes())
+        os.remove(os.path.join(folder, "dsc_clean.jpg"))
+        self.mr.clean_directory(folder, False)
+        noise(seed=5).save(os.path.join(folder, "dsc.jpg"), quality=90, exif=exif_bytes())
+        self.assertIn("Clean copy saved as <code>dsc_clean.jpg</code>",
+                      self.mr.ib_delete_metadata(os.path.join(folder, "dsc.jpg"))[1])
+        with Image.open(os.path.join(folder, "dsc.jpg")) as a, Image.open(os.path.join(folder, "dsc_clean.jpg")) as b:
+            self.assertLess(mean_diff(b, a), 20)  # the new picture, not the old copy
+        self.assertNoSecret(os.path.join(folder, "dsc_clean.jpg"))
+
     def test_copy_mode_checks_the_copies_without_their_original_without_decoding_them(self):
         # Every run decoded each such copy twice before its progress bar started (about 30 ms for
         # a 1024 x 1024 PNG: minutes of waiting for a folder of thousands, on every run).
@@ -2209,6 +2330,28 @@ class BatchFromDirectory(Base):
         # The other modes keep the original next to its .txt anyway: nothing to add there.
         self.opts.mr_output_mode = self.mr.MODE_COPY
         self.assertNotIn(".txt", self.mr.clean_directory(folder, False))
+
+    def test_overwrite_mode_names_a_txt_file_shared_by_two_images_once(self):
+        # The web UI's JPG copy of a large image ("export_for_4chan") has the image's name, so both
+        # lead to the same save_txt file: the summary named it twice and counted two files.
+        folder = os.path.dirname(self.path("big", "00001-111.png"))
+        info = f"{SECRET}\nSteps: 20, Sampler: Euler a, Seed: 1"
+        pairs = [("00001-111.png", "00001-111.jpg", "00001-111.txt")]
+        if os.path.exists(folder.upper()) and os.path.exists(folder.lower()):  # a volume that ignores the letter case
+            pairs.append(("Big.png", "big.jpg", "Big.txt"))
+        for png, jpg, txt in pairs:
+            gradient().save(os.path.join(folder, png), pnginfo=png_info(parameters=info))
+            gradient().save(os.path.join(folder, jpg), exif=exif_bytes(info))
+            with open(os.path.join(folder, txt), "w", encoding="utf8") as fh:
+                fh.write(f"{info}\n")  # as the web UI writes it
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        with contextlib.redirect_stdout(io.StringIO()) as console:
+            report = self.mr.clean_directory(folder, False)
+        self.assertIn(f"cleaned: {2 * len(pairs)} — errors: 0", report)
+        self.assertIn(f"left untouched ({len(pairs)})", report)
+        for _png, _jpg, txt in pairs:
+            self.assertEqual(report.lower().count(txt.lower()), 1, txt)
+            self.assertEqual(console.getvalue().lower().count(os.path.join(folder, txt).lower()), 1, txt)
 
     def test_overwrite_mode_keeps_the_file_dates(self):
         # The rewrite is a new file that replaces the original: every image got the cleaning
@@ -2324,6 +2467,39 @@ class BatchFromDirectory(Base):
         gradient().save(plain, pnginfo=png_info(parameters=SECRET))
         self.assertNotIn("hard link", self.mr.clean_directory(os.path.dirname(plain), False))
         self.assertNotIn("hard link", self.mr.ib_delete_metadata(plain)[1])
+
+    def test_hard_links_all_cleaned_in_the_same_run_are_not_reported(self):
+        # Both names of a hard link in the scanned folder (e.g. a "best" folder of hard links):
+        # both were cleaned, yet the first one was reported, and logged, as having other names
+        # that still lead to the old file with its metadata.
+        lib = os.path.join(self.tmp, "lib")
+        names = [self.path("lib", "2026-09-25", "00001-111.png"), self.path("lib", "best", "00001-111.png")]
+        outside = self.path("elsewhere", "00001-111.png")
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        for extra in ([], [outside]):  # then a third name outside the scan: still reported
+            for path in names + [outside]:
+                if os.path.exists(path):
+                    os.remove(path)
+            gradient().save(names[0], pnginfo=png_info(parameters=SECRET))
+            try:
+                for path in names[1:] + extra:
+                    os.link(names[0], path)
+            except (AttributeError, NotImplementedError, OSError) as e:
+                self.skipTest(f"cannot make a hard link here: {e}")
+            with contextlib.redirect_stdout(io.StringIO()) as console:
+                report = self.mr.clean_directory(lib, True)
+            self.assertIn("cleaned: 2 — errors: 0", report)
+            for path in names:
+                self.assertNoSecret(path)
+            if extra:
+                self.assertIn(SECRET_B, raw(outside))
+                self.assertIn("hard link", report)
+                self.assertIn("#d97706", report)
+                self.assertIn("still lead to the old file", console.getvalue())
+            else:
+                self.assertNotIn("hard link", report)
+                self.assertNotIn("#d97706", report)
+                self.assertNotIn("still lead to the old file", console.getvalue())
 
     def test_overwrite_again_leaves_a_clean_jpeg_or_webp_as_it_is(self):
         # A JPEG or lossy WEBP was encoded again at every cleaning: each new overwrite run (or
@@ -3069,6 +3245,16 @@ class UploadsAndButtons(Base):
                                                   os.path.join(out, part + ".jpg")])
             for dst in files.get("value"):
                 self.assertNoSecret(dst)
+        # A PNG whose compressed workflow is over 1 MiB once inflated: the image library refuses
+        # to open it (the cleaning removes that text), and it was refused as a format not supported.
+        info = png_info(parameters=SECRET)
+        info.add_text("workflow", (SECRET + " ") * (PngImagePlugin.MAX_TEXT_CHUNK // len(SECRET) + 1), zip=True)
+        huge = self.path("upload", "d", "00003-1234-" + "猫" * 63)
+        noise().save(huge, format="PNG", pnginfo=info)
+        status, _, download = self.mr.clean_single(huge)
+        self.assertNotIn("Unsupported", status)
+        self.assertEqual(download.get("value"), os.path.join(out, os.path.basename(huge) + ".png"))
+        self.assertNoSecret(download.get("value"))
         # A file without an extension that is not an image is still refused.
         junk = self.path("upload", "c", cut)
         with open(junk, "wb") as fh:
@@ -3338,6 +3524,49 @@ class UploadsAndButtons(Base):
                 self.assertIn(f"Error while cleaning <code>{name}</code>", status)
         self.assertTrue({name: raw(os.path.join(folder, name)) for name in before} == before)
         self.assertEqual(sorted(os.listdir(folder)), sorted(before) + ["w_clean_clean.png"])
+
+    def test_copy_named_jpeg_with_metadata_the_image_library_does_not_list_is_never_called_clean(self):
+        # Copy mode: a copy-named JPEG whose only metadata the image library keeps out of its
+        # info (an IPTC caption, a C2PA segment, and XMP on Pillow 9.5) was called "already a
+        # clean copy" by the Image Browser button and left out of Batch from Directory's list.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        folder = os.path.dirname(self.path("lib", "i_clean.jpg"))
+        iptc = b"\x1c\x02\x78" + struct.pack(">H", len(SECRET_B)) + SECRET_B  # 2:120 caption
+        segments = {"i_clean.jpg": (0xED, b"Photoshop 3.0\x00" + b"8BIM\x04\x04\x00\x00"
+                                    + struct.pack(">I", len(iptc)) + iptc),
+                    "c_clean.jpg": (0xEB, b"JP\x00\x00\x00\x00\x00\x01" + SECRET_B)}
+        for name, (marker, payload) in segments.items():
+            noise().save(os.path.join(folder, name), quality=90)
+            data = raw(os.path.join(folder, name))
+            at = 4 + struct.unpack(">H", data[4:6])[0]  # after the JFIF header
+            with open(os.path.join(folder, name), "wb") as fh:
+                fh.write(data[:at] + bytes((0xFF, marker)) + struct.pack(">H", len(payload) + 2) + payload
+                         + data[at:])
+        noise().save(os.path.join(folder, "x_clean.jpg"), quality=90)
+        add_jpeg_xmp(os.path.join(folder, "x_clean.jpg"))
+        noise().save(os.path.join(folder, "ok_clean.jpg"), quality=90)  # a clean copy: nothing but the image
+        Image.new("CMYK", (16, 16), (0, 40, 80, 0)).save(os.path.join(folder, "k_clean.jpg"))  # Adobe header
+        photo = self.path("photos", "p.jpg")
+        noise().save(photo, quality=90, exif=exif_bytes(), icc_profile=b"\x00" * 128)
+        self.mr.strip_file(photo, os.path.join(folder, "p_clean.jpg"))  # a copy this extension made
+        dirty, clean = ("i_clean.jpg", "c_clean.jpg", "x_clean.jpg"), ("ok_clean.jpg", "k_clean.jpg", "p_clean.jpg")
+        before = {name: raw(os.path.join(folder, name)) for name in dirty + clean}
+        for name in dirty:
+            self.assertIn(SECRET_B, before[name])
+        report = self.mr.clean_directory(folder, False)
+        for name in dirty:
+            self.assertIn(f"<code>{name}</code>", report)
+        for name in clean:
+            self.assertNotIn(f"<code>{name}</code>", report)
+        for name in dirty:
+            _, status = self.mr.ib_delete_metadata(os.path.join(folder, name))
+            self.assertNotIn("already a clean copy", status)
+            self.assertNoSecret(os.path.join(folder, name.replace(".jpg", "_clean.jpg")))
+        for name in clean:
+            _, status = self.mr.ib_delete_metadata(os.path.join(folder, name))
+            self.assertIn("already a clean copy", status)
+        self.assertTrue({name: raw(os.path.join(folder, name)) for name in before} == before)
+        self.assertEqual(len(os.listdir(folder)), len(before) + len(dirty))
 
     def image_browser_tab(self):
         """The components the Image Browser creates for one of its tabs, in its order, handed to
