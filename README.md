@@ -131,8 +131,9 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 (default: `Metadata Removal`).
 
 > **File names:** cleaned images keep the **same name** as the original (dedicated folder
-> and overwrite). File and folder names are not changed, so a name that holds the seed or the
-> prompt's words (see point 1) keeps them in every clean copy. If a file with that name
+> and overwrite; for an upload, the name the web UI gave it, see the note below). File and
+> folder names are not changed, so a name that holds the seed or the prompt's words (see
+> point 1) keeps them in every clean copy. If a file with that name
 > already exists in the dedicated folder, a **numeric suffix** (`_1`, `_2`, …) is added so
 > nothing is ever overwritten, also when several operations run at the same time (e.g. an
 > Image Browser click during a *Batch from Directory* run). Cleaning the same image again does
@@ -143,19 +144,23 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > the source subfolder structure*, on by default): one image cleaned both ways, or by *Batch
 > from Directory* from two different folders, gets a clean copy in each place.
 > Only the *«save a clean copy in the same folder»* mode uses the textual suffix (default `_clean`).
-> The **PNG Info** button also saves with the uploaded image's name, always with the `.png`
-> extension (e.g. `photo.jpg` → `photo.png`; `cleaned.png` if the web UI does not provide the
-> name, as for an upload on AUTOMATIC1111).
+> The **PNG Info** button also saves with the name the web UI gave the upload, always with
+> the `.png` extension (e.g. `photo.jpg` → `photo.png`; `cleaned.png` if the web UI does not
+> provide the name, as for an upload on AUTOMATIC1111).
 
 > Note: automatic cleaning after generation (point 1) always cleans the freshly created
 > file **in place**, regardless of this setting.
 > Single Image, Batch Process and the PNG Info button work on *uploaded* files (temporary
 > copies): they save the clean version into the **dedicated folder** and also offer it as
 > a **downloadable copy** (they cannot overwrite files on your disk, because they don't
-> know their origin). The web UI cuts the name of an uploaded file to 200 bytes, so a long
-> one (e.g. with a prompt in Chinese or Russian) arrives without its `.png` or `.jpg`: the
-> format is then read from the file itself, and the clean copy gets the matching ending (only
-> the formats it cleans are tried: a file in another format is refused without being decoded).
+> know their origin). The web UI removes from the name of an uploaded file every character
+> that is not a letter, a digit, `.`, `_`, `-` or a space, so the clean copy of
+> `photo (2).png` is `photo 2.png` and that of `a, (b).png` is `a b.png` (a name with nothing
+> left before the extension, e.g. one made only of emoji, gives `cleaned.png`,
+> `cleaned.jpg`, …). It also cuts that name to 200 bytes, so a long one (e.g. with a prompt
+> in Chinese or Russian) arrives without its `.png` or `.jpg`: the format is then read from
+> the file itself, and the clean copy gets the matching ending (only the formats it cleans
+> are tried: a file in another format is refused without being decoded).
 
 ## What is removed
 

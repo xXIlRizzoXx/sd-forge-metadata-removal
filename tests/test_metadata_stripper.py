@@ -818,6 +818,17 @@ class CoreCleaning(Base):
                     self.mr.strip_file(src, dst)
                     self.assertNoSecret(dst)
                     self.assertEqual(pages(dst), [(p.mode, p.size, p.tobytes()) for p in upright], dst)
+        # Palette and CMYK pages are memory-mapped (and were scrambled) the same way on Forge Neo.
+        for mode in ("P", "CMYK"):
+            upright = gradient(size=(8, 12)).quantize(16) if mode == "P" else gradient(size=(8, 12)).convert(mode)
+            src = self.path("in", f"scan-{mode}.tif")
+            upright.transpose(t.ROTATE_90).save(src, compression="raw", tiffinfo={0x0112: 6, 0x010E: SECRET})
+            seen = "RGB" if mode == "P" else None  # a palette page is written as RGB, same colours
+            want = upright.convert(seen) if seen else upright
+            for dst in (self.path("out", os.path.basename(src)), src):  # a copy, then in place
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                self.assertEqual(pages(dst, seen), [(want.mode, want.size, want.tobytes())], dst)
         # The source is read through a file object (never memory-mapped): a file that is not an
         # image is still named by its path in the error, not as a file object.
         junk = self.path("in", "junk.tif")
@@ -3266,6 +3277,29 @@ class UploadsAndButtons(Base):
         self.assertIn("No images in a supported format.", status)
         self.assertFalse(files.get("visible"))
 
+    def test_an_upload_whose_name_is_only_an_extension_is_saved_as_cleaned(self):
+        # The web UI keeps only letters, digits, ".", "_", "-" and spaces in an upload's name: an
+        # emoji-only name ("<fox>.png") arrives as ".png", and its clean copy was ".png.png" (a
+        # hidden file on Linux and macOS), also from the PNG Info button.
+        out = os.path.join(self.root, "Metadata Removal")
+        png, jpg = self.path("upload", "a", ".png"), self.path("upload", "b", ".jpg")
+        gradient().save(png, format="PNG", pnginfo=png_info(parameters=SECRET))
+        noise().save(jpg, format="JPEG", exif=exif_bytes())
+        _, _, download = self.mr.clean_single(png)
+        self.assertEqual(download.get("value"), os.path.join(out, "cleaned.png"))
+        self.assertNoSecret(download.get("value"))
+        for shape in (str, lambda p: types.SimpleNamespace(name=p)):  # Gradio 4, Gradio 3
+            status, files = self.mr.clean_batch([shape(p) for p in (png, jpg)])
+            self.assertIn("Images received: 2 — cleaned: 2 — errors: 0", status)
+            self.assertEqual(files.get("value"), [os.path.join(out, "cleaned.png"), os.path.join(out, "cleaned.jpg")])
+            for dst in files.get("value"):
+                self.assertNoSecret(dst)
+        shutil.rmtree(out)
+        with Image.open(png) as im:
+            download, _ = self.mr.pnginfo_clean(im, ".png")  # the name its script reads from the image's address
+        self.assertEqual(download.get("value"), os.path.join(out, "cleaned.png"))
+        self.assertEqual(sorted(os.listdir(out)), ["cleaned.png"])
+
     def test_an_upload_is_not_decoded_to_learn_its_format(self):
         # Forge Neo loads an image plugin (JPEG XL) that decodes the whole image while it opens
         # it: an upload without a supported extension (a .jxl picked with "All files") was
@@ -3481,7 +3515,8 @@ class UploadsAndButtons(Base):
 
     def test_image_browser_button_makes_no_copy_of_a_clean_copy(self):
         # Copy mode: the Image Browser lists the clean copy next to its original, and the button
-        # on it wrote a_clean_clean.png, then a_clean_clean_clean.png: one more file per click.
+        # on it wrote a copy of the copy, a_clean_clean.png (and a_clean_clean_clean.png from that
+        # one when it was clicked in turn).
         self.opts.mr_output_mode = self.mr.MODE_COPY
         folder = os.path.dirname(self.path("lib", "a.png"))
         gradient().save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=SECRET))
@@ -3508,6 +3543,11 @@ class UploadsAndButtons(Base):
         self.assertIn("portrait_clean_clean.png", status)
         self.assertNoSecret(os.path.join(folder, "portrait_clean_clean.png"))
         self.assertTrue(raw(dirty) == kept)
+        # Clicked again, it writes the same copy again: the copy's name is reserved, no new file.
+        listed = sorted(os.listdir(folder))
+        _, status = self.mr.ib_delete_metadata(dirty)
+        self.assertIn("portrait_clean_clean.png", status)
+        self.assertEqual(sorted(os.listdir(folder)), listed)
 
     def test_image_browser_button_makes_no_copy_of_a_copy_in_the_dedicated_folder(self):
         # Default mode, the Image Browser showing the dedicated folder (its Others tab, or a tab
@@ -4482,6 +4522,54 @@ class PublicTexts(Base):
             text = " ".join(text.split())
             for setting in ("Save images to a subdirectory", "[prompt_words]", "folder name pattern"):
                 self.assertIn(setting, text, name)
+
+    def test_tiff_orientation_note_names_every_mode_it_fixed(self):
+        # The note on sideways uncompressed TIFFs named grayscale, RGBA and 16-bit grayscale only:
+        # Forge Neo's image library memory-maps palette and CMYK pages too and scrambled them the
+        # same way (see test_multipage_tiff_pages_are_turned_by_their_orientation).
+        notes = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))
+                 if "uncompressed TIFF" in b and "sideways" in b]
+        self.assertEqual(len(notes), 1)
+        for mode in ("grayscale", "palette", "RGBA", "CMYK", "16-bit"):
+            self.assertIn(mode, notes[0])
+
+    def test_copy_of_a_copy_note_says_when_a_new_file_appeared(self):
+        # The note on the Image Browser button on a clean copy (copy mode) said it added "one more
+        # file on every click": each click on a_clean.png wrote the same a_clean_clean.png again
+        # (the copy's name is reserved), and a longer name appeared only when that new copy was
+        # clicked in turn (see test_image_browser_button_makes_no_copy_of_a_clean_copy).
+        notes = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))
+                 if "Image Browser" in b and "a_clean_clean.png" in b]
+        self.assertEqual(len(notes), 1)
+        self.assertNotIn("every click", notes[0])
+        self.assertIn("copy of the copy", notes[0])
+
+    def test_upload_name_docs_say_which_characters_the_web_ui_removes(self):
+        # The README promised that the clean copy of an upload keeps its name and named only the
+        # 200-byte cut: both web UIs' Gradio also drop from an upload's name every character that
+        # is not a letter, a digit, ".", "_", "-" or a space, so the copy of "photo (2).png" (a
+        # browser's second download) is "photo 2.png", and an emoji-only name leaves only ".png"
+        # (see test_an_upload_whose_name_is_only_an_extension_is_saved_as_cleaned).
+        src = self.path("upload", "x", "photo 2.png")  # as Gradio stores an upload named "photo (2).png"
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        _, _, download = self.mr.clean_single(src)
+        self.assertEqual(os.path.basename(download.get("value")), "photo 2.png")
+        readme = repo_text("README.md")
+        texts = [("README.md", b) for b in text_blocks(readme)]
+        texts += [("module docstring", b) for b in text_blocks(self.mr.__doc__)]
+        found = []
+        for name, block in texts:
+            block = " ".join(re.sub(r"(?m)^\s*>", "", block).split())  # README notes: "> " lines
+            if "200 bytes" in block:
+                found.append(name)
+                for text in ("photo (2).png", "photo 2.png", "cleaned.png"):
+                    self.assertIn(text, block, f"{name}: {block[:100]}")
+        self.assertEqual(found, ["README.md", "module docstring"])
+        note = readme[readme.index("> **File names:**"):]
+        note = " ".join(re.sub(r"(?m)^\s*>", "", note[:note.index("\n\n")]).split())
+        self.assertNotIn("uploaded image's name", note)
+        notes = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))]
+        self.assertTrue(any("photo (2).png" in b and "photo 2.png" in b for b in notes))
 
 
 if __name__ == "__main__":

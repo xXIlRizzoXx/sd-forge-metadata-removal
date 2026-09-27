@@ -289,17 +289,17 @@ versioning follows [SemVer](https://semver.org/).
   listed as an error: it was rewritten with 8 bits per sample (only the high byte of each)
   and reported as cleaned, so in overwrite mode the 16-bit original was lost. 16-bit
   grayscale TIFF pages still keep their depth.
-- An **uncompressed TIFF** (grayscale, RGBA or 16-bit grayscale) that its EXIF orientation
-  turns sideways keeps its picture on Forge Neo: a single-page one was rewritten with
-  scrambled pixels (the Pillow version of Forge Neo misreads such a file when it maps it into
-  memory, which the extension no longer lets it do).
+- An **uncompressed TIFF** (grayscale, palette, RGBA, CMYK or 16-bit grayscale) that its
+  EXIF orientation turns sideways keeps its picture on Forge Neo: a single-page one was
+  rewritten with scrambled pixels (the Pillow version of Forge Neo misreads such a file when
+  it maps it into memory, which the extension no longer lets it do).
 - **Copy mode**: the Image Browser **Delete metadata** button on a clean copy (the Image
-  Browser lists it next to its original) says it is already a clean copy: it wrote
-  `a_clean_clean.png`, then `a_clean_clean_clean.png`, one more file on every click. A
-  copy-named image that still holds metadata, or that cannot be read (e.g. a damaged file, or
-  a PNG whose compressed text is over 1 MiB once unpacked), still gets a clean copy or an
-  error message, never "already a clean copy"; *Batch from Directory* names such a PNG among
-  the copies that still hold metadata.
+  Browser lists it next to its original) says it is already a clean copy: it wrote a copy of
+  the copy, `a_clean_clean.png` (and `a_clean_clean_clean.png` when that one was clicked in
+  turn, and so on). A copy-named image that still holds metadata, or that cannot be read
+  (e.g. a damaged file, or a PNG whose compressed text is over 1 MiB once unpacked), still
+  gets a clean copy or an error message, never "already a clean copy"; *Batch from Directory*
+  names such a PNG among the copies that still hold metadata.
 - A **dedicated folder name** that is not text in the settings (e.g. a number in
   `config.json` edited by hand, or set through the API) now counts as `Metadata Removal`:
   every upload, the PNG Info button and every *Batch from Directory* run, in any save mode,
@@ -393,6 +393,14 @@ versioning follows [SemVer](https://semver.org/).
   seed, and with *Save images to a subdirectory* off (and an empty file name pattern), a
   prompt token such as `[prompt_words]` in a name pattern or an empty folder name pattern,
   the prompt's words too. They said only that every image is saved without prompt.
+- **Single Image**, **Batch Process** and the **PNG Info** button save the clean copy of an
+  upload whose name the web UI reduced to its extension (e.g. a name made only of emoji,
+  which arrives as `.png`) as `cleaned.png` (`cleaned.jpg`, …): it was saved as `.png.png`, a
+  hidden file on Linux and macOS.
+- Documentation: the README and the description at the top of the source file now say that
+  the web UI removes from the name of an uploaded file every character that is not a letter,
+  a digit, `.`, `_`, `-` or a space, so the clean copy of `photo (2).png` is `photo 2.png`.
+  They said the clean copy keeps the upload's name, and named only the cut to 200 bytes.
 
 ## [1.0.0] — 2026-06-25
 

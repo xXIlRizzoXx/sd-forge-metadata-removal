@@ -56,10 +56,10 @@ What it adds:
   4) A "Remove metadata" button in the PNG Info tab, below the source image: it saves
      an 8-bit PNG of the first frame of the uploaded image as the web UI decoded it (the
      web UI hands over one decoded frame: on AUTOMATIC1111 without transparency; a 16-bit
-     image loses its depth), under the uploaded name with the .png extension (cleaned.png
-     when the web UI does not pass the name, as for an upload on AUTOMATIC1111), into the
-     dedicated folder, and offers it for download. Single Image keeps the format, every
-     frame, the transparency and the bit depth.
+     image loses its depth), under the name the web UI gave the upload (see below) with the
+     .png extension (cleaned.png when the web UI does not pass the name, as for an upload on
+     AUTOMATIC1111), into the dedicated folder, and offers it for download. Single Image
+     keeps the format, every frame, the transparency and the bit depth.
 
 Where are cleaned images saved? For ON-DISK operations (Batch from Directory and the
 Image Browser button) a single setting in Settings → Metadata Removal chooses one of
@@ -90,9 +90,12 @@ three modes (an unknown value counts as the default):
     console): those names still lead to the old file. The Image Browser's
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones.
 Single Image, Batch Process and the PNG Info button work on uploads: they always save
-into the dedicated folder. An upload whose name the web UI cut to 200 bytes (a long one
-loses its .png or .jpg) is cleaned by the format read from the file (only the formats
-cleaned here are tried: a file in another one is refused without being decoded).
+into the dedicated folder, under the name the web UI gave the upload. The web UI keeps only
+letters, digits, ".", "_", "-" and spaces in it (the copy of "photo (2).png" is
+"photo 2.png"; a name with nothing left before the extension, e.g. one made only of emoji,
+gives "cleaned.png", "cleaned.jpg", ...). An upload whose name the web UI cut to 200 bytes
+(a long one loses its .png or .jpg) is cleaned by the format read from the file (only the
+formats cleaned here are tried: a file in another one is refused without being decoded).
 
 What is removed (everything the "PNG Info" tab could read, except a prompt hidden in
 the pixels, see below):
@@ -1923,12 +1926,15 @@ def _place_clean(tmp: str, out_dir: str, base: str, used):
 
 def _upload_name(path: str):
     """The name an uploaded image is cleaned under, or None when it is not an image in a
-    supported format. Gradio cuts the name of an upload to 200 bytes from its end, so a long
-    one (e.g. with a prompt in Chinese or Russian) arrives without its extension: the format
-    is then read from the file and its extension added. Only the formats cleaned here are tried
-    (an MPO opens as a JPEG): some plugins, e.g. Forge Neo's JPEG XL one, decode the whole image
-    while opening it, before any size check."""
+    supported format. Gradio keeps only letters, digits, ".", "_", "-" and spaces in the name of
+    an upload (an emoji-only one arrives as ".png": it is saved as "cleaned.png") and cuts it to
+    200 bytes from its end, so a long one (e.g. with a prompt in Chinese or Russian) arrives
+    without its extension: the format is then read from the file and its extension added. Only
+    the formats cleaned here are tried (an MPO opens as a JPEG): some plugins, e.g. Forge Neo's
+    JPEG XL one, decode the whole image while opening it, before any size check."""
     name = os.path.basename(path)
+    if name.startswith(".") and not os.path.splitext(name)[1]:
+        name = "cleaned" + name  # nothing is left before the extension (".png", or a cut ".pn")
     if _is_supported(name):
         return name
     try:
@@ -2199,17 +2205,22 @@ def pnginfo_clean(pil_image, fname=""):
     """PNG Info: clean the uploaded image, save it into the dedicated folder and offer it
     as a downloadable copy (the PNG Info image is an upload, so it is always a copy).
 
-    'fname' is the original name recovered from the frontend (the PIL object loses it)."""
+    'fname' is the upload's name recovered from the frontend, as the web UI stored it (see
+    _upload_name; the PIL object loses it)."""
     if pil_image is None:
         return gr.update(visible=False), _msg("Load an image into «PNG Info» first.", "warn")
     try:
         _check_bomb(getattr(pil_image, "size", None))
         # File name: first the one passed from the frontend (JS reads the image URL),
-        # then the PIL .filename if any, finally "cleaned". We always save as PNG.
+        # then the PIL .filename if any, finally "cleaned" (also for a name that is only an
+        # extension, e.g. ".png" for an emoji-only one, see _upload_name). We always save as PNG.
         cand = os.path.basename((fname or "").strip())
         if not cand:
             cand = os.path.basename(getattr(pil_image, "filename", "") or "").strip()
-        name = (os.path.splitext(cand)[0] if cand else "cleaned") or "cleaned"
+        name = os.path.splitext(cand)[0]
+        if name.startswith(".") and not os.path.splitext(cand)[1]:
+            name = ""  # nothing is left before the extension
+        name = name or "cleaned"
         clean = _build_clean_static(pil_image)
         out_dir = _ensure_output_dir()
         # A temporary file first, then its name (as every other save): an interrupted or empty
@@ -2627,7 +2638,8 @@ def _on_after_component(component, **kwargs):
             mr_fname = gr.Textbox(visible=False, elem_id="metadata_removal_pnginfo_fname")
             # The original name of the uploaded image doesn't reach the PIL object (Gradio
             # loses it). We recover it from the frontend by reading the URL of the image
-            # shown in the PNG Info tab (Gradio keeps the original name in the file path).
+            # shown in the PNG Info tab (Gradio keeps the name in the file path, without the
+            # characters it drops from an upload's name, see _upload_name).
             grab_name_js = r"""(img, fname) => {
               try {
                 const root = document.querySelector('#pnginfo_image');
