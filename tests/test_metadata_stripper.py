@@ -4866,7 +4866,9 @@ class PublicTexts(Base):
         # reads whole paragraphs, of the CHANGELOG's coming version only): the exception in the
         # README's Verification step ("no parameter should appear"; its next sentence names a
         # prompt in the pixels only as reported by the automatic check) and the CHANGELOG's note
-        # on the correction, in whichever version it is.
+        # on the correction, in whichever version it is. Only a sentence on what PNG Info shows
+        # of an image is checked: a "should appear" on another subject (a progress bar, where
+        # the tab lands among the others) needs no exception.
         start = len(forge_stubs.COMPONENTS)
         self.mr.MetadataRemovalScript().ui(False)
         self.mr.on_ui_tabs()
@@ -4876,8 +4878,10 @@ class PublicTexts(Base):
                            ("module docstring", self.mr.__doc__)):
             texts += [(name, " ".join(b.split())) for b in text_blocks(text)]
         pixels = re.compile(r"pixel|stealth", re.I)
+        shown = re.compile(r"parameter|prompt|data|infotext|nothing|empty", re.I)
         should = [(name, s) for name, block in texts for s in re.split(r"(?<=[.!?])\s+(?=[A-Z*_`«(])", block)
-                  if re.search(r"should (?:appear|show)", s, re.I)]
+                  if re.search(r"should (?:appear|show)", s, re.I) and re.search(r"PNG Info", s, re.I)
+                  and shown.search(s)]
         self.assertTrue(should)
         for name, sentence in should:  # qualified in the same sentence
             self.assertRegex(sentence, pixels, f"{name}: {sentence[:100]}")
