@@ -206,9 +206,12 @@ versioning follows [SemVer](https://semver.org/).
   on just for the Upscale the copy kept the prompt.
 - The warning for a file **automatic cleaning could not clean** is also shown below the
   image gallery with scripts that build their own result (*Loopback*, *Prompts from file*,
-  the img2img *Batch* tab after its first image, the *Prompt matrix* grid): on Forge Neo it
-  was lost and only the console listed the files. For the *X/Y/Z plot*'s images after the
-  first cell it is still shown only in the console (AUTOMATIC1111 also shows the pop-up).
+  the img2img *Batch* tab after its first image, the *Prompt matrix* grid, the *X/Y/Z plot*'s
+  images after the first cell): on Forge Neo it was lost and only the console listed the
+  files. The *X/Y/Z plot*'s warning comes with its grid save: with *Always save all generated
+  image grids* (Forge Neo: *Automatically save every generated image grid*, on by default)
+  turned off, its images after the first cell are still listed only in the console
+  (AUTOMATIC1111 also shows the pop-up).
 - The same warning is shown for SD Upscale's *Save to Extras folder instead* image and for
   PiD results (Forge Neo): only the console listed them.
 - **Automatic cleaning** no longer encodes again a **JPEG** or **WEBP** that the web UI
@@ -284,9 +287,9 @@ versioning follows [SemVer](https://semver.org/).
 - The text below the **automatic cleaning** checkbox now says that the gallery's *Save* and
   *Zip* buttons make clean copies only of the last 16 generations made with it on: it named
   only their `log.csv`, so every copy those buttons make looked clean.
-- The *Batch from Directory* example folder names Forge Neo's images folder
-  (`<web UI folder>\output\txt2img-images`): it named AUTOMATIC1111's `outputs` folder, which
-  Forge Neo does not have.
+- The *Batch from Directory* example folder names the images folder of both web UIs
+  (`<web UI folder>\output\txt2img-images`, with `outputs\` on AUTOMATIC1111): it named only
+  AUTOMATIC1111's `outputs` folder, which Forge Neo does not have.
 - The PNG Info **Remove metadata** button writes its clean copy through a temporary file and
   refuses an empty save, like every other save: it wrote straight to the final name, so a web
   UI closed (or a disk that filled up) during the save left a broken `<name>.png` in the

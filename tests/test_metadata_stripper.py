@@ -2160,6 +2160,59 @@ class AutoClean(Base):
         result = self.generation(p, script, True)
         self.assertEqual(result.comments.count("could NOT be cleaned"), 1, result.comments)
 
+    def test_failure_notice_of_xyz_plot_cells_after_the_first_is_shown(self):
+        # X/Y/Z plot runs a generation for each cell on a copy.copy(p), shows a copy of the first
+        # cell's result (made before the other cells ran) and saves its grid with that result as
+        # p. A later cell's failure reached only its own result, thrown away, and p.comment(),
+        # which X/Y/Z never reads again: nothing appeared below the gallery on Forge Neo.
+        self.real_strip = self.mr.strip_file
+        self.fail_cleaning()
+        self.failing = self.mr.strip_file
+        script = self.mr.MetadataRemovalScript()
+        real = script.postprocess
+
+        def with_adetailer(q, result, on):  # ADetailer also runs postprocess on a copy of p
+            real(copy.copy(q), types.SimpleNamespace(images=[], comments=""), on)
+            real(q, result, on)
+
+        def xyz(fails, start, grids=2, adetailer=False):
+            """The notice lines below the gallery after an X/Y/Z plot whose cells fail as in fails."""
+            self.start_job(start=start)
+            script.postprocess = with_adetailer if adetailer else real
+            p = HostP()
+            results = [self.generation(copy.copy(p), script, fail) for fail in fails]
+            shown = copy.copy(results[0])  # draw_xyz_grid: processed_result = copy(processed)
+            shown.job_timestamp = self.TS
+            self.mr.strip_file = self.real_strip
+            for n in range(grids):  # the main grid, then a sub-grid, both saved with p=shown
+                ForgeSave(self.mr)(gradient(), self.out("txt2img-grids", f"xyz_grid-000{n}-123.png"), shown)
+            self.end_job()
+            return [line for line in shown.comments.splitlines() if "could NOT be cleaned" in line]
+
+        self.assertEqual(len(xyz((False, True, False), 1000.0)), 1)
+        self.assertIn("1 image(s)", xyz((False, False, True), 1001.0)[0])
+        # The first cell's own notice is already in the copy: only the later ones are added.
+        lines = xyz((True, False, True), 1002.0)
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(all("1 image(s)" in line for line in lines), lines)
+        self.assertEqual(len(xyz((True, False, False), 1003.0)), 1)
+        self.assertEqual(xyz((False, False, False), 1004.0), [])
+        # ADetailer's extra postprocess on a copy of each cell's p counts nothing twice.
+        lines = xyz((False, True, True), 1005.0, adetailer=True)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("2 image(s)", lines[0])
+        # With grid saving off no save gets the result: the console lists the files, as before.
+        self.assertEqual(xyz((False, True), 1006.0, grids=0), [])
+        # Another job started within the same second (the same timestamp) has none of them.
+        self.assertEqual(xyz((False, False), 1006.5), [])
+        # The count is forgotten with its job, as the other records of the last _MR_JOBS_MAX jobs.
+        xyz((True,), 1007.0, grids=0)
+        self.assertIn(self.TS, self.mr._MR_FAILS)
+        for n in range(self.mr._MR_JOBS_MAX):
+            self.start_job(ts=f"2026091913{n:04d}", start=2000.0 + n)
+            script.process(HostP(), True)
+        self.assertNotIn(self.TS, self.mr._MR_FAILS)
+
     def test_failure_of_a_save_without_the_jobs_p_is_reported_with_the_job(self):
         self.fail_cleaning()
         script = self.mr.MetadataRemovalScript()
@@ -4483,15 +4536,33 @@ class PublicTexts(Base):
                  for n, line in enumerate(repo_text(name).splitlines(), 1) if drive_path.search(line)]
         self.assertEqual(found, [])
 
-    def test_batch_from_directory_example_names_the_forge_neo_folder(self):
-        # The placeholder named AUTOMATIC1111's "outputs" folder: Forge Neo, the main host, keeps
-        # its images in "output" (its default_output_dir), so the example led to no folder.
+    def test_batch_from_directory_example_names_the_folder_of_both_hosts(self):
+        # The placeholder named one host's images folder, so on the other one it led to no
+        # folder: Forge Neo keeps its images in "output", AUTOMATIC1111 in "outputs" (their
+        # default_output_dir). It first named "outputs", then "output" alone.
         start = len(forge_stubs.COMPONENTS)
         self.mr.on_ui_tabs()
         box = next(c for c in forge_stubs.COMPONENTS[start:] if c.label == "Input directory")
-        parts = re.split(r"[\\/]", box.kw["placeholder"])
+        parts = re.split(r"[\\/\s()]+", box.kw["placeholder"])
         self.assertIn("output", parts)
-        self.assertNotIn("outputs", parts)
+        self.assertIn("outputs", parts)
+        self.assertIn("AUTOMATIC1111", parts)
+        self.assertEqual(parts.count("txt2img-images"), 1, parts)
+
+    def test_docs_tie_the_xyz_plot_console_only_case_to_grid_saving(self):
+        # The warning for the X/Y/Z plot's images after the first cell reaches the gallery through
+        # its grid save (AutoClean.test_failure_notice_of_xyz_plot_cells_after_the_first_is_shown):
+        # the docs said it was only ever listed in the console, as it still is with grid saving off.
+        grid_saving = re.compile(r"grids? (?:are not|is) saved|save (?:all|every) generated image grid", re.I)
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        for name, text in texts:
+            blocks = [" ".join(b.split()) for b in text_blocks(text)]
+            blocks = [b for b in blocks if "after the first cell" in b]
+            self.assertTrue(blocks, name)
+            for block in blocks:
+                self.assertTrue(grid_saving.search(block), f"{name}: {block[:120]}")
 
     def test_tab_placement_names_the_one_time_setting(self):
         # The installation steps and the feature list said the tab appears between Extras and

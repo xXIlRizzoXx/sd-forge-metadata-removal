@@ -26,11 +26,13 @@ What it adds:
      web UI's own ffmpeg (also one written over an older video with the same name, when
      "Append an ascending number to the filename" is off). A file that could not be
      cleaned is reported below the image gallery (and in the console; only there for
-     the X/Y/Z plot's images after the first cell). File and folder names are not
-     changed: they follow the web UI's naming settings, so the default image name holds
-     the seed, and the names hold the prompt's words too with "Save images to a
-     subdirectory" off (and an empty file name pattern), with a prompt token such as
-     [prompt_words] in a name pattern, or with an empty folder name pattern.
+     the X/Y/Z plot's images after the first cell when grids are not saved
+     automatically: their notice reaches the result shown through the grid's save).
+     File and folder names are not changed: they follow the web UI's naming settings,
+     so the default image name holds the seed, and the names hold the prompt's words
+     too with "Save images to a subdirectory" off (and an empty file name pattern),
+     with a prompt token such as [prompt_words] in a name pattern, or with an empty
+     folder name pattern.
 
   2) A top-level "Metadata Removal" tab (between «Extras» and «PNG Info» once it is placed
      there in Settings → UI Tab Order) with three Extras-style sub-tabs:
@@ -1374,6 +1376,10 @@ _MR_UPSCALES = {}
 # The p of such a job (job timestamp -> weak reference), where the failures of its saves
 # made without that p are reported.
 _MR_JOB_P = {}
+# How many files the postprocess calls of such a job listed as not cleaned (job timestamp ->
+# count): the X/Y/Z plot shows a copy of its first cell's result, made before the other cells
+# ran, and saves its grid with it, which then gets the notice for the later cells.
+_MR_FAILS = {}
 
 
 def _current_job():
@@ -1388,6 +1394,8 @@ def _remember_job(enabled: bool, p=None) -> None:
     if ts is None:
         return
     if enabled:
+        if _MR_JOBS.get(ts, (start,))[0] != start:
+            _MR_FAILS.pop(ts, None)  # another job, started within the same second (same timestamp)
         _MR_JOBS[ts] = (start, threading.get_ident())
         try:
             _MR_JOB_P[ts] = weakref.ref(p)
@@ -1398,7 +1406,7 @@ def _remember_job(enabled: bool, p=None) -> None:
     elif ts in _MR_JOBS and _MR_JOBS[ts][0] != start:
         # Another job, started within the same second (same timestamp), has auto-clean off.
         del _MR_JOBS[ts]
-    for known in (_MR_UPSCALES, _MR_JOB_P):
+    for known in (_MR_UPSCALES, _MR_JOB_P, _MR_FAILS):
         for key in [k for k in known if k not in _MR_JOBS]:
             del known[key]
 
@@ -1543,6 +1551,12 @@ class MetadataRemovalScript(scripts.Script):
                     p.comment(_failed_notice("image(s)"))
             except Exception:
                 pass
+            if ts in _MR_JOBS:  # X/Y/Z plot: its grid save adds those of the later cells, see _on_image_saved
+                _MR_FAILS[ts] = _MR_FAILS.get(ts, 0) + len(failed)
+                try:
+                    processed._mr_listed = _MR_FAILS[ts]  # the ones this result already names
+                except Exception:
+                    pass
         p._mr_done = True
 
 
@@ -1688,6 +1702,16 @@ def _on_image_saved(params):
     info = (getattr(params, "_mr_info", None) or params.pnginfo or {}).get("parameters")  # before the hook
     if not _auto_clean_wanted(p, info):
         return
+    if getattr(p, "_mr_enabled", None) is None and isinstance(getattr(p, "comments", None), str):
+        # The X/Y/Z plot grid, saved with the result it shows: a copy of its first cell's, made
+        # before the other cells ran. Their failures are added to it (once: a sub-grid adds none).
+        try:
+            total, listed = _MR_FAILS.get(getattr(p, "job_timestamp", None), 0), getattr(p, "_mr_listed", 0)
+            if total > listed:
+                p.comments += _failed_notice(total - listed) + "\n"
+                p._mr_listed = total
+        except Exception:
+            pass
 
     # The file really written: image.already_saved_as has the "-N" of the "number suffix"
     # replace action on Forge; an older file the save did not replace is never rewritten.
@@ -2531,7 +2555,8 @@ def on_ui_tabs():
                 )
 
             with gr.TabItem("Batch from Directory", elem_id="mr_tab_dir"):
-                dir_in = gr.Textbox(label="Input directory", placeholder=r"e.g. <web UI folder>\output\txt2img-images")
+                dir_in = gr.Textbox(label="Input directory",
+                                    placeholder=r"e.g. <web UI folder>\output\txt2img-images (outputs\ on AUTOMATIC1111)")
                 dir_recursive = gr.Checkbox(value=False, label="Include subfolders")
                 gr.HTML(
                     "<div style='opacity:.7;font-size:.9em;line-height:1.4'>"
