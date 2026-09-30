@@ -724,9 +724,10 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     try:  # the same file (in place, or through a link): its dates are given back (_keep_file_dates)
         st = os.stat(src_path)
         # A drive that reports no file ids (st_ino 0, e.g. some network or cloud drives) makes
-        # any two of its files compare as one: there only the same path counts.
+        # any two of its files compare as one: there only the same path counts, links resolved (a
+        # file symlink rewritten in overwrite mode is src, the file it points to is dst).
         in_place = (os.path.samestat(st, os.stat(dst_path)) if st.st_ino else
-                    os.path.normcase(os.path.abspath(src_path)) == os.path.normcase(os.path.abspath(dst_path)))
+                    os.path.normcase(os.path.realpath(src_path)) == os.path.normcase(os.path.realpath(dst_path)))
     except OSError:
         st, in_place = None, False
     # Not encoded again only where file ids tell it is the same file (on a drive without them it

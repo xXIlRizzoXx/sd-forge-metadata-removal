@@ -2728,6 +2728,26 @@ class BatchFromDirectory(Base):
         self.assertNoSecret(src)
         self.assertEqual(int(os.path.getmtime(src)), old)
 
+    def test_on_a_drive_without_file_ids_an_image_rewritten_through_a_file_symlink_keeps_its_date(self):
+        # There the link and the file it points to were compared by their unresolved paths: the
+        # image got the time of the cleaning as its date (and on Windows lost its Hidden flag).
+        target = self.path("drive", "library", "a.png")
+        gradient().save(target, pnginfo=png_info(parameters=SECRET))
+        link = self.file_link(target, self.path("drive", "favorites", "a.png"))
+        old = 978307200  # 2001-01-01
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        with no_file_ids():
+            os.utime(target, (old, old))
+            self.assertIn("cleaned: 1 — errors: 0", self.mr.clean_directory(os.path.dirname(link), False))
+            self.assertNoSecret(target)
+            self.assertEqual(int(os.path.getmtime(target)), old)
+            gradient().save(target, pnginfo=png_info(parameters=SECRET))
+            os.utime(target, (old, old))
+            self.assertIn("Done.", self.mr.ib_delete_metadata(link)[1])
+        self.assertTrue(os.path.islink(link))
+        self.assertNoSecret(target)
+        self.assertEqual(int(os.path.getmtime(target)), old)
+
     def test_a_clean_copy_that_was_not_written_is_an_error(self):
         # Safety net: a cleaning that writes nothing must never leave its empty temporary file as
         # the clean copy, nor count a copy that is not there as cleaned.
