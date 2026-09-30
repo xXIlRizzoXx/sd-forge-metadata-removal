@@ -4828,6 +4828,33 @@ class PublicTexts(Base):
         notes = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))]
         self.assertTrue(any("photo (2).png" in b and "photo 2.png" in b for b in notes))
 
+    def test_docs_on_drives_without_file_ids_give_the_real_reason(self):
+        # The CHANGELOG and the strip_file docstring said that on a drive that reports no file ids a
+        # JPEG or WEBP holding nothing but the image is encoded again "since it cannot be told from
+        # another file there": strip_file tells it there by its resolved path (the image keeps its
+        # date), but only file ids are trusted to leave it as it is.
+        src = self.path("drive", "a.jpg")
+        noise(size=(64, 48)).save(src, quality=85)
+        old = 978307200  # 2001-01-01
+        os.utime(src, (old, old))
+        with no_file_ids():
+            self.assertIs(self.mr.strip_file(src, src), True)  # encoded again...
+        self.assertEqual(int(os.path.getmtime(src)), old)  # ...as the same file: its date kept
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__),
+                 ("strip_file docstring", self.mr.strip_file.__doc__))
+        found = []
+        for name, text in texts:
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if "no file ids" in block and re.search(r"encoded again|re-encoded", block):
+                    found.append(name)
+                    self.assertNotIn("cannot be told", block, f"{name}: {block[:100]}")
+                    if name in ("CHANGELOG.md (unreleased)", "strip_file docstring"):  # the ones giving a reason
+                        self.assertIn("trusted", block, f"{name}: {block[:100]}")
+        self.assertEqual(found, [n for n, _ in texts])
+
 
 if __name__ == "__main__":
     unittest.main()

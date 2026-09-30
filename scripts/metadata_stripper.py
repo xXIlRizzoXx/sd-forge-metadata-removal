@@ -718,7 +718,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     extension dst_path stands for, when it is a temporary name (default: its own).
     Returns False when the file is left as it is: cleaned in place, a JPEG or WebP that holds
     nothing but the image (as written here) is not encoded again, which would only lose detail
-    (except on a drive that reports no file ids, where it cannot be told from another file).
+    (except on a drive that reports no file ids: only they are trusted to tell it is cleaned in
+    place).
     """
     ext = (ext or os.path.splitext(dst_path)[1]).lower()
     try:  # the same file (in place, or through a link): its dates are given back (_keep_file_dates)

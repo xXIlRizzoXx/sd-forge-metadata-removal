@@ -260,10 +260,10 @@ versioning follows [SemVer](https://semver.org/).
   that already holds nothing but the image (e.g. cleaned by an earlier run) is left as it is:
   it was encoded again on every run or click, losing a little more detail each time with
   nothing left to remove. On a drive that reports no file ids (some network, cloud or virtual
-  drives) it is still encoded again, since it cannot be told from another file there, and a
-  clean copy that ends up empty or missing is always reported as an error. Automatic cleaning
-  now also leaves as it is a CMYK JPEG, a WEBP with transparency and an animated WEBP written
-  without any metadata.
+  drives) it is still encoded again (only file ids are trusted to tell that it is cleaned in
+  place), and a clean copy that ends up empty or missing is always reported as an error.
+  Automatic cleaning now also leaves as it is a CMYK JPEG, a WEBP with transparency and an
+  animated WEBP written without any metadata.
 - **Overwrite mode** through a **file symlink** to a file in a format the extension does not
   write (e.g. an AVIF, HEIC, JXL or TGA file behind a `.png` link): that file is reported as an
   error and left as it is. It was rewritten as a PNG under its own name (an AVIF holding PNG
