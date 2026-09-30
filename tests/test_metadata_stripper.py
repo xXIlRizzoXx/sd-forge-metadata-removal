@@ -243,6 +243,23 @@ def files_in(folder):
     return sorted(found)
 
 
+@contextlib.contextmanager
+def no_file_ids():
+    """os.stat as on a drive that reports no file ids (st_ino 0, e.g. some network, cloud or
+    virtual drives); every other field is the real one."""
+    real = os.stat
+
+    class Stat:
+        def __init__(self, st):
+            self._st = st
+
+        def __getattr__(self, name):
+            return 0 if name == "st_ino" else getattr(self._st, name)
+
+    with mock.patch.object(os, "stat", lambda *args, **kwargs: Stat(real(*args, **kwargs))):
+        yield
+
+
 def repo_text(*parts):
     """A text file of the repository (README.md, CHANGELOG.md, a source file)."""
     with open(os.path.join(REPO, *parts), encoding="utf-8") as fh:
@@ -932,6 +949,32 @@ class CoreCleaning(Base):
                         keyed = [out.getpixel((x, y)) == out_key * (255 // top) for y in range(2) for x in range(8)]
                     self.assertEqual(keyed, ([True] * 4 + [False] * 4) * 2, "the colour key marks other pixels")
 
+    def test_colour_key_of_a_low_depth_grey_apng_is_kept(self):
+        # The same colour key in an animated PNG: its frames were converted with the key as
+        # stored, so it matched no pixel and the transparent areas became opaque.
+        def row(depth, keyed, key, other):  # filter 0, then 8 packed samples
+            bits = "".join(format(v, f"0{depth}b") for v in [key] * keyed + [other] * (8 - keyed))
+            return b"\x00" + int(bits, 2).to_bytes(depth, "big")
+
+        def fctl(seq):  # 8x2 at 0,0, 1/10 s, no disposal, the frame replaces the area (blend "source")
+            return png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, 8, 2, 0, 0, 1, 10, 0, 0))
+
+        for depth, key, other in ((1, 1, 0), (1, 0, 1), (2, 3, 1), (2, 1, 2), (4, 15, 3), (4, 5, 9)):
+            src = self.path("in", f"anim-{depth}-{key}.png")
+            with open(src, "wb") as fh:  # two different frames: 4, then 2 keyed pixels per row
+                fh.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 2, depth, 0, 0, 0, 0))
+                         + png_chunk(b"acTL", struct.pack(">II", 2, 0)) + png_chunk(b"tRNS", struct.pack(">H", key))
+                         + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B)
+                         + fctl(0) + png_chunk(b"IDAT", zlib.compress(row(depth, 4, key, other) * 2))
+                         + fctl(1) + png_chunk(b"fdAT", struct.pack(">I", 2) + zlib.compress(row(depth, 2, key, other) * 2))
+                         + png_chunk(b"IEND", b""))
+            for dst in (self.path("out", os.path.basename(src)), src):  # a copy, then in place
+                with self.subTest(dst=dst):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    see_through = [[a == 0 for a in data[3::4]] for _mode, _size, data in pages(dst, "RGBA")]
+                    self.assertEqual(see_through, [([True] * 4 + [False] * 4) * 2, ([True] * 2 + [False] * 6) * 2])
+
     def test_16bit_colour_png_keeps_its_16_bits(self):
         # Pillow holds 16-bit RGB, RGBA and grey+alpha only with 8 bits per sample: the low
         # byte of every sample was lost, although the PNG rewrite is documented as lossless.
@@ -1070,12 +1113,19 @@ class CoreCleaning(Base):
         # A file in a format the extension does not write (e.g. an AVIF, HEIC, ICO or TGA image
         # saved as .jpg) followed its name: a transparent one became an opaque JPEG, an animation
         # kept one frame. Such a file becomes a PNG under the same name; an opaque one still
-        # follows its name.
+        # follows its name, also when it is stored with an alpha channel that is 255 everywhere
+        # (it became a PNG several times the size of a JPEG, for no transparency at all).
         sticker = Image.new("RGBA", (16, 16), (3, 0, 4, 0))
         sticker.paste((200, 10, 10, 255), (4, 4, 12, 12))
+        opaque = noise().convert("RGBA")
+        nearly = opaque.copy()
+        nearly.putpixel((0, 0), (1, 2, 3, 254))  # one pixel only slightly see-through
         cases = [("sticker.jpg", "TGA", [sticker], {"id_section": SECRET_B}, "PNG"),
                  ("icon.jpeg", "ICO", [sticker], {}, "PNG"),
-                 ("photo.jpg", "TGA", [noise()], {"id_section": SECRET_B}, "JPEG")]
+                 ("photo.jpg", "TGA", [noise()], {"id_section": SECRET_B}, "JPEG"),
+                 ("opaque.jpg", "TGA", [opaque], {"id_section": SECRET_B}, "JPEG"),
+                 ("opaque-icon.jpg", "ICO", [opaque], {}, "JPEG"),
+                 ("nearly.jpg", "TGA", [nearly], {"id_section": SECRET_B}, "PNG")]
         Image.init()
         if "AVIF" in Image.SAVE:  # Pillow 12 (Forge Neo)
             frames = [sticker, sticker.copy()]
@@ -1429,6 +1479,39 @@ class AutoClean(Base):
         copy, other = self.upscale_then_save(first_on=True, upscale_on=False)
         self.assertNoSecret(copy)  # still cleaned: it belongs to a generation with the checkbox on
         self.assertNoSecret(other)
+
+    def test_save_copies_of_every_image_of_an_upscale_click_with_a_script_are_clean(self):
+        # The Upscale button runs the script selected in txt2img (X/Y/Z plot, Prompts from file) on
+        # copies of its p, one per cell or line: each copy's postprocess replaced the infotexts
+        # recorded before, so with the checkbox on just for that click the gallery's Save copies of
+        # every cell or line but the last kept the prompt. So did the X/Y/Z grid's on Forge Neo: its
+        # own infotext, saved with the job's result as p, never reaches postprocess.
+        first_ts, upscale_ts = "20260919150000", "20260919150100"
+        self.start_job(ts=first_ts, start=5000.0)
+        self.make_p(False)
+        self.end_job()
+        self.start_job(ts=upscale_ts, start=5060.0)
+        p, script = type("P", (), {"txt2img_upscale": True})(), self.mr.MetadataRemovalScript()
+        cells = [SECRET + f"\nSteps: 20, Seed: 7, Hires steps: {n}" for n in (5, 10, 15)]
+        for n, info in enumerate(cells):
+            cell = copy.copy(p)
+            script.process(cell, True)
+            self.assertNoSecret(ForgeSave(self.mr)(gradient(), self.out("txt2img-images", f"{n}.png"), cell, info=info))
+            script.postprocess(cell, types.SimpleNamespace(images=[], extra_images=[], infotexts=[info], info=info,
+                                                           comments=""), True)
+        grid = SECRET + "\nSteps: 20, Seed: 7, Script: X/Y/Z plot, X Type: Hires steps, X Values: 5,10,15"
+        result = types.SimpleNamespace(job_timestamp=upscale_ts, comments="")
+        self.assertNoSecret(ForgeSave(self.mr)(gradient(), self.out("txt2img-grids", "xyz_grid-0000.png"), result,
+                                               info=grid))
+        self.end_job()
+        gallery = types.SimpleNamespace(job_timestamp=first_ts, infotexts=[grid] + cells)
+        for n, info in enumerate([grid] + cells):
+            with self.subTest(n=n):
+                self.assertNoSecret(ForgeSave(self.mr)(gradient(), self.out("log", "images", f"{n}.png"), gallery,
+                                                       info=info))
+        # An image the click did not make still follows its own generation (checkbox off).
+        path = ForgeSave(self.mr)(gradient(), self.out("log", "images", "other.png"), gallery, info=SECRET)
+        self.assertIn(SECRET_B, raw(path))
 
     def test_processing_object_marked_off_keeps_metadata(self):
         self.start_job()
@@ -2584,6 +2667,84 @@ class BatchFromDirectory(Base):
             return  # no hard links on this volume
         self.assertNotIn("hard link", self.mr.ib_delete_metadata(other)[1])
         self.assertNotIn("hard link", self.mr.clean_directory(folder, False))
+
+    def bare_copies_are_written(self, stat, file_ids=True):
+        """A JPEG and a WEBP holding nothing but the image, cleaned into the dedicated folder (Batch
+        from Directory, the Image Browser button), twice in copy mode (the source changed in
+        between) and in overwrite mode, inside the stat context: every result is a real image,
+        the one of the current source. Cleaned in place, such a file is left as it is only where
+        the file ids tell it is the same file."""
+        folder = os.path.dirname(self.path("drive", "a.jpg"))
+        a, b, c = os.path.join(folder, "a.jpg"), os.path.join(folder, "b.webp"), self.path("browser", "c.jpg")
+        noise(size=(64, 48)).save(a, quality=85)
+        noise(size=(64, 48), seed=2).save(b, quality=80)
+        noise(size=(40, 30), seed=3).save(c, quality=85)
+        for path in (a, b, c):
+            self.assertTrue(self.mr._bare_jpeg_or_webp(path), path)
+        with stat:
+            self.assertIn("cleaned: 2 — errors: 0", self.mr.clean_directory(folder, False))
+            self.assertIn("Cleaned copy saved", self.mr.ib_delete_metadata(c)[1])
+            self.opts.mr_output_mode = self.mr.MODE_COPY
+            self.assertIn("cleaned: 2 — errors: 0", self.mr.clean_directory(folder, False))
+            noise(size=(32, 24), seed=4).save(a, quality=85)  # another picture, still bare
+            self.assertIn("cleaned: 2 — errors: 0", self.mr.clean_directory(folder, False))
+            self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+            self.assertIn("cleaned: 4 — errors: 0", self.mr.clean_directory(folder, False))
+            self.assertIs(self.mr.strip_file(b, b), not file_ids)  # False: left as it is
+        out = self.mr._extension_dir()
+        for path, size in ((os.path.join(out, "a.jpg"), (64, 48)), (os.path.join(out, "b.webp"), (64, 48)),
+                           (os.path.join(out, "c.jpg"), (40, 30)), (os.path.join(folder, "a_clean.jpg"), (32, 24)),
+                           (os.path.join(folder, "b_clean.webp"), (64, 48)), (a, (32, 24)), (b, (64, 48))):
+            with self.subTest(path):
+                self.assertTrue(os.path.isfile(path) and os.path.getsize(path) > 0, "empty or missing")
+                with Image.open(path) as im:
+                    im.load()
+                    self.assertEqual(im.size, size)
+
+    def test_clean_copies_of_a_bare_jpeg_or_webp_are_written(self):
+        self.bare_copies_are_written(contextlib.nullcontext())
+
+    def test_clean_copies_of_a_bare_jpeg_or_webp_are_written_on_a_drive_without_file_ids(self):
+        # A drive that reports no file ids (st_ino 0) made any two of its files look like one: a
+        # JPEG or WEBP holding nothing but the image was "left as it is" instead of written, so its
+        # copy in the dedicated folder was an empty file under a summary without errors, and in
+        # copy mode an older copy was never brought up to date.
+        self.bare_copies_are_written(no_file_ids(), file_ids=False)
+
+    def test_on_a_drive_without_file_ids_only_an_image_rewritten_in_place_keeps_its_date(self):
+        # There any two files compared as one: a new clean copy got the date (and on Windows the
+        # Hidden flag) of its original, as if it had replaced it.
+        folder = os.path.dirname(self.path("drive", "a.png"))
+        src = os.path.join(folder, "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        old = 978307200  # 2001-01-01
+        os.utime(src, (old, old))
+        with no_file_ids():
+            self.assertIn("cleaned: 1 — errors: 0", self.mr.clean_directory(folder, False))
+            copy_time = os.path.getmtime(os.path.join(self.mr._extension_dir(), "a.png"))
+            self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+            self.assertIn("cleaned: 1 — errors: 0", self.mr.clean_directory(folder, False))
+        self.assertGreater(copy_time, old + 86400)
+        self.assertNoSecret(src)
+        self.assertEqual(int(os.path.getmtime(src)), old)
+
+    def test_a_clean_copy_that_was_not_written_is_an_error(self):
+        # Safety net: a cleaning that writes nothing must never leave its empty temporary file as
+        # the clean copy, nor count a copy that is not there as cleaned.
+        folder = os.path.dirname(self.path("never", "a.png"))
+        src = os.path.join(folder, "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        with mock.patch.object(self.mr, "strip_file", lambda *args, **kwargs: False):
+            self.assertIn("cleaned: 0 — errors: 1", self.mr.clean_directory(folder, False))
+            self.assertIn("Error", self.mr.ib_delete_metadata(src)[1])
+            self.assertIn("Error", self.mr.clean_single(src)[0])
+            self.assertIn("cleaned: 0 — errors: 1", self.mr.clean_batch([src])[0])
+            self.opts.mr_output_mode = self.mr.MODE_COPY
+            self.assertIn("cleaned: 0 — errors: 1", self.mr.clean_directory(folder, False))
+            self.assertIn("Error", self.mr.ib_delete_metadata(src)[1])
+        out = self.mr._extension_dir()
+        self.assertEqual(files_in(out) if os.path.isdir(out) else [], [])
+        self.assertEqual(os.listdir(folder), ["a.png"])
 
     def test_every_failed_file_is_named_with_its_folder(self):
         # A file that fails keeps its prompt (overwrite mode): the console said only "22

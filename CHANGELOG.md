@@ -199,9 +199,11 @@ versioning follows [SemVer](https://semver.org/).
   `.txt` of SD Upscale's *Save to Extras folder* image (Forge Neo) is written again. There
   was none, while the image itself was saved without its parameters, so they were lost.
 - **Automatic cleaning**: the gallery's *Save* copy of an image made by the hires-fix
-  *Upscale* button is clean when the checkbox was on for that click. It followed only the
-  generation that was upscaled, so with the checkbox turned on just for the Upscale the copy
-  kept the prompt.
+  *Upscale* button is clean when the checkbox was on for that click, and so is the copy of
+  every image of a script selected for that click (each cell and the grid of *X/Y/Z plot*, each
+  line of *Prompts from file*; on Forge Neo the grid only when grids are saved automatically,
+  the default). It followed only the generation that was upscaled, so with the checkbox turned
+  on just for the Upscale the copy kept the prompt.
 - The warning for a file **automatic cleaning could not clean** is also shown below the
   image gallery with scripts that build their own result (*Loopback*, *Prompts from file*,
   the img2img *Batch* tab after its first image, the *Prompt matrix* grid): on Forge Neo it
@@ -218,9 +220,9 @@ versioning follows [SemVer](https://semver.org/).
   the cleaned copy. AUTOMATIC1111 hands the image over without its transparency, so that copy
   has an opaque background.
 - **Transparency** of 1-, 2- and 4-bit greyscale PNG files with a colour key (optimized
-  icons) is kept: the key was copied unscaled into the rewritten 8-bit file, so it matched no
-  pixel and the transparent areas became opaque, and on Forge Neo a 1-bit file got a key out
-  of its range.
+  icons), still or animated (APNG), is kept: the key was copied unscaled into the rewritten
+  8-bit file (and used unscaled on the frames of an animation), so it matched no pixel and the
+  transparent areas became opaque, and on Forge Neo a 1-bit file got a key out of its range.
 - A crafted or damaged **PNG whose text chunk claims to be huge** (e.g. 4 GiB in a file of
   about 100 bytes) no longer makes the extension reserve that much memory before failing
   (or fail with an empty error message on a machine short of memory): it is refused as an
@@ -229,7 +231,8 @@ versioning follows [SemVer](https://semver.org/).
   transparent or animated AVIF, HEIC, ICO or TGA image saved as `.jpg`) is rewritten as a
   PNG under the same name when the format of its name would lose its transparency or its
   frames: it became an opaque JPEG with only the first frame. An opaque one still follows
-  its name.
+  its name, also when it is stored with an alpha channel that is fully opaque (e.g. a 32-bit
+  TGA or ICO image).
 - **Batch from Directory** with *Include subfolders*: a link that cannot be listed (e.g. the
   *Application Data* junction of a Windows user profile, which points to `AppData\Roaming`)
   no longer hides the folder it points to. That folder was skipped without a word and its
@@ -256,8 +259,11 @@ versioning follows [SemVer](https://semver.org/).
 - **Overwrite mode** (*Batch from Directory*, the Image Browser button): a **JPEG** or **WEBP**
   that already holds nothing but the image (e.g. cleaned by an earlier run) is left as it is:
   it was encoded again on every run or click, losing a little more detail each time with
-  nothing left to remove. Automatic cleaning now also leaves as it is a CMYK JPEG, a WEBP with
-  transparency and an animated WEBP written without any metadata.
+  nothing left to remove. On a drive that reports no file ids (some network, cloud or virtual
+  drives) it is still encoded again, since it cannot be told from another file there, and a
+  clean copy that ends up empty or missing is always reported as an error. Automatic cleaning
+  now also leaves as it is a CMYK JPEG, a WEBP with transparency and an animated WEBP written
+  without any metadata.
 - **Overwrite mode** through a **file symlink** to a file in a format the extension does not
   write (e.g. an AVIF, HEIC, JXL or TGA file behind a `.png` link): that file is reported as an
   error and left as it is. It was rewritten as a PNG under its own name (an AVIF holding PNG

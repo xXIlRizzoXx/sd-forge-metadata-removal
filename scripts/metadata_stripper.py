@@ -14,7 +14,9 @@ What it adds:
      (gallery previews, API images). Copies made later by the gallery's Save
      and Zip buttons are clean for the last 16 generations made with the
      checkbox on since the web UI started (an image of the hires-fix Upscale
-     button: when it was on for that click or for the generation it upscaled);
+     button: when it was on for that click or for the generation it upscaled, as is
+     every image of a script selected for that click, e.g. X/Y/Z plot: on Forge Neo
+     its grid only when grids are saved automatically, the default);
      the log.csv those buttons write keeps the prompt. The "save_txt" sidecar
      is not written (or kept, if the setting says so); any other .txt file with
      the same name (e.g. a training caption) is never deleted (with the setting
@@ -119,8 +121,9 @@ What is kept:
     4:2:2 photo turned upright by its orientation get every colour sample, 4:4:4, and may
     grow a little); lossy WebP is re-encoded at quality 95 (a JPEG
     or WebP that already holds nothing but the image is not encoded again when it is
-    cleaned in place, by the overwrite mode or by auto-clean, so cleaning it again adds
-    no loss); a GIF animation without transparency whose frames each show at most
+    cleaned in place, by the overwrite mode (not on a drive that reports no file ids, e.g.
+    some network or cloud drives) or by auto-clean, so cleaning it again adds no loss); a
+    GIF animation without transparency whose frames each show at most
     256 colours keeps its exact colours and about its size (the GIF encoder reduces
     the colours of any other GIF again, e.g. one with transparency or one whose update
     frames carry their own palettes, as gifski makes them: it may shift slightly in
@@ -281,13 +284,14 @@ def _tiff_depth_lost(im: Image.Image) -> bool:
         return False
 
 
-def _clean_frames(im: Image.Image, keep_mode: bool = False):
+def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None):
     """Extract ALL frames of an animated image, cleaned of metadata.
 
     Caps the frame count and the total pixels so a malicious animated image
     (a small file can declare thousands of frames) cannot exhaust memory.
     keep_mode (the pages of a multi-page TIFF): each page keeps its own mode and
     size, e.g. 16-bit grayscale, instead of becoming RGBA.
+    grey_key: the colour key of a 1/2/4-bit greyscale APNG, scaled as Pillow holds its pixels.
     """
     n = getattr(im, "n_frames", 1)
     if n > _MAX_FRAMES:
@@ -309,6 +313,8 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False):
             frames.append(_build_clean_static(im))
             durations.append(0)
             continue
+        if grey_key is not None:
+            im.info["transparency"] = grey_key  # after every seek: going back to frame 0 restores the stored key
         frame = im.convert("RGBA")
         clean = Image.new("RGBA", frame.size)
         clean.paste(frame)
@@ -711,15 +717,21 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     not written here see `kind` below). A file rewritten in place keeps its dates. ext: the
     extension dst_path stands for, when it is a temporary name (default: its own).
     Returns False when the file is left as it is: cleaned in place, a JPEG or WebP that holds
-    nothing but the image (as written here) is not encoded again, which would only lose detail.
+    nothing but the image (as written here) is not encoded again, which would only lose detail
+    (except on a drive that reports no file ids, where it cannot be told from another file).
     """
     ext = (ext or os.path.splitext(dst_path)[1]).lower()
     try:  # the same file (in place, or through a link): its dates are given back (_keep_file_dates)
         st = os.stat(src_path)
-        in_place = os.path.samestat(st, os.stat(dst_path))
+        # A drive that reports no file ids (st_ino 0, e.g. some network or cloud drives) makes
+        # any two of its files compare as one: there only the same path counts.
+        in_place = (os.path.samestat(st, os.stat(dst_path)) if st.st_ino else
+                    os.path.normcase(os.path.abspath(src_path)) == os.path.normcase(os.path.abspath(dst_path)))
     except OSError:
         st, in_place = None, False
-    if in_place and _bare_jpeg_or_webp(src_path):
+    # Not encoded again only where file ids tell it is the same file (on a drive without them it
+    # is rewritten as any other).
+    if in_place and st.st_ino and _bare_jpeg_or_webp(src_path):
         return False
     text_free = _png_without_huge_text(src_path)  # None for almost every file
     source = open(src_path, "rb") if text_free is None else io.BytesIO(text_free)
@@ -737,7 +749,10 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
         # named .jpg) follows the name, or becomes a PNG where that format would drop them.
         kind = _FORMAT_EXT.get(src_format)
         if kind is None:
-            see_through = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
+            # Transparent pixels, not only an alpha channel: one that is 255 everywhere (e.g. a
+            # 32-bit TGA or ICO) loses nothing in a JPEG, and as a PNG it would be several times the size.
+            see_through = "transparency" in im.info or (
+                im.mode in ("RGBA", "LA", "PA") and im.getchannel("A").getextrema()[0] < 255)
             animated = getattr(im, "n_frames", 1) > 1
             kind = ".png" if ((see_through and ext in (".jpg", ".jpeg"))
                               or (animated and ext in (".jpg", ".jpeg", ".bmp"))) else ext
@@ -753,7 +768,13 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             loop = im.info.get("loop")  # None: a GIF without a loop block plays once
             # APNG whose still (IDAT) image is not part of the animation: read at frame 0.
             hidden_default = bool(im.info.get("default_image"))
-            frames, durations = _clean_frames(im, keep_mode=kind in (".tiff", ".tif"))
+            # A 1/2/4-bit grey APNG's colour key, scaled as in a still image below (0/255 for
+            # 1 bit too: the frames become RGBA).
+            key = im.info.get("transparency")
+            depth = _png_grey_depth(src_path) if src_format == "PNG" and isinstance(key, int) else 0
+            top = (1 << depth) - 1
+            grey_key = (key & top) * (255 // top) if depth in (1, 2, 4) else None
+            frames, durations = _clean_frames(im, keep_mode=kind in (".tiff", ".tif"), grey_key=grey_key)
         else:
             if src_format == "TIFF" and _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)
@@ -1462,12 +1483,14 @@ class MetadataRemovalScript(scripts.Script):
         own = getattr(p, "_mr_owner", id(p)) == id(p)
 
         # The hires-fix Upscale button: its images go back into the gallery of the generation
-        # they upscale, whose Save copies then carry the infotexts recorded here.
+        # they upscale, whose Save copies then carry the infotexts recorded here. Added to, not
+        # replaced: a script selected for the click (X/Y/Z plot, Prompts from file) runs one
+        # generation per cell or line, each with its own postprocess.
         ts = _current_job()[0]
         if getattr(p, "txt2img_upscale", False) and ts in _MR_JOBS:
             try:
                 texts = list(getattr(processed, "infotexts", None) or []) + [getattr(processed, "info", None)]
-                _MR_UPSCALES[ts] = {t for t in texts if isinstance(t, str)}
+                _MR_UPSCALES.setdefault(ts, set()).update(t for t in texts if isinstance(t, str))
             except Exception:
                 traceback.print_exc()
 
@@ -1625,8 +1648,14 @@ def _on_before_image_saved(params):
     """Runs before the webui writes an image: when auto-clean applies, have the webui write
     no infotext at all. This also covers files the image_saved pass below never sees or
     cannot rewrite: the JPG copy of large images (export_for_4chan), AVIF/JXL outputs."""
-    if not _auto_clean_wanted(params.p, (params.pnginfo or {}).get("parameters")):
+    info = (params.pnginfo or {}).get("parameters")
+    if not _auto_clean_wanted(params.p, info):
         return
+    ts = getattr(params.p, "job_timestamp", None)
+    if isinstance(info, str) and isinstance(ts, str) and ts in _MR_UPSCALES:
+        # An image of an Upscale click saved with its result as p (the X/Y/Z plot grid): its own
+        # infotext reached no postprocess, and its Save copy is recognized by it too.
+        _MR_UPSCALES[ts].add(info)
     params._mr_info = params.pnginfo or {}  # the original infotext
     params.pnginfo = {}
     # A file already at the target must be replaced by this save, or it is left alone: with
@@ -1879,6 +1908,19 @@ def _same_bytes(a: str, b: str) -> bool:
         return False
 
 
+# A clean copy that ends up empty or missing (a cleaning that wrote nothing) is an error, never
+# a file reported as cleaned.
+_NOT_WRITTEN = "the clean copy was not written (empty or missing)"
+
+
+def _has_data(path: str) -> bool:
+    """True if path is a file that holds at least one byte."""
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
 def _clean_into(src: str, out_dir: str, base: str, used):
     """Clean src into out_dir under `base` (a name, or a relative path when the folder
     structure is kept); returns (path, reused).
@@ -1894,7 +1936,9 @@ def _clean_into(src: str, out_dir: str, base: str, used):
     fd, tmp = _mkstemp(folder, (ext or ".png") + ".tmp")  # the clean file, before choosing its name
     os.close(fd)
     try:
-        strip_file(src, tmp, ext)
+        if strip_file(src, tmp, ext) is False or not _has_data(tmp):
+            # Nothing written ("left as it is"): the empty temporary file never becomes the copy.
+            raise OSError(_NOT_WRITTEN)
         return _place_clean(tmp, out_dir, base, used)
     finally:
         if os.path.exists(tmp):
@@ -2154,6 +2198,8 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                     old = _dir_id(dst) if mode == MODE_OVERWRITE else None  # the file before its rewrite
                     shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
                     rewrote = strip_file(src, dst) is not False  # False: left as it is (clean already)
+                    if not _has_data(dst):
+                        raise OSError(_NOT_WRITTEN)
                     used.add(real)
                     if rewrote and not shared_file and old in linked:
                         del linked[old]  # the last name of that old file, cleaned too: none leads to it now
@@ -2569,6 +2615,8 @@ def ib_delete_metadata(img_file_name):
                                          "err")
             shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
             rewrote = strip_file(path, dst) is not False  # False: left as it is (clean already)
+            if not _has_data(dst):
+                raise OSError(_NOT_WRITTEN)
             linked = [os.path.basename(path)] if shared_file and rewrote else []
         _log(f"Image Browser: cleaned {os.path.basename(path)} → {os.path.basename(dst)} (mode: {mode})")
         sidecar = []

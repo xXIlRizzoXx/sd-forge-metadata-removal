@@ -31,7 +31,9 @@ The extension works in **four places**:
      The gallery's **Save** and **Zip** buttons make new copies later: they are saved without
      metadata when the images come from one of the last 16 generations made with the checkbox
      on since the web UI was started (an image made by the hires-fix *Upscale* button is clean
-     when the checkbox was on for that click or for the generation it upscaled). The
+     when the checkbox was on for that click or for the generation it upscaled, and so is every
+     image of a script selected for that click, e.g. *X/Y/Z plot*: on Forge Neo its grid only
+     when grids are saved automatically, the default). The
      `log.csv` file these buttons write next to their copies still holds the prompt: turn
      off its setting in *Settings → Saving images/grids* (on by default) if you share that
      folder.
@@ -194,9 +196,10 @@ Image Browser button and, for automatic cleaning, below the image gallery).
   the encoder cannot write, 4:4:0 or 4:1:1, and a 4:2:2 photo turned upright by its
   orientation get full colour resolution, 4:4:4, so they may grow a little); lossy WEBP is
   re-encoded at quality 95. A JPEG or WEBP that already holds nothing but the image is not
-  re-encoded when it is cleaned in place, so cleaning it again (e.g. the overwrite mode run twice on a folder) adds
-  no loss, and automatic cleaning leaves a JPEG or WEBP the web UI wrote without any metadata
-  (the usual case with the checkbox on) exactly as saved. A GIF
+  re-encoded when it is cleaned in place, so cleaning it again (e.g. the overwrite mode run
+  twice on a folder) adds no loss (except on a drive that reports no file ids, e.g. some
+  network or cloud drives), and automatic cleaning leaves a JPEG or WEBP the web UI wrote
+  without any metadata (the usual case with the checkbox on) exactly as saved. A GIF
   animation without transparency whose frames each show at most 256 colours (e.g. made with
   Pillow, as most Stable Diffusion tools make them) keeps its exact colours and about its
   size. The GIF encoder reduces the colours of any other GIF again: one whose small update
@@ -322,7 +325,8 @@ publication) and includes several protections:
   copy's name that holds metadata of its own, or whose name differs only in letter case, is
   not replaced (see the save modes above).
 - **Safe writing**: each file is written to a temporary file first and then replaced
-  atomically; an empty (0-byte) save is refused so the original is never ruined. If the web
+  atomically; an empty (0-byte) save is refused so the original is never ruined, and a clean
+  copy that ends up empty or missing is reported as an error, never as cleaned. If the web
   UI is closed in the middle of a write, the unfinished temporary file keeps a name that says
   what it is (`.metadata-removal-….tmp`) and is never taken for an image; it can be deleted.
 - **Best-effort auto-clean**: if automatic cleaning fails for a file, a **visible
