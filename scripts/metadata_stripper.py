@@ -26,8 +26,9 @@ What it adds:
      web UI's own ffmpeg (also one written over an older video with the same name, when
      "Append an ascending number to the filename" is off). A file that could not be
      cleaned is reported below the image gallery (and in the console; only there for
-     the X/Y/Z plot's images after the first cell when grids are not saved
-     automatically: their notice reaches the result shown through the grid's save).
+     the X/Y/Z plot's images after the first cell, with the img2img Batch tab also those
+     of the later input images, when grids are not saved automatically: their notice
+     reaches the result shown through the grid's save).
      File and folder names are not changed: they follow the web UI's naming settings,
      so the default image name holds the seed, and the names hold the prompt's words
      too with "Save images to a subdirectory" off (and an empty file name pattern),
@@ -1380,6 +1381,10 @@ _MR_JOB_P = {}
 # count): the X/Y/Z plot shows a copy of its first cell's result, made before the other cells
 # ran, and saves its grid with it, which then gets the notice for the later cells.
 _MR_FAILS = {}
+# The first result such a job's X/Y/Z plot grid was saved with (job timestamp -> weak
+# reference): the img2img Batch tab runs an X/Y/Z plot for every input image and shows the
+# first one's result, to which the later ones add only their images.
+_MR_SHOWN = {}
 
 
 def _current_job():
@@ -1396,6 +1401,7 @@ def _remember_job(enabled: bool, p=None) -> None:
     if enabled:
         if _MR_JOBS.get(ts, (start,))[0] != start:
             _MR_FAILS.pop(ts, None)  # another job, started within the same second (same timestamp)
+            _MR_SHOWN.pop(ts, None)
         _MR_JOBS[ts] = (start, threading.get_ident())
         try:
             _MR_JOB_P[ts] = weakref.ref(p)
@@ -1406,7 +1412,7 @@ def _remember_job(enabled: bool, p=None) -> None:
     elif ts in _MR_JOBS and _MR_JOBS[ts][0] != start:
         # Another job, started within the same second (same timestamp), has auto-clean off.
         del _MR_JOBS[ts]
-    for known in (_MR_UPSCALES, _MR_JOB_P, _MR_FAILS):
+    for known in (_MR_UPSCALES, _MR_JOB_P, _MR_FAILS, _MR_SHOWN):
         for key in [k for k in known if k not in _MR_JOBS]:
             del known[key]
 
@@ -1420,6 +1426,22 @@ def _running_job_p():
     if ts is None or _MR_JOBS.get(ts) != (start, threading.get_ident()) or ts not in _MR_JOB_P:
         return None
     return _MR_JOB_P[ts]()
+
+
+def _xyz_shown(result):
+    """The result the UI shows for the job of an X/Y/Z plot grid saved with result as p: the
+    first one of that job (result itself for a single X/Y/Z plot)."""
+    ts = getattr(result, "job_timestamp", None)
+    if ts not in _MR_JOBS:
+        return result
+    shown = _MR_SHOWN[ts]() if ts in _MR_SHOWN else None
+    if shown is None:
+        try:
+            _MR_SHOWN[ts] = weakref.ref(result)
+        except TypeError:  # an object that cannot be referenced weakly
+            pass
+        shown = result
+    return shown
 
 
 def _auto_clean_wanted(p, info=None) -> bool:
@@ -1654,7 +1676,9 @@ def _auto_clean_failed(p, path: str, why: str) -> None:
         _show_notice(p, _failed_notice())
         try:
             first = getattr(p, "_mr_result", None)  # a result already built (the Prompt matrix grid)
-            if isinstance(getattr(first, "comments", None), str):
+            if failed is None and isinstance(getattr(p, "comments", None), str):
+                first = _xyz_shown(p)  # the X/Y/Z plot grid of a later img2img Batch input image
+            if first is not p and isinstance(getattr(first, "comments", None), str):
                 first.comments += _failed_notice() + "\n"
         except Exception:
             pass
@@ -1704,12 +1728,15 @@ def _on_image_saved(params):
         return
     if getattr(p, "_mr_enabled", None) is None and isinstance(getattr(p, "comments", None), str):
         # The X/Y/Z plot grid, saved with the result it shows: a copy of its first cell's, made
-        # before the other cells ran. Their failures are added to it (once: a sub-grid adds none).
+        # before the other cells ran. Their failures are added to it (once: a sub-grid adds none),
+        # and to the result the img2img Batch tab shows for the later input images' X/Y/Z plots.
         try:
-            total, listed = _MR_FAILS.get(getattr(p, "job_timestamp", None), 0), getattr(p, "_mr_listed", 0)
-            if total > listed:
-                p.comments += _failed_notice(total - listed) + "\n"
-                p._mr_listed = total
+            total, shown = _MR_FAILS.get(getattr(p, "job_timestamp", None), 0), _xyz_shown(p)
+            for result in (p,) if shown is p else (p, shown):
+                listed = getattr(result, "_mr_listed", 0)
+                if total > listed:
+                    result.comments += _failed_notice(total - listed) + "\n"
+                    result._mr_listed = total
         except Exception:
             pass
 

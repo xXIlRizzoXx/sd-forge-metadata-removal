@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import gc
 import gzip
 import html
 import importlib
@@ -285,6 +286,11 @@ class HostP(types.SimpleNamespace):
 
     def comment(self, text):
         self.comments[text] = 1
+
+
+class Result(types.SimpleNamespace):
+    """The part of the hosts' Processed used here. A plain class there, so unlike a
+    SimpleNamespace it can be referenced weakly."""
 
 
 class ForgeSave:
@@ -2127,7 +2133,7 @@ class AutoClean(Base):
         self.saves = getattr(self, "saves", 0) + 1
         with contextlib.redirect_stderr(io.StringIO()):
             ForgeSave(self.mr)(gradient(), self.out("img2img-images", f"{self.saves:05}-123.png"), p)
-        result = types.SimpleNamespace(images=[], comments="".join(f"{c}\n" for c in p.comments))
+        result = Result(images=[], comments="".join(f"{c}\n" for c in p.comments))
         script.postprocess(p, result, True)
         return result
 
@@ -2212,6 +2218,74 @@ class AutoClean(Base):
             self.start_job(ts=f"2026091913{n:04d}", start=2000.0 + n)
             script.process(HostP(), True)
         self.assertNotIn(self.TS, self.mr._MR_FAILS)
+
+    def test_failure_notice_of_xyz_plots_in_the_img2img_batch_tab_reaches_the_result_shown(self):
+        # With X/Y/Z plot selected the img2img Batch tab runs one X/Y/Z plot per input image in a
+        # single job and shows the first input's result; the later results only add their images
+        # to it (process_batch: batch_results.images.extend(proc.images)), their comments are
+        # thrown away. The failures of a later input's cells (its first cell too) and of its grid
+        # reached only that result: nothing appeared below the gallery on Forge Neo.
+        self.real_strip = self.mr.strip_file
+        self.fail_cleaning()
+        self.failing = self.mr.strip_file
+        script = self.mr.MetadataRemovalScript()
+        notice = self.mr._failed_notice
+
+        def batch(start, *inputs, grids=1, bad_grids=()):
+            """inputs: for each input image, whether each X/Y/Z cell fails; bad_grids: the inputs
+            whose grids fail. Returns the result shown and the last input's result."""
+            self.start_job(start=start)
+            outer, shown = HostP(), None  # the Batch tab's p, the same for every input image
+            for n, fails in enumerate(inputs):
+                results = [self.generation(copy.copy(outer), script, fail) for fail in fails]
+                result = copy.copy(results[0])  # draw_xyz_grid: processed_result = copy(processed)
+                result.job_timestamp = self.TS
+                self.mr.strip_file = self.failing if n in bad_grids else self.real_strip
+                with contextlib.redirect_stderr(io.StringIO()):
+                    for g in range(grids):  # the main grid, then the sub-grids, all with p=result
+                        ForgeSave(self.mr)(gradient(), self.out("img2img-grids", f"xyz_grid-{n:04}-{g}.png"), result)
+                shown = result if shown is None else shown  # process_batch: batch_results = proc
+            self.end_job()
+            return shown, result
+
+        def lines(result):
+            return [line for line in result.comments.splitlines() if "could NOT be cleaned" in line]
+
+        shown, later = batch(1000.0, (False, False), (True, True))
+        self.assertEqual(lines(shown), [notice(2)])
+        self.assertEqual(lines(later), [notice(1), notice(1)])  # its own, as when it is shown
+        # Each input adds only what the result shown does not name yet, also with sub-grids.
+        shown, _ = batch(1001.0, (True, False), (False, True), (False, False), (True, True), grids=2)
+        self.assertEqual(lines(shown), [notice(1), notice(1), notice(2)])
+        # A later input's grid that could not be cleaned; the first input's grid is named once.
+        self.assertEqual(lines(batch(1002.0, (False,), (False,), bad_grids=(1,))[0]), [notice()])
+        self.assertEqual(lines(batch(1003.0, (False,), (False,), bad_grids=(0,))[0]), [notice()])
+        # With grid saving off no save gets a result: the console lists the files, as before.
+        self.assertEqual(lines(batch(1004.0, (False,), (True,), grids=0)[0]), [])
+        # Another job started within the same second (the same timestamp) shows its own first result.
+        earlier, _ = batch(1005.0, (False,))
+        shown, _ = batch(1005.5, (False,), (True,))
+        self.assertEqual(lines(shown), [notice(1)])
+        self.assertEqual(lines(earlier), [])
+        # The first result is forgotten with its job, as the other records of the last _MR_JOBS_MAX jobs,
+        # and never kept alive in the meantime (it holds the grid and every image shown).
+        remembered = self.mr._MR_SHOWN[self.TS]
+        self.assertIs(remembered(), shown)
+        del shown
+        gc.collect()  # on AUTOMATIC1111 the frames of the saves can wait for the next collection
+        self.assertIsNone(remembered())
+        for n in range(self.mr._MR_JOBS_MAX):
+            self.start_job(ts=f"2026091913{n:04d}", start=2000.0 + n)
+            script.process(HostP(), True)
+        self.assertNotIn(self.TS, self.mr._MR_SHOWN)
+        # A result that cannot be referenced weakly still gets its own notice, and only once.
+        self.start_job(start=3000.0)
+        results = [self.generation(copy.copy(HostP()), script, fail) for fail in (False, True)]
+        plain = types.SimpleNamespace(**vars(results[0]), job_timestamp=self.TS)
+        self.mr.strip_file = self.failing
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("img2img-grids", "xyz_grid-0099-0.png"), plain)
+        self.assertEqual(lines(plain), [notice(1), notice()])
 
     def test_failure_of_a_save_without_the_jobs_p_is_reported_with_the_job(self):
         self.fail_cleaning()
@@ -4553,7 +4627,11 @@ class PublicTexts(Base):
         # The warning for the X/Y/Z plot's images after the first cell reaches the gallery through
         # its grid save (AutoClean.test_failure_notice_of_xyz_plot_cells_after_the_first_is_shown):
         # the docs said it was only ever listed in the console, as it still is with grid saving off.
+        # With the img2img Batch tab that goes for every image of the later input images too
+        # (AutoClean.test_failure_notice_of_xyz_plots_in_the_img2img_batch_tab_reaches_the_result_shown):
+        # the docs named only the images after the first cell.
         grid_saving = re.compile(r"grids? (?:are not|is) saved|save (?:all|every) generated image grid", re.I)
+        batch_tab = re.compile(r"Batch\W+tab\W.*later input images", re.I)
         texts = (("README.md", repo_text("README.md")),
                  ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
                  ("module docstring", self.mr.__doc__))
@@ -4563,6 +4641,7 @@ class PublicTexts(Base):
             self.assertTrue(blocks, name)
             for block in blocks:
                 self.assertTrue(grid_saving.search(block), f"{name}: {block[:120]}")
+                self.assertTrue(batch_tab.search(block), f"{name}: {block[:120]}")
 
     def test_tab_placement_names_the_one_time_setting(self):
         # The installation steps and the feature list said the tab appears between Extras and

@@ -336,10 +336,11 @@ publication) and includes several protections:
   it (e.g. the final image of the *SD upscale* script, also with *Save to Extras
   folder instead*, PiD results, the *X/Y/Z plot* and *Prompt matrix* grids) and scripts that
   run several generations (*Loopback*, *Prompts from file*, the img2img *Batch* tab). The
-  warning for the *X/Y/Z plot*'s images after the first cell reaches the gallery when its grid
-  is saved: with *Always save all generated image grids* off (Forge Neo: *Automatically save
-  every generated image grid*) they are listed only in the console (AUTOMATIC1111 also shows
-  the pop-up); if the generation stops with an error, only the console lists them.
+  warning for the *X/Y/Z plot*'s images after the first cell (with the img2img *Batch* tab,
+  also those of the later input images) reaches the gallery when its grid is saved: with
+  *Always save all generated image grids* off (Forge Neo: *Automatically save every generated
+  image grid*) they are listed only in the console (AUTOMATIC1111 also shows the pop-up); if
+  the generation stops with an error, only the console lists them.
 - **Console log**: works on any console encoding (e.g. the web UI output redirected to a
   file on Windows): the log never makes a cleaning fail.
 

@@ -208,9 +208,10 @@ versioning follows [SemVer](https://semver.org/).
   image gallery with scripts that build their own result (*Loopback*, *Prompts from file*,
   the img2img *Batch* tab after its first image, the *Prompt matrix* grid, the *X/Y/Z plot*'s
   images after the first cell): on Forge Neo it was lost and only the console listed the
-  files. The *X/Y/Z plot*'s warning comes with its grid save: with *Always save all generated
-  image grids* (Forge Neo: *Automatically save every generated image grid*, on by default)
-  turned off, its images after the first cell are still listed only in the console
+  files. The *X/Y/Z plot*'s warning comes with its grid save (with the img2img *Batch* tab,
+  also for the later input images): with *Always save all generated image grids* (Forge Neo:
+  *Automatically save every generated image grid*, on by default) turned off, its images after
+  the first cell, and those of the later input images, are still listed only in the console
   (AUTOMATIC1111 also shows the pop-up).
 - The same warning is shown for SD Upscale's *Save to Extras folder instead* image and for
   PiD results (Forge Neo): only the console listed them.
