@@ -1154,6 +1154,30 @@ class CoreCleaning(Base):
                     if out_fmt == "PNG":
                         self.assertTrue(pages(dst, "RGBA") == expected, f"{dst}: pixels, frames or transparency changed")
 
+    def test_mislabeled_image_whose_transparency_is_only_in_its_info_becomes_a_png(self):
+        # The same rule for an image whose mode has no alpha channel: an XPM icon with a "None"
+        # (transparent) colour opens as a palette image that marks its transparency only in
+        # info["transparency"]. Named .jpg, it must become a PNG too, not an opaque JPEG.
+        src = self.path("in", "icon.jpg")
+        with open(src, "wb") as fh:
+            fh.write(b'/* XPM */\n/* ' + SECRET_B + b' */\nstatic char *icon[] = {\n"4 2 3 1",\n"  c None",\n'
+                     b'". c #C80A0A",\n"# c #0A0AC8",\n"  ..",\n"##.."\n};\n')
+        try:
+            expected = pages(src, "RGBA")
+        except ValueError:  # Pillow 12 (Forge Neo) cannot decode an XPM whose pixels use "None"
+            self.skipTest("this image library cannot read an XPM icon with a transparent colour")
+        with Image.open(src) as im:
+            self.assertEqual((im.format, im.mode), ("XPM", "P"))
+            self.assertIn("transparency", im.info)
+        self.assertEqual(Image.frombytes(*expected[0]).getchannel("A").getextrema(), (0, 255))
+        for dst in (self.path("out", "icon.jpg"), src):  # a copy, then in place (overwrite mode)
+            with self.subTest(dst):
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                with Image.open(dst) as out:
+                    self.assertEqual(out.format, "PNG")
+                self.assertTrue(pages(dst, "RGBA") == expected, f"{dst}: pixels or transparency changed")
+
     def test_in_place_rewrite_keeps_no_temp_files(self):
         src = self.path("in", "a.png")
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
@@ -1624,7 +1648,7 @@ class AutoClean(Base):
                 image.save(path, **kwargs, **extra)
                 self.assertEqual(bare(path), not extra, path)
         # Anything else is not bare: an unknown chunk (also inside a frame), data after the image,
-        # an Adobe segment longer than its fixed 12 bytes.
+        # an ANIM chunk or an Adobe segment longer than its fixed 6 or 12 bytes.
         extra = b"PRMT" + struct.pack("<I", len(SECRET_B)) + SECRET_B + b"\0" * (len(SECRET_B) & 1)
 
         def riff(chunks):
@@ -1634,10 +1658,13 @@ class AutoClean(Base):
         frame = anim.index(b"ANMF")
         size = struct.unpack("<I", anim[frame + 4:frame + 8])[0]
         adobe = cmyk.index(b"\xff\xee")
+        head = anim.index(b"ANIM")
         variants = {"chunk.webp": riff(alpha[12:] + extra), "tail.webp": alpha + SECRET_B,
                     "flag.webp": anim[:20] + bytes([anim[20] | 0x08]) + anim[21:],  # says it has EXIF
                     "frame.webp": riff(anim[12:frame + 4] + struct.pack("<I", size + len(extra))
                                        + anim[frame + 8:frame + 8 + size] + extra + anim[frame + 8 + size:]),
+                    "anim-grown.webp": riff(anim[12:head + 4] + struct.pack("<I", 6 + len(extra))
+                                            + anim[head + 8:head + 14] + extra + anim[head + 14:]),  # still plays
                     "adobe.jpg": (cmyk[:adobe + 2] + struct.pack(">H", 14 + len(SECRET_B)) + cmyk[adobe + 4:adobe + 16]
                                   + SECRET_B + cmyk[adobe + 16:])}
         for name, data in variants.items():
@@ -1645,6 +1672,7 @@ class AutoClean(Base):
             with open(path, "wb") as fh:
                 fh.write(data)
             self.assertFalse(bare(path), name)
+        self.assertEqual(len(pages(self.path("bare", "anim-grown.webp"))), 2)  # the players skip the extra bytes
         # A progressive JPEG (several scans, tables between them), as strip_file writes one from a
         # progressive source; a comment or an APP segment between two scans is not bare.
         prog = self.path("bare", "prog.jpg")
@@ -1788,20 +1816,24 @@ class AutoClean(Base):
 
     def test_caption_txt_survives_when_another_hook_adds_metadata(self):
         # Another extension's hook (after ours) adds a key that is not the infotext: the host
-        # writes no .txt, but pnginfo is not empty. image1.txt is a caption and must be kept.
+        # writes no .txt, but pnginfo is not empty. image1.txt is a caption and must be kept,
+        # also one that begins with the value that hook left (only a whole-file comparison
+        # tells it from the .txt the host would write), with one character more at least.
         self.opts.save_txt = True
         forge_stubs.REGISTERED.setdefault("on_before_image_saved", []).append(
             lambda params: params.pnginfo.__setitem__("extras", "upscaler: 4x"))
+        captions = ("a hand-written caption", "upscaler: 4x\na hand-written caption", "upscaler: 4x\nx")
         for host in ("forge", "a1111"):
-            caption = self.out(f"dataset-{host}", "image1.txt")
-            self.write_text(caption, "a hand-written caption")
-            p, script = self.make_p(True)
-            path = self.out(f"dataset-{host}", "image1.png")
-            ForgeSave(self.mr, host)(gradient(), path, p)
-            self.done(p, script)
-            self.assertNoSecret(path)
-            self.assertTrue(os.path.isfile(caption), f"the caption was deleted ({host})")
-            self.assertEqual(self.read_text(caption), "a hand-written caption", host)
+            for n, text in enumerate(captions):
+                caption = self.out(f"dataset-{host}-{n}", "image1.txt")
+                self.write_text(caption, text)
+                p, script = self.make_p(True)
+                path = self.out(f"dataset-{host}-{n}", "image1.png")
+                ForgeSave(self.mr, host)(gradient(), path, p)
+                self.done(p, script)
+                self.assertNoSecret(path)
+                self.assertTrue(os.path.isfile(caption), f"the caption was deleted ({host}: {text!r})")
+                self.assertEqual(self.read_text(caption), text, host)
 
     def test_caption_txt_is_replaced_as_the_web_ui_does_when_the_setting_is_off(self):
         # Setting off: the .txt is written as the web UI's save_txt writes it, so a caption with
@@ -2469,7 +2501,11 @@ class BatchFromDirectory(Base):
         edited = Image.Exif()
         edited[0x0131] = "an image editor"  # Software
         noise(seed=2).save(os.path.join(folder, "dsc_clean.jpg"), quality=90, exif=edited.tobytes())
-        mine = {"dsc_clean.jpg"}
+        # The same for a WebP, whose EXIF Pillow lists only among the image's info (for a JPEG
+        # also among its segments).
+        noise(seed=1).save(os.path.join(folder, "shot.webp"), exif=exif_bytes())
+        noise(seed=2).save(os.path.join(folder, "shot_clean.webp"), exif=edited.tobytes())
+        mine = {"dsc_clean.jpg", "shot_clean.webp"}
         if os.path.exists(os.path.join(folder, "PHOTO.PNG")):  # a volume that ignores the letter case
             noise(seed=3).save(os.path.join(folder, "photo_CLEAN.png"))
             mine.add("photo_CLEAN.png")
@@ -2486,11 +2522,11 @@ class BatchFromDirectory(Base):
             self.assertLessEqual(mine, set(os.listdir(folder)))  # also the letter case of their names
             listing = listing or sorted(os.listdir(folder))
             self.assertEqual(sorted(os.listdir(folder)), listing)
-        for name in ("photo.png", "dsc.jpg"):
+        for name in ("photo.png", "dsc.jpg", "shot.webp"):
             box, status = self.mr.ib_delete_metadata(os.path.join(folder, name))
-            if name == "dsc.jpg" or "photo_CLEAN.png" in mine:
+            if name != "photo.png" or "photo_CLEAN.png" in mine:
                 self.assertIn("#dc2626", status)
-                self.assertIn(name.replace(".", "_clean.", 1) if name == "dsc.jpg" else "photo_CLEAN.png", status)
+                self.assertIn(name.replace(".", "_clean.", 1) if name != "photo.png" else "photo_CLEAN.png", status)
         self.assertTrue({name: raw(os.path.join(folder, name)) for name in mine} == before)
         self.assertEqual(sorted(os.listdir(folder)), listing)
         # A copy made here (no metadata of its own, the exact name) is still replaced by the new one.
@@ -2512,12 +2548,22 @@ class BatchFromDirectory(Base):
         for n in (1, 2):
             noise(seed=n + 1).save(os.path.join(folder, f"x{n}_clean.png"))
         noise(seed=4).save(os.path.join(folder, "d_clean.png"), pnginfo=png_info(parameters=SECRET))
-        late = os.path.join(folder, "t_clean.png")  # its text stored after the pixels
-        noise(seed=5).save(late)
-        data = raw(late)
-        with open(late, "wb") as fh:
-            fh.write(data[:-12] + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B) + data[-12:])
-        orphans = {"x1_clean.png", "x2_clean.png", "d_clean.png", "t_clean.png"}
+        # Their text or EXIF stored after the pixels (Pillow lists neither when it opens the file).
+        for name, chunk in (("t_clean.png", png_chunk(b"tEXt", b"parameters\x00" + SECRET_B)),
+                            ("e_clean.png", png_chunk(b"eXIf", exif_bytes()[6:]))):  # no "Exif\0\0"
+            late = os.path.join(folder, name)
+            noise(seed=5).save(late)
+            data = raw(late)
+            with open(late, "wb") as fh:
+                fh.write(data[:-12] + chunk + data[-12:])
+        # The other formats, each with the metadata of its own kind, and clean ones.
+        noise(seed=6).save(os.path.join(folder, "w_clean.webp"), exif=exif_bytes())
+        noise(seed=7).save(os.path.join(folder, "g_clean.gif"), comment=SECRET_B)
+        noise(seed=8).save(os.path.join(folder, "k_clean.tif"), tiffinfo={270: SECRET})
+        for ext in ("webp", "gif", "tif"):
+            noise(seed=9).save(os.path.join(folder, f"c_clean.{ext}"))
+        orphans = {"x1_clean.png", "x2_clean.png", "d_clean.png", "t_clean.png", "e_clean.png",
+                   "w_clean.webp", "g_clean.gif", "k_clean.tif", "c_clean.webp", "c_clean.gif", "c_clean.tif"}
         decoded, real_load = [], ImageFile.ImageFile.load
 
         def load(im, *args, **kwargs):
@@ -2531,9 +2577,10 @@ class BatchFromDirectory(Base):
         self.assertEqual(orphans & set(decoded), set())
         self.assertEqual(orphans & {os.path.basename(c.args[0]) for c in pixels.call_args_list}, set())
         self.assertIn("cleaned: 1 — errors: 0", report)
-        for name in ("d_clean.png", "t_clean.png"):  # still holding metadata: named
-            self.assertIn(f"<code>{name}</code>", report)
-        for name in ("x1_clean.png", "x2_clean.png"):
+        for name in ("d_clean.png", "t_clean.png", "e_clean.png", "w_clean.webp", "g_clean.gif", "k_clean.tif"):
+            with self.subTest(name):  # still holding metadata: named
+                self.assertIn(f"<code>{name}</code>", report)
+        for name in ("x1_clean.png", "x2_clean.png", "c_clean.webp", "c_clean.gif", "c_clean.tif"):
             self.assertNotIn(f"<code>{name}</code>", report)
         self.assertNoSecret(os.path.join(folder, "new_clean.png"))
 
@@ -4734,21 +4781,22 @@ class PublicTexts(Base):
         # The docs said a .txt with the image's name, such as a training caption, "is never
         # touched": with the sidecar setting off the .txt is written as the web UI writes it,
         # replacing a caption with that name (see
-        # test_caption_txt_is_replaced_as_the_web_ui_does_when_the_setting_is_off).
+        # test_caption_txt_is_replaced_as_the_web_ui_does_when_the_setting_is_off). Every
+        # paragraph or list item on such a caption says so, not only those that say "never" (the
+        # CHANGELOG says "no longer deleted"), in every version of the CHANGELOG.
         texts = (("README.md", repo_text("README.md")),
-                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("CHANGELOG.md", repo_text("CHANGELOG.md")),
                  ("module docstring", self.mr.__doc__),
                  ("_sidecar_txt docstring", self.mr._sidecar_txt.__doc__))
-        found = 0
+        found = []
         for name, text in texts:
             for block in text_blocks(text):
                 block = " ".join(block.split())
-                if "caption" in block and ".txt" in block:
-                    found += 1
+                if re.search(r"caption", block, re.I) and ".txt" in block:
+                    found.append(name)
                     self.assertNotIn("never touched", block, f"{name}: {block[:100]}")
-                    if "never" in block:
-                        self.assertIn("replac", block, f"{name}: {block[:100]}")
-        self.assertGreaterEqual(found, 3)
+                    self.assertRegex(block, re.compile(r"replac", re.I), f"{name}: {block[:100]}")
+        self.assertEqual(sorted(set(found)), sorted(name for name, _ in texts))
 
     def test_gif_docs_name_the_256_colour_limit(self):
         # The docs said every animated GIF without transparency keeps its exact colours and its
@@ -4813,6 +4861,30 @@ class PublicTexts(Base):
                 self.assertRegex(block, re.compile(r"pixel|stealth", re.I), f"{name}: {block[:100]}")
         self.assertGreaterEqual(found, 6)
 
+    def test_docs_keep_the_pixel_exception_of_the_png_info_check(self):
+        # Two parts of that correction could be deleted with the test above still passing (it
+        # reads whole paragraphs, of the CHANGELOG's coming version only): the exception in the
+        # README's Verification step ("no parameter should appear"; its next sentence names a
+        # prompt in the pixels only as reported by the automatic check) and the CHANGELOG's note
+        # on the correction, in whichever version it is.
+        start = len(forge_stubs.COMPONENTS)
+        self.mr.MetadataRemovalScript().ui(False)
+        self.mr.on_ui_tabs()
+        texts = [("UI text", " ".join(a.split())) for c in forge_stubs.COMPONENTS[start:] for a in c.args
+                 if isinstance(a, str)]
+        for name, text in (("README.md", repo_text("README.md")), ("CHANGELOG.md", repo_text("CHANGELOG.md")),
+                           ("module docstring", self.mr.__doc__)):
+            texts += [(name, " ".join(b.split())) for b in text_blocks(text)]
+        pixels = re.compile(r"pixel|stealth", re.I)
+        should = [(name, s) for name, block in texts for s in re.split(r"(?<=[.!?])\s+(?=[A-Z*_`«(])", block)
+                  if re.search(r"should (?:appear|show)", s, re.I)]
+        self.assertTrue(should)
+        for name, sentence in should:  # qualified in the same sentence
+            self.assertRegex(sentence, pixels, f"{name}: {sentence[:100]}")
+        self.assertTrue(any(name == "CHANGELOG.md" and re.search(r"PNG Info", b, re.I) and pixels.search(b)
+                            and re.search(r"still shows?\b", b, re.I) for name, b in texts),
+                        "CHANGELOG.md: no note on the PNG Info promise and a prompt in the pixels")
+
     def test_docs_say_only_avif_and_jxl_are_saved_with_the_prompt(self):
         # The CHANGELOG listed HEIF among the formats Forge Neo saves with the prompt inside: its
         # save_image_with_geninfo writes the infotext into AVIF and JXL only (as EXIF), a HEIF
@@ -4873,6 +4945,28 @@ class PublicTexts(Base):
                     found += 1
                     self.assertTrue("8-bit" in block and "AUTOMATIC1111" in block, f"{name}: {block[:100]}")
         self.assertGreaterEqual(found, 5)
+
+    def test_docs_keep_what_the_png_info_copy_loses_on_automatic1111(self):
+        # Two parts of that correction could be deleted with the test above still passing: the
+        # exception to the README's promise to keep the transparency (alpha) channel, in its own
+        # item or above the items of "What is kept", and the CHANGELOG's note that on AUTOMATIC1111
+        # the copy has no transparency and is named cleaned.png, in whichever version it is.
+        def has(text, *patterns):
+            return all(re.search(p, text, re.I) for p in patterns)
+
+        notes = [" ".join(b.split()) for b in text_blocks(repo_text("CHANGELOG.md"))]
+        notes = [b for b in notes if has(b, r"PNG Info", r"first frame")]
+        self.assertTrue(any(has(b, r"AUTOMATIC1111[^.]*transparen", r"AUTOMATIC1111[^.]*cleaned\.png") for b in notes),
+                        f"CHANGELOG.md: {notes}")
+        readme = repo_text("README.md")
+        kept = readme[readme.index("## What is kept"):]
+        kept = kept[:kept.index("\n## ")]
+        lead = " ".join(kept.split("\n- ", 1)[0].split())
+        alpha = [" ".join(b.split()) for b in text_blocks(kept) if has(b, r"\balpha\b")]
+        self.assertTrue(alpha)
+        for block in alpha:
+            self.assertTrue(has(block, r"PNG Info[^.]*AUTOMATIC1111") or has(lead, r"PNG Info[^.]*AUTOMATIC1111"),
+                            f"README.md: {block[:100]}")
 
     def test_reuse_docs_say_the_identical_copy_is_kept_at_the_same_place(self):
         # The README said that cleaning the same image again with Batch from Directory, the Image
