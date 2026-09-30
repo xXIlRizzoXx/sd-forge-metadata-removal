@@ -4868,7 +4868,7 @@ class PublicTexts(Base):
         # prompt in the pixels only as reported by the automatic check) and the CHANGELOG's note
         # on the correction, in whichever version it is. Only a sentence on what PNG Info shows
         # of an image is checked: a "should appear" on another subject (a progress bar, where
-        # the tab lands among the others) needs no exception.
+        # the tab lands among the others, even named "Metadata Removal") needs no exception.
         start = len(forge_stubs.COMPONENTS)
         self.mr.MetadataRemovalScript().ui(False)
         self.mr.on_ui_tabs()
@@ -4879,9 +4879,18 @@ class PublicTexts(Base):
             texts += [(name, " ".join(b.split())) for b in text_blocks(text)]
         pixels = re.compile(r"pixel|stealth", re.I)
         shown = re.compile(r"parameter|prompt|data|infotext|nothing|empty", re.I)
+        names = re.compile(r"Metadata[\s_-]Removal|(?:Remove|Delete) metadata", re.I)  # the extension's own names
+
+        def on_what_it_shows(s):  # without its names, whose "data" is not what PNG Info shows
+            return (re.search(r"should (?:appear|show)", s, re.I) and re.search(r"PNG Info", s, re.I)
+                    and shown.search(names.sub("", s)))
+
+        for s in ("Once Metadata Removal is in UI Tab Order, its tab should show between Extras and PNG Info.",
+                  "The download box should show below the Remove metadata button of the PNG Info tab."):
+            self.assertFalse(on_what_it_shows(s), s)  # correct, on the tab order and on a button
+        self.assertTrue(on_what_it_shows("After Metadata Removal, the PNG Info tab should show no metadata."))
         should = [(name, s) for name, block in texts for s in re.split(r"(?<=[.!?])\s+(?=[A-Z*_`«(])", block)
-                  if re.search(r"should (?:appear|show)", s, re.I) and re.search(r"PNG Info", s, re.I)
-                  and shown.search(s)]
+                  if on_what_it_shows(s)]
         self.assertTrue(should)
         for name, sentence in should:  # qualified in the same sentence
             self.assertRegex(sentence, pixels, f"{name}: {sentence[:100]}")
