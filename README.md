@@ -184,6 +184,10 @@ Image Browser button and, for automatic cleaning, below the image gallery).
 
 ## What is kept
 
+The **PNG Info** button is the exception to this whole list: it makes a simplified copy, an
+8-bit PNG of the first frame only, on AUTOMATIC1111 also without transparency, and a 16-bit
+image loses its bit depth (see point 4). Everything below holds for the other tools.
+
 - The **transparency (alpha) channel**, when present, also when a PNG stores it as a
   colour key (common for optimized logos) or a 32-bit BMP has one (not in the PNG Info
   button's copy on AUTOMATIC1111, see point 4).
@@ -201,10 +205,12 @@ Image Browser button and, for automatic cleaning, below the image gallery).
   network or cloud drives), and automatic cleaning leaves a JPEG or WEBP the web UI wrote
   without any metadata (the usual case with the checkbox on) exactly as saved. A GIF
   animation without transparency whose frames each show at most 256 colours (e.g. made with
-  Pillow, as most Stable Diffusion tools make them) keeps its exact colours and about its
-  size. The GIF encoder reduces the colours of any other GIF again: one whose small update
-  frames each carry their own palette (e.g. made with gifski), or one with transparency, may
-  shift slightly in colour and grow, up to several times its size.
+  Pillow, as most Stable Diffusion tools make them) keeps its exact colours; the GIF encoder
+  reduces the colours of any other GIF again (one whose small update frames each carry their
+  own palette, e.g. made with gifski, or one with transparency), so it may shift slightly in
+  colour. Any animated GIF may also grow, many times over (more than ten times): above all
+  one with transparency, and on AUTOMATIC1111 also one without transparency that stores only
+  the pixels that change between frames (e.g. made with a recent Pillow).
 - The **orientation** of photos (e.g. from a phone): the EXIF orientation is removed with
   the rest of the metadata, so it is applied to the pixels and the image stays upright. The
   exception is a 16-bit colour PNG, which is kept bit for bit: its orientation tag is removed

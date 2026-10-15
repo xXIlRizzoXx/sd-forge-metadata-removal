@@ -4800,10 +4800,13 @@ class PublicTexts(Base):
 
     def test_gif_docs_name_the_256_colour_limit(self):
         # The docs said every animated GIF without transparency keeps its exact colours and its
-        # size: only one whose frames each show at most 256 colours does (see
+        # size: only one whose frames each show at most 256 colours keeps its colours (see
         # test_gif_animation_keeps_its_colours_and_size). The GIF encoder reduces a frame with
         # more (small update frames with their own palettes, e.g. from gifski) to 256 colours
-        # again, and a GIF with transparency can grow several times.
+        # again. No GIF is sure to keep its size: the encoder stores the whole changed area of
+        # each frame, so a GIF with transparency grows more than ten times on both web UIs, and
+        # on AUTOMATIC1111 (its older Pillow) also an optimized one without transparency. The
+        # docs gave limits that were too low ("about its size", "up to several times").
         keeps = re.compile(r"GIF.*keeps? (its|their) (exact )?colours", re.I)
         texts = (("README.md", repo_text("README.md")),
                  ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
@@ -4816,6 +4819,10 @@ class PublicTexts(Base):
                     found += 1
                     self.assertTrue("256 colours" in block and re.search(r"may [^.]*grow", block),
                                     f"{name}: {block[:100]}")
+                    self.assertNotRegex(block, r"colours and about (its|their) size", name)
+                    self.assertNotIn("several times", block, name)
+                    self.assertIn("more than ten times", block, name)
+                    self.assertIn("AUTOMATIC1111", block, name)
         self.assertEqual(found, 3)
 
     def test_size_limit_docs_name_the_image_library_limit(self):
@@ -4981,6 +4988,24 @@ class PublicTexts(Base):
             self.assertTrue(has(block, r"PNG Info[^.]*AUTOMATIC1111") or has(lead, r"PNG Info[^.]*AUTOMATIC1111"),
                             f"README.md: {block[:100]}")
 
+    def test_what_is_kept_opens_with_the_png_info_copy_exception(self):
+        # "What is kept" promised 16-bit PNG pixels kept losslessly, the alpha channel, the
+        # orientation and the real format with no word on the PNG Info button, whose copy loses
+        # them (see test_pnginfo_button_docs_name_what_its_copy_loses), and exceptions added item
+        # by item always left one out. One sentence above the items, in the README and in the
+        # module docstring, names the simplified copy once for all of them.
+        readme = repo_text("README.md")
+        kept = readme[readme.index("## What is kept"):]
+        kept = kept[:kept.index("\n## ")]
+        doc = self.mr.__doc__
+        item = doc[doc.index("What is kept"):]
+        for name, lead in (("README.md", kept.split("\n- ", 1)[0]),
+                           ("module docstring", item.split("\n  - ", 1)[0])):
+            lead = " ".join(lead.split())
+            for word in ("PNG Info", "8-bit", "first frame", "AUTOMATIC1111", "transparen", "16-bit"):
+                self.assertIn(word, lead, name)
+            self.assertRegex(lead, r"see (point )?4\b", name)
+
     def test_reuse_docs_say_the_identical_copy_is_kept_at_the_same_place(self):
         # The README said that cleaning the same image again with Batch from Directory, the Image
         # Browser button, Single Image or Batch Process adds no duplicate. An identical copy is
@@ -5111,6 +5136,28 @@ class PublicTexts(Base):
                     if name in ("CHANGELOG.md (unreleased)", "strip_file docstring"):  # the ones giving a reason
                         self.assertIn("trusted", block, f"{name}: {block[:100]}")
         self.assertEqual(found, [n for n, _ in texts])
+
+    def test_changelog_describes_each_change_once_against_the_release(self):
+        # The coming release notes are read against the published 1.0.0. They gave some changes
+        # twice (the checkbox text, the hard-link report, the video's temporary file, the failure
+        # notice) and told as the "before" states that existed only between unpublished commits
+        # (a checkbox text naming only the log.csv, a video temporary file ending in .mp4, while
+        # 1.0.0 had neither). Each change is now one bullet under Fixed, Changed or Added.
+        notes = unreleased(repo_text("CHANGELOG.md"))
+        self.assertEqual(re.findall(r"(?m)^### (\w+)", notes), ["Fixed", "Changed", "Added"])
+        blocks = [" ".join(b.split()) for b in text_blocks(notes)]
+        for topic in ("log.csv", "hard links", "ffmpeg", ".mp4.tmp", "hires-fix",
+                      "automatic cleaning could not clean"):
+            self.assertEqual(len([b for b in blocks if topic in b]), 1, topic)
+        text = " ".join(blocks)
+        for phrase in ("named only their `log.csv`", "and the console none", "ended in `.mp4`",
+                       "decoded twice", "advice to rename", "There was none",
+                       "as before the check for large compressed text",
+                       "followed only the generation that was upscaled", "an AVIF holding PNG data",
+                       "written 4:2:2 again", "every video but the last", "copied unscaled",
+                       "would refuse to start the web UI", "only the console listed them",
+                       "and named only the cut to 200 bytes"):
+            self.assertNotIn(phrase, text)
 
 
 if __name__ == "__main__":

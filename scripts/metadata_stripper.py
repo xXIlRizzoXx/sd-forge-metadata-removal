@@ -113,7 +113,9 @@ the pixels, see below):
   pixel values). The rewrite keeps the pixels exactly, so such a file is reported as
   still holding metadata.
 
-What is kept:
+What is kept (the PNG Info button makes a simplified copy instead, see 4: an 8-bit PNG of
+the first frame only, on AUTOMATIC1111 also without transparency, and a 16-bit image loses
+its depth):
   - The alpha (transparency) channel, when present, also as a PNG colour key or
     in a 32-bit BMP.
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
@@ -127,10 +129,12 @@ What is kept:
     cleaned in place, by the overwrite mode (not on a drive that reports no file ids, e.g.
     some network or cloud drives) or by auto-clean, so cleaning it again adds no loss); a
     GIF animation without transparency whose frames each show at most
-    256 colours keeps its exact colours and about its size (the GIF encoder reduces
+    256 colours keeps its exact colours (the GIF encoder reduces
     the colours of any other GIF again, e.g. one with transparency or one whose update
     frames carry their own palettes, as gifski makes them: it may shift slightly in
-    colour and grow).
+    colour); any animated GIF may also grow, many times over (more than ten times),
+    above all one with transparency and, on AUTOMATIC1111, also one without that stores
+    only the pixels that change between frames.
   - The orientation of photos: the EXIF Orientation is removed with the rest, so
     it is applied to the pixels (not in a 16-bit colour PNG, kept bit for bit: it
     displays as it is stored).
