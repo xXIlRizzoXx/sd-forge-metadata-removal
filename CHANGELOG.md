@@ -11,12 +11,15 @@ versioning follows [SemVer](https://semver.org/).
 - **Automatic cleaning** now also covers the **X/Y/Z plot grid**, PiD results and SD
   Upscale's *Save to Extras folder* image of a generation with the checkbox on (they kept
   the full prompt), and the images of such a generation saved later with the gallery's
-  *Save* button while the web UI keeps running (for the last 16 such generations). The *Save*
-  copy of an image made by the hires-fix *Upscale* button is clean when the checkbox was on
-  for that click or for the generation it upscaled, and so is the copy of every image of a
-  script selected for that click (each cell and the grid of *X/Y/Z plot*, each line of
-  *Prompts from file*; on Forge Neo the grid only when grids are saved automatically, the
-  default).
+  *Save* or *Zip* button while the web UI keeps running (for the last 16 such generations
+  since the web UI was started). The text below the checkbox, the README and the description
+  at the top of the source file now say so (the 1.0.0 note said every generated image is
+  saved without metadata), and that the `log.csv` these buttons write still holds the prompt.
+  The *Save* copy of an image made by the hires-fix *Upscale* button is clean when the
+  checkbox was on for that click or for the generation it upscaled, and so is the copy of
+  every image of a script selected for that click (each cell and the grid of *X/Y/Z plot*,
+  each line of *Prompts from file*; on Forge Neo the grid only when grids are saved
+  automatically, the default).
 - **Automatic cleaning**: the **JPG copy of large images** (*Save copies of large images
   as JPG*, on by default) no longer keeps the prompt in its EXIF: the web UI is now told
   to write no infotext at all when the checkbox is on.
@@ -114,9 +117,8 @@ versioning follows [SemVer](https://semver.org/).
   over about 268 megapixels itself, whatever other extensions set. Pillow itself still refuses
   images over about 179 megapixels unless the web UI or an extension has raised that value.
 - On **Linux/macOS**, cleaned images (also the originals rewritten by automatic cleaning or
-  the overwrite mode), sidecar `.txt` files and videos keep normal file permissions: they
-  became readable only by their owner, so e.g. a web server or another user could no longer
-  open them.
+  the overwrite mode) keep normal file permissions: they became readable only by their owner,
+  so e.g. a web server or another user could no longer open them.
 - A file whose **extension does not match its content** (e.g. a transparent PNG or an
   animated WebP saved as `.jpg`) keeps its real format: it was converted by its name,
   losing its transparency, its frames or colours. One in a format the extension does not
@@ -125,9 +127,8 @@ versioning follows [SemVer](https://semver.org/).
   transparency or its frames; an opaque one still follows its name, also when it is stored
   with an alpha channel that is fully opaque (e.g. a 32-bit TGA or ICO image).
 - The **temporary file** left behind when the web UI is closed while an image is being written
-  is now named `.metadata-removal-….tmp` (`….mp4.tmp` or `….mkv.tmp` for a video): it was an
-  anonymous `tmpXXXXXXXX.png` that the Image Browser listed and that every later *Batch from
-  Directory* run reported as an error.
+  is now named `.metadata-removal-….tmp`: it was an anonymous `tmpXXXXXXXX.png` that the Image
+  Browser listed and that every later *Batch from Directory* run reported as an error.
 - Two operations running **at the same time** (e.g. an Image Browser click during a *Batch
   from Directory* run, or a *PNG Info* click and an upload) no longer pick the same free name
   in the dedicated folder: one clean copy replaced the other, and a message could name a file
@@ -268,21 +269,12 @@ versioning follows [SemVer](https://semver.org/).
   not pass the upload's name, the copy is named `cleaned.png`.
 - Documentation: the description at the top of the source file now lists the three save
   modes (with the dedicated folder as the default) and the PNG Info button.
-- Documentation: the automatic cleaning checkbox (the 1.0.0 note "every generated image is
-  saved without metadata") now says what it leaves with the prompt: the gallery's *Save* and
-  *Zip* buttons make clean copies only of the last 16 generations made with the checkbox on
-  since the web UI was started, and the `log.csv` these buttons write still holds the
-  prompt.
 - Documentation: the text below the **automatic cleaning** checkbox, the README and the
   description at the top of the source file now say that file and folder names are not
   changed: they follow the web UI's naming settings, so the default image name holds the
   seed, and with *Save images to a subdirectory* off (and an empty file name pattern), a
   prompt token such as `[prompt_words]` in a name pattern or an empty folder name pattern,
   the prompt's words too. They said only that every image is saved without prompt.
-- Documentation: the README headline, the text below the automatic cleaning checkbox and the
-  top tab now say that a prompt hidden **inside the pixels** (a *stealth* infotext) is kept
-  and reported, not removed. Like the 1.0.0 notes, they promised that nothing the *PNG Info*
-  tab can read is left, while a web UI whose *PNG Info* reads such a prompt still shows it.
 - Documentation: the top tab does not appear between «Extras» and «PNG Info» by itself, as the
   1.0.0 notes and the installation steps said: it comes before *Settings*, among the other
   extensions' tabs, until it is added once in *Settings → UI Tab Order* (see *Tab position*
@@ -319,13 +311,19 @@ versioning follows [SemVer](https://semver.org/).
   checkbox on writes keeps the prompt in its container metadata (as its `description`); it is
   now rewritten without it by a lossless stream copy with the web UI's own `ffmpeg`, also when
   it is written over an older video with the same name (*Append an ascending number to the
-  filename* off), and a video that cannot be cleaned is reported. The `.txt` the web UI's
-  *save_txt* option writes next to a video is not removed.
+  filename* off), and a video that cannot be cleaned is reported. The rewritten video keeps its
+  file permissions on Linux/macOS, and a temporary file left behind when the web UI is closed
+  during the copy is named `.metadata-removal-….mp4.tmp` (or `.mkv.tmp`), so the Image Browser
+  does not list it. The `.txt` the web UI's *save_txt* option writes next to a video is not
+  removed.
 - A prompt hidden **inside the pixels** (the *stealth* infotext of NovelAI images, of the
   stealth-pnginfo extension and of some Forge versions) is now reported as metadata still
   present (in the summary, by the Image Browser button and, for automatic cleaning, below
   the image gallery) instead of the file passing the check. It is not removed: the rewrite
-  keeps the pixels exactly.
+  keeps the pixels exactly. The README headline, the text below the automatic cleaning
+  checkbox and the top tab now say so: like the 1.0.0 notes, they promised that nothing the
+  *PNG Info* tab can read is left, while a web UI whose *PNG Info* reads such a prompt still
+  shows it.
 - **Overwrite mode**: an image that also has other names (**hard links**) is reported, since
   those names still lead to the old file with its metadata: in the summary (*Batch from
   Directory* names it with its subfolder, and the console lists every one) and by the Image

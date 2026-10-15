@@ -5159,6 +5159,31 @@ class PublicTexts(Base):
                        "and named only the cut to 200 bytes"):
             self.assertNotIn(phrase, text)
 
+    def test_changelog_gives_no_before_state_to_files_1_0_0_never_wrote(self):
+        # 1.0.0 never wrote a sidecar .txt (it only deleted one) nor touched a video: only its
+        # cleaned images became readable by their owner alone and left a tmpXXXXXXXX.png behind.
+        # The .txt and the videos are new in this release, so their permissions and temporary
+        # file belong to the bullets that add them. A documentation fix of a change listed in
+        # its own bullet (the Save copies of the last generations, the prompt inside the pixels)
+        # is told in that bullet, not again under Fixed.
+        notes = unreleased(repo_text("CHANGELOG.md"))
+        blocks = [" ".join(b.split()) for b in text_blocks(notes)]
+        owner = [b for b in blocks if "readable only by their owner" in b]
+        self.assertEqual(len(owner), 1)
+        self.assertNotIn(".txt", owner[0])
+        self.assertNotIn("video", owner[0])
+        anonymous = [b for b in blocks if "tmpXXXXXXXX" in b]
+        self.assertEqual(len(anonymous), 1)
+        self.assertNotRegex(anonymous[0], r"\.(mp4|mkv)\.tmp")
+        video = [b for b in blocks if ".mp4.tmp" in b]
+        self.assertTrue(len(video) == 1 and "Wan videos" in video[0], video)
+        for topic, also in ((f"last {self.mr._MR_JOBS_MAX} ", "log.csv"),
+                            ("inside the pixels", "README")):
+            found = [b for b in blocks if topic in b]
+            self.assertEqual(len(found), 1, topic)
+            self.assertIn(also, found[0], topic)
+            self.assertFalse(found[0].startswith("- Documentation:"), topic)
+
 
 if __name__ == "__main__":
     unittest.main()
