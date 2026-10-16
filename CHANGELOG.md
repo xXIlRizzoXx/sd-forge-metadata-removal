@@ -85,6 +85,10 @@ versioning follows [SemVer](https://semver.org/).
   listed as an error: it was rewritten with 8 bits per sample (only the high byte of each)
   and reported as cleaned, so in overwrite mode the 16-bit original was lost. 16-bit
   grayscale TIFF pages still keep their depth.
+- A single-page **palette TIFF with an alpha channel** keeps its colours: it was rewritten
+  without its palette, so its pixels turned black or near-black grey, and it was reported
+  as cleaned (in overwrite mode the original was lost). It is now stored as RGBA, with the
+  same colours and transparency, as is each such page of a multi-page TIFF.
 - A **16-bit animated PNG** (e.g. exported by a video tool) is left as it is and listed as an
   error too: its frames were rewritten with 8 bits per sample (and an alpha channel) and
   reported as cleaned. A 16-bit PNG with a single frame keeps its 16 bits.

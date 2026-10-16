@@ -788,6 +788,42 @@ class CoreCleaning(Base):
                     out.seek(i)
                     self.assertEqual((out.mode, out.size, out.tobytes()), page, f"{dst} page {i}")
 
+    def test_palette_tiff_with_alpha_keeps_its_colours(self):
+        # A palette TIFF with an alpha channel (Pillow mode "PA") was rebuilt without its palette:
+        # only the indexes were left (black on Forge Neo, near-black greys on AUTOMATIC1111), and
+        # it was reported as cleaned; in overwrite mode the original was gone.
+        def pa(colours, alphas):
+            img = Image.new("P", (len(colours), 2))
+            img.putpalette([c for rgb in colours for c in rgb])
+            img.putdata(list(range(len(colours))) * 2)
+            img = img.convert("PA")
+            alpha = Image.new("L", img.size)
+            alpha.putdata(alphas * 2)
+            img.putalpha(alpha)
+            return img
+
+        first = pa([(255, 0, 0), (0, 255, 0), (0, 0, 255), (200, 150, 50)], [255, 255, 128, 255])
+        second = pa([(10, 20, 30), (240, 230, 220), (90, 0, 160)], [0, 64, 255])
+        palette = Image.new("P", (3, 2))
+        palette.putpalette([0, 0, 0, 30, 140, 250, 250, 140, 30])
+        palette.putdata([0, 1, 2] * 2)
+        cases = {"one.tif": [first], "two.tif": [first, second], "mixed.tif": [first, palette]}
+        for name, imgs in cases.items():
+            src = self.path("in", name)
+            imgs[0].save(src, save_all=True, append_images=imgs[1:], description=SECRET)
+            with Image.open(src) as im:
+                self.assertEqual(im.mode, "PA", name)  # what the hosts' Pillow reads
+            before = [p[2] for p in pages(src, "RGBA")]
+            self.assertEqual(before, [i.convert("RGBA").tobytes() for i in imgs], name)
+            for dst in (self.path("out", name), src):  # a copy, then in place (overwrite mode)
+                with self.subTest(name=name, dst=dst):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    self.assertEqual([p[2] for p in pages(dst, "RGBA")], before)
+        # The PNG Info button rebuilds the image it is given the same way.
+        clean = self.mr._build_clean_static(first)
+        self.assertEqual(clean.convert("RGBA").tobytes(), first.convert("RGBA").tobytes())
+
     def test_16bit_colour_tiff_is_left_as_it_is(self):
         # Pillow reads a TIFF with 16 bits per colour sample (RGB, RGBA) as 8 bits per sample: it
         # was written back with the high byte of each sample only (0/257/1000 -> 0/1/3) and

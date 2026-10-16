@@ -276,13 +276,13 @@ def _build_clean_static(src: Image.Image) -> Image.Image:
 
     paste() copies the pixels exactly (lossless) and does NOT copy the .info
     dictionary (unlike copy(), which keeps the metadata).
-    Palette ('P') images are converted to RGB/RGBA: this preserves the
-    appearance (and any transparency) while avoiding palette-handling
-    differences across Pillow versions.
+    Palette ('P', and 'PA' with an alpha channel, e.g. a TIFF) images are converted to RGB/RGBA:
+    this preserves the appearance (and any transparency) while avoiding palette-handling
+    differences across Pillow versions (a new 'PA' image would not get the palette).
     """
     work = src
-    if work.mode == "P":
-        work = work.convert("RGBA" if "transparency" in work.info else "RGB")
+    if work.mode in ("P", "PA"):
+        work = work.convert("RGBA" if work.mode == "PA" or "transparency" in work.info else "RGB")
     clean = Image.new(work.mode, work.size)
     clean.paste(work)
     if work is src and getattr(src, "format", None) and src.info.get("transparency") is not None:
