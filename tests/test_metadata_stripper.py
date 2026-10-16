@@ -1047,6 +1047,8 @@ class CoreCleaning(Base):
         clear, red, white = (0, 0, 0, 0), (255, 0, 0, 255), (255, 255, 255, 255)
         green, blue = (0, 255, 0, 128), (0, 0, 255, 128)
         o, k = 255, 0
+        solid_green, solid_blue = (0, 255, 0, o), (0, 0, 255, o)
+        palette = png_chunk(b"PLTE", bytes((255, 0, 0, 0, 0, 255, 0, 255, 0)))  # red first, no tRNS
         cases = {  # name: (depth, colour type, extra chunks, hidden still image, frames, expected frames)
             "rgba": (8, 6, b"", None,
                      [((0, 0, 2, 1), 0, 0, [clear, red]), ((0, 0, 2, 1), 0, 1, [green, green])],
@@ -1077,6 +1079,27 @@ class CoreCleaning(Base):
             "hidden still": (8, 6, b"", [white, white],
                              [((0, 0, 2, 1), 0, 1, [green, red]), ((0, 0, 1, 1), 0, 1, [blue])],
                              [[white, white], [green, red], [over(green, blue), red]]),
+            # Only SOURCE frames (no frame drawn over): Pillow's own drawing let the still image show
+            # where the first frame does not reach, and cleared an area to the first palette colour
+            # or to opaque black (background disposal, also previous on the first frame).
+            "source hidden still": (8, 6, b"", [white, white],
+                                    [((0, 0, 1, 1), 0, 0, [red]), ((1, 0, 1, 1), 0, 0, [solid_blue])],
+                                    [[white, white], [red, clear], [red, solid_blue]]),
+            "source rgba background": (8, 6, b"", None,  # already right before: must stay so
+                                       [((0, 0, 2, 1), 1, 0, [red, red]), ((1, 0, 1, 1), 0, 0, [green])],
+                                       [[red, red], [clear, green]]),
+            "source palette background": (8, 3, palette, None,
+                                          [((0, 0, 2, 1), 1, 0, [2, 2]), ((1, 0, 1, 1), 0, 0, [1])],
+                                          [[solid_green] * 2, [clear, solid_blue]]),
+            "source palette previous": (8, 3, palette, None,  # previous on the first frame: background
+                                        [((0, 0, 2, 1), 2, 0, [2, 2]), ((1, 0, 1, 1), 0, 0, [1])],
+                                        [[solid_green] * 2, [clear, solid_blue]]),
+            "source grey key 8-bit background": (8, 0, png_chunk(b"tRNS", struct.pack(">H", 200)), None,
+                                                 [((0, 0, 2, 1), 1, 0, [170, 170]), ((1, 0, 1, 1), 0, 0, [85])],
+                                                 [[(170, 170, 170, o)] * 2, [clear, (85, 85, 85, o)]]),
+            "source grey key 2-bit background": (2, 0, png_chunk(b"tRNS", struct.pack(">H", 3)), None,
+                                                 [((0, 0, 2, 1), 1, 0, [2, 2]), ((1, 0, 1, 1), 0, 0, [1])],
+                                                 [[(170, 170, 170, o)] * 2, [clear, (85, 85, 85, o)]]),
         }
         for name, (depth, ctype, extra, still, frames, want) in cases.items():
             data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, depth, ctype, 0, 0, 0))
@@ -1975,6 +1998,52 @@ class AutoClean(Base):
             path = self.path("ordinary", "anim.webp")
             frames[0].save(path, save_all=True, append_images=frames[1:], **kwargs)
             self.assertTrue(bare(path), kwargs)
+
+    def test_text_check_decodes_a_file_only_a_few_times(self):
+        # Each place where 16 printable bytes end the image data was checked by decoding the whole
+        # file twice, with no limit: a 3072 x 3072 progressive JPEG with fine stripes and restart
+        # markers has 384 such places (about 50 s for one file in overwrite mode). Ordinary files
+        # have at most 4 (12451 measured); past the limit the file is encoded again, undecoded.
+        limit = self.mr._MAX_TEXT_CHECKS
+        self.assertGreaterEqual(limit, 4)
+        folder = os.path.dirname(self.path("many", "x"))
+        base = os.path.join(folder, "base.jpg")
+        noise("RGB", (32, 32)).save(base, quality=85)
+        data = raw(base)
+        text = b"P" * 16
+        files = {"few.jpg": data[:-2] + (text + b"\xff\xd0") * limit + data[-2:],
+                 "many.jpg": data[:-2] + (text + b"\xff\xd0") * (limit + 20) + data[-2:]}
+        frames = [noise("RGB", (16, 16), seed=s) for s in range(limit + 3)]
+        frames[0].save(os.path.join(folder, "anim.webp"), quality=80, save_all=True, append_images=frames[1:])
+        data = bytearray(raw(os.path.join(folder, "anim.webp")))
+        pos = data.find(b"ANMF", 12)
+        while pos != -1:  # text at the end of each frame's image chunk, every size fixed
+            vp8 = data.find(b"VP8 ", pos)
+            size = struct.unpack("<I", data[vp8 + 4:vp8 + 8])[0]
+            data[vp8 + 8 + size:vp8 + 8 + size] = text  # 16 more bytes: any padding byte stays as it is
+            for head in (0, pos, vp8):
+                data[head + 4:head + 8] = struct.pack("<I", struct.unpack("<I", data[head + 4:head + 8])[0] + 16)
+            pos = data.find(b"ANMF", vp8 + 8 + size + 16)
+        files["many.webp"] = bytes(data)
+        calls = []
+
+        def image_data(*args, **kwargs):  # every place counts as image data: a real decode each time
+            calls.append(args[1])
+            return False
+
+        for name, payload in files.items():
+            path = os.path.join(folder, name)
+            with open(path, "wb") as fh:
+                fh.write(payload)
+            del calls[:]
+            with mock.patch.object(self.mr, "_not_image_data", image_data):
+                result = self.mr._bare_jpeg_or_webp(path)
+            self.assertLessEqual(len(calls), limit, name)
+            if name == "few.jpg":  # up to the limit every place is checked
+                self.assertEqual((len(calls), result), (limit, True), name)
+            else:
+                self.assertFalse(result, name)  # past it: not bare, encoded again
+            self.assertTrue(self.mr._bare_jpeg_or_webp(path, text=False), name)  # nothing else in it
 
     # ---- formats the extension cannot rewrite (AVIF, JXL, ...)
     def plugin_or_skip(self, ext, module):
@@ -4379,6 +4448,39 @@ class UploadsAndButtons(Base):
         self.assertNoSecret(os.path.join(out, "c_1.png"))
         self.assertTrue(raw(dirty) == kept)
 
+    def test_image_browser_button_does_not_decode_an_image_over_the_size_limit(self):
+        # A copy-named image without its original (copy mode) or one already in the dedicated
+        # folder: the button looked for a prompt hidden in its pixels by decoding it whole, before
+        # any size check, also an image over the extension's own limit against decompression bombs
+        # (another extension can raise or turn off Pillow's limit: a crafted 300-megapixel PNG of
+        # 36 KB took about 600 MB of memory). Every cleaning refuses such an image undecoded.
+        out = self.mr._extension_dir()
+        os.makedirs(out)
+        folder = os.path.dirname(self.path("lib", "x"))
+        cases = ((self.mr.MODE_COPY, os.path.join(folder, "huge_clean.png"), "is already a clean copy"),
+                 (self.mr.MODE_FOLDER, os.path.join(out, "huge.png"), "is already in the dedicated folder"))
+        for _mode, path, _says in cases:
+            stealth(gradient("RGBA", size=(40, 30)), SECRET).save(path)  # 1200 pixels
+        loads = []
+        real_load = ImageFile.ImageFile.load
+
+        def counting(im):
+            loads.append(im.size)
+            return real_load(im)
+
+        with mock.patch.object(Image, "MAX_IMAGE_PIXELS", None), \
+                mock.patch.object(ImageFile.ImageFile, "load", counting):
+            for limit, decoded in ((1000, False), (self.mr._MAX_IMAGE_PIXELS, True)):
+                with mock.patch.object(self.mr, "_MAX_IMAGE_PIXELS", limit):
+                    for mode, path, says in cases:
+                        self.opts.mr_output_mode = mode
+                        del loads[:]
+                        _, status = self.mr.ib_delete_metadata(path)
+                        self.assertIn(says, status, (limit, mode))
+                        # Below the limit the pixels are still read: the hidden prompt is reported.
+                        self.assertEqual(bool(loads), decoded, (limit, mode))
+                        self.assertEqual("metadata still detected" in status, decoded, (limit, mode))
+
     def test_copy_named_file_the_image_library_cannot_open_is_never_called_clean(self):
         # Copy mode: a copy-named PNG with the prompt that the image library refuses to open (a
         # compressed text chunk over 1 MiB once inflated, a text chunk with a bad checksum) or a
@@ -4397,20 +4499,32 @@ class UploadsAndButtons(Base):
             fh.write(data[:33] + bytes(bad) + data[33:])  # after the signature and IHDR
         with open(os.path.join(folder, "broken_clean.png"), "wb") as fh:
             fh.write(b"not an image " + SECRET_B)
+        # A JPEG cut right after its EXIF (the prompt in it), e.g. by an interrupted transfer.
+        buf = io.BytesIO()
+        noise().save(buf, format="JPEG", quality=90, exif=exif_bytes())
+        data = buf.getvalue()
+        at = data.index(b"\xff\xe1")
+        with open(os.path.join(folder, "cut_clean.jpg"), "wb") as fh:
+            fh.write(data[:at + 2 + struct.unpack(">H", data[at + 2:at + 4])[0]])
         before = {name: raw(os.path.join(folder, name)) for name in os.listdir(folder)}
-        for name in ("w_clean.png", "crc_clean.png"):
+        for name in ("w_clean.png", "crc_clean.png", "broken_clean.png", "cut_clean.jpg"):
             with self.assertRaises(Exception):
                 Image.open(os.path.join(folder, name))
-        # Batch from Directory names the two PNG files among the copies that still hold metadata.
+        self.assertIn(SECRET_B, before["cut_clean.jpg"])
+        # Batch from Directory names the two PNG files among the copies that still hold metadata,
+        # and the two that cannot be read at all among them too (it counted them as clean copies).
         report = self.mr.clean_directory(folder, False)
-        for name in ("w_clean.png", "crc_clean.png"):
+        for name in ("w_clean.png", "crc_clean.png", "broken_clean.png", "cut_clean.jpg"):
             self.assertIn(f"<code>{name}</code>", report)
+        for name in ("broken_clean.png", "cut_clean.jpg"):
+            self.assertIn(f"<code>{name}</code> — cannot be read", report)
+        self.assertNotIn("<code>w_clean.png</code> — cannot be read", report)
         with contextlib.redirect_stderr(io.StringIO()):
             _, status = self.mr.ib_delete_metadata(os.path.join(folder, "w_clean.png"))
             self.assertNotIn("already a clean copy", status)
             self.assertIn("w_clean_clean.png", status)
             self.assertNoSecret(os.path.join(folder, "w_clean_clean.png"))
-            for name in ("crc_clean.png", "broken_clean.png"):
+            for name in ("crc_clean.png", "broken_clean.png", "cut_clean.jpg"):
                 _, status = self.mr.ib_delete_metadata(os.path.join(folder, name))
                 self.assertNotIn("already a clean copy", status)
                 self.assertIn(f"Error while cleaning <code>{name}</code>", status)
@@ -4477,14 +4591,35 @@ class UploadsAndButtons(Base):
             image.save(buf, **kwargs)
             return buf.getvalue()
 
+        def second_page_with(tags):  # a two-page TIFF whose second page only has the tags
+            path = self.path("pages", "one.tif")
+            noise(seed=2).save(path, tiffinfo=tags)
+            with Image.open(path) as page:  # Pillow writes its XMP block again on that page
+                return save(noise(), format="TIFF", save_all=True, append_images=[page])
+
         exif = Image.Exif()
         exif.get_ifd(0x8769)[0x9286] = SECRET  # UserComment in the EXIF block
+        gif = save(noise(), format="GIF", save_all=True, append_images=[gradient()])
+        self.assertEqual(gif[-1:], b";")  # the trailer
         dirty = {"cabx.png": png_with(b"caBX", b"jumb" + SECRET_B),
                  "icc.png": save(noise(), format="PNG", icc_profile=b"\x00" * 128),
                  "irb.tif": save(noise(), format="TIFF", tiffinfo={34377: b"8BIM" + SECRET_B}),
                  "exif.tif": save(noise(), format="TIFF", exif=exif.tobytes()),
                  "tail.jpg": save(noise(), format="JPEG", quality=90) + SECRET_B,
-                 "icc.webp": save(noise(), format="WEBP", quality=80, icc_profile=b"\x00" * 64 + SECRET_B)}
+                 "icc.webp": save(noise(), format="WEBP", quality=80, icc_profile=b"\x00" * 64 + SECRET_B),
+                 # After the image's end, where Pillow stops reading (PNG Info does not show it either).
+                 "late.png": save(noise(), format="PNG") + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B),
+                 "tail.png": save(noise(), format="PNG") + SECRET_B,
+                 "tail.gif": save(noise(), format="GIF") + SECRET_B,
+                 "tail.bmp": save(noise(), format="BMP") + SECRET_B,
+                 # A comment after the first frame of an animated GIF (Pillow reads only the first ones).
+                 "late.gif": gif[:-1] + b"\x21\xfe" + bytes((len(SECRET_B),)) + SECRET_B + b"\x00\x3b",
+                 # TIFF tags with text that were not looked at, and a later page's tags.
+                 "docname.tif": save(noise(), format="TIFF", tiffinfo={269: SECRET}),
+                 "pagename.tif": save(noise(), format="TIFF", tiffinfo={285: SECRET}),
+                 "source.tif": save(noise(), format="TIFF", tiffinfo={37724: SECRET_B}),
+                 "xp.tif": save(noise(), format="TIFF", tiffinfo={40092: SECRET_B}),
+                 "page2.tif": second_page_with({700: SECRET_B})}
         # Pillow 9.5 does not write every one of these blocks: a case without the prompt is left out.
         dirty = {name: data for name, data in dirty.items() if SECRET_B in data or name == "icc.png"}
         folder = os.path.dirname(self.path("lib", "x"))
@@ -4512,7 +4647,15 @@ class UploadsAndButtons(Base):
                    "pages.tif": (noise(), {"save_all": True, "append_images": [Image.new("I;16", (8, 8), 300)],
                                            "description": SECRET}),
                    "alpha.bmp": (noise("RGBA"), {}),
-                   "anim.gif": (noise(), {"save_all": True, "append_images": [gradient()], "comment": SECRET_B})}
+                   "anim.gif": (noise(), {"save_all": True, "append_images": [gradient()], "comment": SECRET_B}),
+                   "cmyk.tif": (noise("CMYK"), {"description": SECRET}),
+                   "pal.tif": (gradient().convert("P"), {"description": SECRET}),
+                   "bits.bmp": (noise().convert("1"), {}),
+                   "pal.bmp": (gradient().convert("P"), {}),
+                   "still.gif": (gradient().convert("P"), {"comment": SECRET_B}),
+                   "clear.gif": (gradient().convert("P"), {"transparency": 0, "comment": SECRET_B}),
+                   "loop.gif": (noise(), {"save_all": True, "append_images": [gradient(), noise(seed=2)],
+                                          "loop": 0, "duration": 120, "transparency": 0, "comment": SECRET_B})}
         made = []
         for name, (image, kwargs) in sources.items():
             src = self.path("src", name)
@@ -4542,6 +4685,14 @@ class UploadsAndButtons(Base):
             self.assertNotIn("already in the dedicated folder", status, name)
             self.assertNoSecret(os.path.join(out, f"{stem}_1{ext}"))
             self.assertIn("already in the dedicated folder", self.mr.ib_delete_metadata(os.path.join(out, f"{stem}_1{ext}"))[1])
+        # The docs name what the check reads: they said "every PNG chunk ... wherever it is".
+        self.assertNotIn("wherever", self.mr._removable_metadata.__doc__ + self.mr._png_text_keys.__doc__)
+        for name, text in (("README.md", repo_text("README.md")),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
+            blocks = [" ".join(b.split()) for b in text_blocks(text) if "C2PA" in b]
+            self.assertEqual(len(blocks), 1, name)
+            for words in ("GIF", "BMP", "each TIFF page", "Other TIFF tags" if name == "README.md" else "other TIFF tags"):
+                self.assertIn(words, blocks[0], name)
 
     def image_browser_tab(self):
         """The components the Image Browser creates for one of its tabs, in its order, handed to
@@ -5654,6 +5805,35 @@ class PublicTexts(Base):
         self.assertEqual(len(found), 1, found)
         self.assertNotIn("an image the extension did not make", found[0])
         self.assertRegex(found[0], r"no metadata under the exact copy name[^.]* still replaced")
+
+    def test_text_check_docs_say_which_text_is_found(self):
+        # The docs said text placed where the image data of a JPEG or WEBP ends "is found" and that
+        # such a file "is checked without decoding its whole picture": only text that ends with 16
+        # printable ASCII characters is found (a prompt ending with a line break, with accented
+        # letters near its end or stored as UTF-16 stays in a file left as it is), each such place
+        # is checked by decoding the picture, and past six places the file is encoded again.
+        self.assertEqual(self.mr._MAX_TEXT_CHECKS, 6)  # "more than six" below
+        base = self.path("tail", "base.jpg")
+        noise().save(base, quality=85)
+        data = raw(base)
+        for tail, found in ((SECRET_B, True), (SECRET_B + b"\n", False), (SECRET.encode("utf-16-le"), False)):
+            path = self.path("tail", "t.jpg")
+            with open(path, "wb") as fh:
+                fh.write(data[:-2] + tail + data[-2:])  # just before the end of the image
+            self.assertEqual(self.mr._bare_jpeg_or_webp(path), not found, tail[-8:])
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        found = []
+        for name, text in texts:
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if "where its image data ends" in block:
+                    found.append(name)
+                    for words in ("16 printable ASCII characters", "more than six", "line break", "UTF-16"):
+                        self.assertIn(words, block, name)
+                    self.assertNotIn("without decoding its whole picture", block, name)
+        self.assertEqual(sorted(found), sorted(name for name, _ in texts))
 
     def test_docs_say_the_colour_profile_is_removed(self):
         # The ICC profile (and a PNG's other colour chunks) is not written again, so a photo with

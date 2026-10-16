@@ -89,9 +89,9 @@ three modes (an unknown value counts as the default):
     of its own, or on Windows one named so in another letter case, is reported as an error and
     left as it is, and no copy is made). Images whose name ends with the suffix are treated
     as clean copies (the summary counts them
-    and names any that still holds metadata a new cleaning would remove, without its
-    original next to it; the Image Browser button makes no copy of a clean copy, but one
-    that holds such metadata or cannot be read is copied clean or reported as an error; text
+    and names any that still holds metadata a new cleaning would remove, or that cannot be
+    read, without its original next to it; the Image Browser button makes no copy of a clean
+    copy, but one that holds such metadata or cannot be read is copied clean or reported as an error; text
     hidden inside the compressed image data is not looked for, as in the dedicated folder).
   - "Overwrite the original image": a <name>.txt next to an image that still holds the
     prompt (the web UI's "save_txt" file) is reported, never deleted; the image keeps
@@ -140,9 +140,12 @@ its depth):
     or WebP that already holds nothing but the image is not encoded again when it is
     cleaned in place, by the overwrite mode (not on a drive that reports no file ids, e.g.
     some network or cloud drives) or by auto-clean, so cleaning it again adds no loss: text
-    placed where its image data ends is found and the file is encoded again, as are a few
-    progressive JPEGs whose image data looks like such text there, but text hidden elsewhere
-    inside the image data, e.g. in a JPEG table the image never uses, stays); a
+    placed where its image data ends that ends with 16 printable ASCII characters is found and
+    the file is encoded again, as are a few progressive JPEGs whose image data looks like such
+    text there and a file with more than six such places (each checked by decoding it), but
+    text there that ends otherwise (a line break, a NUL byte, accented letters, UTF-16) and
+    text hidden elsewhere inside the image data, e.g. in a JPEG table the image never uses,
+    stay); a
     GIF animation without transparency whose frames each show at most
     256 colours keeps its exact colours (the GIF encoder reduces
     the colours of any other GIF again, e.g. one with transparency or one whose update
@@ -153,9 +156,10 @@ its depth):
   - The orientation of photos: the EXIF Orientation is removed with the rest, so
     it is applied to the pixels (not in a 16-bit colour PNG, kept bit for bit: it
     displays as it is stored).
-  - Every frame of an animation (with its timings and loop) and every page of a
-    multi-page TIFF, each page upright (the PNG Info button: an 8-bit PNG of the first
-    frame, on AUTOMATIC1111 without transparency, see 4). An animated PNG or WebP that
+  - Every frame of an animation (with its timings and loop; APNG frames as a browser draws
+    them, on a canvas that starts clear) and every page of a multi-page TIFF, each page
+    upright (the PNG Info button: an 8-bit PNG of the first frame, on AUTOMATIC1111 without
+    transparency, see 4). An animated PNG or WebP that
     cannot be written as an animation (e.g. on AUTOMATIC1111 an APNG frame of 65.5 s or
     more) is reported as an error and left as it is; only a GIF becomes one clean frame.
   - The real format of a file whose name says otherwise (e.g. a PNG named .jpg; one in a
@@ -311,7 +315,7 @@ def _tiff_depth_lost(im: Image.Image) -> bool:
         return False
 
 
-def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, over: bool = False):
+def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng: bool = False):
     """Extract ALL frames of an animated image, cleaned of metadata.
 
     Caps the frame count and the total pixels so a malicious animated image
@@ -319,10 +323,12 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, over:
     keep_mode (the pages of a multi-page TIFF): each page keeps its own mode and
     size, e.g. 16-bit grayscale, instead of becoming RGBA.
     grey_key: the colour key of a 1/2/4-bit greyscale APNG, scaled as Pillow holds its pixels.
-    over: an APNG with frames drawn OVER the one before (_apng_blends_over). Pillow draws those
-    as a paste with a mask, which also mixes the alpha (half-transparent pixels come out darker
-    and more see-through) and ignores a grey colour key: such an APNG is drawn here instead, as
-    the PNG specification does, on a canvas that starts clear.
+    apng: an APNG, drawn here as the PNG specification does, on a canvas that starts clear.
+    Pillow draws a frame OVER the one before as a paste with a mask, which also mixes the alpha
+    (half-transparent pixels come out darker and more see-through) and ignores a grey colour key;
+    it clears an area to the first palette colour or to opaque black (background disposal, in
+    palette, grey and RGB files) and lets a still image that is not part of the animation show
+    where the first frame does not reach.
     """
     n = getattr(im, "n_frames", 1)
     if n > _MAX_FRAMES:
@@ -331,7 +337,7 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, over:
     budget = _MAX_ANIM_TOTAL_PIXELS
     # Pillow's own drawing is turned off through its blend_op attribute (Pillow 9.5 to 12): where
     # it has none, Pillow's frames are used as before.
-    canvas = Image.new("RGBA", im.size) if over and hasattr(im, "blend_op") else None
+    canvas = Image.new("RGBA", im.size) if apng and hasattr(im, "blend_op") else None
     first = 1 if im.info.get("default_image") else 0  # the still image is not part of the animation
     for i in range(n):
         im.seek(i)
@@ -372,29 +378,6 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, over:
         frames.append(clean)
         durations.append(im.info.get("duration", 100))
     return frames, durations
-
-
-def _apng_blends_over(path: str) -> bool:
-    """True if an APNG has a frame drawn OVER the one before (an fcTL chunk with blend_op 1)."""
-    try:
-        with open(path, "rb") as fh:
-            if fh.read(8) != _PNG_SIGNATURE:
-                return False
-            while True:
-                head = fh.read(8)
-                if len(head) < 8:
-                    return False
-                length, kind = struct.unpack(">I4s", head)
-                if kind == b"IEND":
-                    return False
-                if kind == b"fcTL" and length >= 26:
-                    if fh.read(26)[25:26] == b"\x01":
-                        return True
-                    fh.seek(length - 26 + 4, 1)
-                else:
-                    fh.seek(length + 4, 1)  # the chunk and its CRC
-    except (OSError, ValueError):
-        return False
 
 
 # Formats that support multiple frames (for animated images)
@@ -470,6 +453,10 @@ def _webp_flag_alpha(path: str) -> None:
 # of ordinary files can end with such a run too (e.g. a flat or striped area, whose blocks all
 # give the same bytes), so a run counts as text only once _not_image_data confirms it.
 _TEXT_TAIL = re.compile(rb"[\x20-\x7e]{16}")
+# Such runs checked in one file, each by decoding it twice: ordinary files have at most 4 (of 12451
+# measured, both web UIs). One with more (e.g. a large progressive JPEG with fine stripes and
+# restart markers: hundreds, a minute of decoding) is encoded again without more checks.
+_MAX_TEXT_CHECKS = 6
 
 
 def _decoded_frames(data: bytes):
@@ -521,15 +508,23 @@ def _read_all(fh) -> bytes:
     return fh.read()
 
 
-def _text_at_end(fh, chunks, parents=()) -> bool:
+def _text_checked(fh, end: int, left: list, sizes=()) -> bool:
+    """_not_image_data for the file open as fh, while left[0] (the checks still allowed for this
+    file, see _MAX_TEXT_CHECKS) lasts: past that, True (counted as text, so the file is encoded
+    again) without decoding it."""
+    left[0] -= 1
+    return left[0] < 0 or _not_image_data(_read_all(fh), end, sizes)
+
+
+def _text_at_end(fh, chunks, left: list, parents=()) -> bool:
     """True when an image chunk (VP8, VP8L, ALPH) among chunks (from _riff_chunks; inside the
     chunks whose data starts at the offsets in parents) ends with text (_TEXT_TAIL) that is not
-    image data."""
+    image data (left: see _text_checked)."""
     for kind, start, n in chunks:
         if kind in (b"VP8 ", b"VP8L", b"ALPH") and n >= 16:
             fh.seek(start + n - 16)
-            if _TEXT_TAIL.fullmatch(fh.read(16)) and _not_image_data(
-                    _read_all(fh), start + n, [4, start - 4] + [at - 4 for at in parents]):
+            if _TEXT_TAIL.fullmatch(fh.read(16)) and _text_checked(
+                    fh, start + n, left, [4, start - 4] + [at - 4 for at in parents]):
                 return True
     return False
 
@@ -539,11 +534,14 @@ def _bare_jpeg_or_webp(path: str, text: bool = True) -> bool:
     profile, comment or any other extra segment or chunk, nothing after the image's end (as the
     web UI writes these formats when it has no infotext, and as strip_file writes them), and no
     text where the image data ends (before a JPEG marker or restart marker, at the end of a WebP
-    image chunk): 16 printable characters there that the picture decodes the same without.
+    image chunk): 16 printable characters there that the picture decodes the same without (each
+    such place is checked by decoding the file twice, at most _MAX_TEXT_CHECKS of them: a file
+    with more gives False).
     Anything unexpected gives False. Bytes elsewhere inside the compressed image data (e.g. in
     a JPEG table the image never uses) are not looked at. text=False: that text is not looked
     for either (nothing is decoded; a few ordinary progressive JPEGs, also written by
     strip_file, look like they hold such text)."""
+    left = [_MAX_TEXT_CHECKS]
     try:
         with open(path, "rb") as fh:
             size = os.fstat(fh.fileno()).st_size
@@ -565,7 +563,7 @@ def _bare_jpeg_or_webp(path: str, text: bool = True) -> bool:
                         while i != -1:  # in the image data a 0xFF byte is followed by 0 or RSTn
                             code = data[i + 1:i + 2]
                             if (text and code != b"\x00" and i - 16 >= pos - start and _TEXT_TAIL.fullmatch(data, i - 16, i)
-                                    and _not_image_data(_read_all(fh), start + i)):
+                                    and _text_checked(fh, start + i, left)):
                                 return False  # text between this scan's image data and a marker
                             if code == b"\xd9":
                                 return i + 2 == len(data)
@@ -588,20 +586,20 @@ def _bare_jpeg_or_webp(path: str, text: bool = True) -> bool:
                 chunks = _riff_chunks(fh, 12, size) if int.from_bytes(head[4:8], "little") + 8 == size else None
                 kinds = [kind for kind, _start, _n in chunks or ()]
                 if kinds in ([b"VP8 "], [b"VP8L"]):  # one image chunk, nothing else
-                    return not (text and _text_at_end(fh, chunks))
+                    return not (text and _text_at_end(fh, chunks, left))
                 if kinds[:1] != [b"VP8X"] or chunks[0][2] != 10:
                     return False
                 fh.seek(chunks[0][1])
                 flags = fh.read(1)[0]  # alpha 0x10, animation 0x02 (ICC 0x20, EXIF 0x08, XMP 0x04)
                 if flags == 0x10:  # a still image with transparency
-                    return kinds[1:] == [b"ALPH", b"VP8 "] and not (text and _text_at_end(fh, chunks))
+                    return kinds[1:] == [b"ALPH", b"VP8 "] and not (text and _text_at_end(fh, chunks, left))
                 if flags not in (0x02, 0x12) or kinds[1:2] != [b"ANIM"] or chunks[1][2] != 6 or len(kinds) < 3:
                     return False
                 for kind, start, n in chunks[2:]:  # the frames: a 16-byte header, then the image
                     frame = _riff_chunks(fh, start + 16, start + n) if kind == b"ANMF" and n > 16 else None
                     if [k for k, _start, _n in frame or ()] not in ([b"VP8 "], [b"VP8L"], [b"ALPH", b"VP8 "]):
                         return False
-                    if text and _text_at_end(fh, frame, (start,)):
+                    if text and _text_at_end(fh, frame, left, (start,)):
                         return False
                 return True
     except (OSError, ValueError, IndexError):
@@ -874,7 +872,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     nothing but the image (as written here) is not encoded again, which would only lose detail
     (except on a drive that reports no file ids: only they are trusted to tell it is cleaned in
     place). Text placed where its image data ends counts as more than the image (it is then
-    encoded again); text hidden elsewhere inside the image data stays (see _bare_jpeg_or_webp).
+    encoded again) when it ends with 16 printable ASCII characters; other text there and text
+    hidden elsewhere inside the image data stays (see _bare_jpeg_or_webp).
     A 16-bit animated PNG raises ValueError (its frames would be rebuilt with 8 bits per sample).
     """
     ext = (ext or os.path.splitext(dst_path)[1]).lower()
@@ -934,9 +933,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             depth = _png_grey_depth(src_path) if src_format == "PNG" and isinstance(key, int) else 0
             top = (1 << depth) - 1
             grey_key = (key & top) * (255 // top) if depth in (1, 2, 4) else None
-            over = src_format == "PNG" and _apng_blends_over(src_path)
             frames, durations = _clean_frames(im, keep_mode=kind in (".tiff", ".tif"), grey_key=grey_key,
-                                              over=over)
+                                              apng=src_format == "PNG")
         else:
             if src_format == "TIFF" and _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)
@@ -1068,12 +1066,14 @@ _STEALTH_RGB = (b"stealth_rgbinfo", b"stealth_rgbcomp")
 
 def _has_stealth_infotext(im: Image.Image) -> bool:
     """True if the pixels start with a stealth infotext. The rewrite keeps the pixels exactly,
-    so it keeps such a prompt too: it can only be reported. Reads the first 120 pixels."""
+    so it keeps such a prompt too: it can only be reported. Reads the first 120 pixels (the
+    image library decodes the whole image for them: never one over _pixel_cap, which no cleaning
+    accepts, so a crafted file cannot exhaust memory here)."""
     try:
         if im.format in ("JPEG", "MPO"):
             return False  # lossy: the lowest bits do not survive
         w, h = im.size
-        if w * h < 40:
+        if w * h < 40 or w * h > _pixel_cap():
             return False
         region = im.crop((0, 0, min(w, -(-120 // h)), h)).convert("RGBA")
         cols, data = region.size[0], region.tobytes()
@@ -1101,11 +1101,15 @@ def _stealth_in_file(path: str) -> bool:
 
 def _residual_metadata(path: str):
     """Reopen the file and return the metadata keys still present (best-effort
-    check): PNG text, known info keys, EXIF, typical TIFF tags and a stealth infotext."""
+    check): PNG text, known info keys, EXIF, typical TIFF tags and a stealth infotext. An image
+    over _pixel_cap (refused by every cleaning) is not decoded: only what the image library reads
+    when it opens the file is looked at (a PNG's text after its pixels, EXIF and a stealth
+    infotext need the image decoded)."""
     try:
         with Image.open(path) as im:
+            big = (im.size[0] or 0) * (im.size[1] or 0) > _pixel_cap()
             info = dict(im.info)
-            text = dict(getattr(im, "text", {}) or {})
+            text = {} if big else dict(getattr(im, "text", {}) or {})
             leftovers = list(text.keys())
             for key in _LEAK_KEYS:
                 if key in info and key not in leftovers:
@@ -1114,7 +1118,8 @@ def _residual_metadata(path: str):
                 # For TIFF the main IFD holds STRUCTURAL tags (dimensions,
                 # compression, ...): those are not metadata. So we exclude TIFF from
                 # this check; its real metadata is checked on tag_v2 below.
-                if getattr(im, "format", None) != "TIFF" and len(im.getexif()) and "exif" not in leftovers:
+                if (not big and getattr(im, "format", None) != "TIFF" and len(im.getexif())
+                        and "exif" not in leftovers):
                     leftovers.append("exif")
             except Exception:
                 pass
@@ -1127,7 +1132,7 @@ def _residual_metadata(path: str):
                         leftovers.append(f"tiff:{t}")
     except Exception:
         return []
-    if _stealth_in_file(path):
+    if not big and _stealth_in_file(path):
         leftovers.append("stealth infotext (in the pixels)")
     return leftovers
 
@@ -1137,9 +1142,10 @@ _PNG_IMAGE_CHUNKS = {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"acTL", b"fcT
 
 
 def _png_text_keys(path: str):
-    """The keys of the text chunks of a PNG file ("exif" for an EXIF chunk), wherever they are
-    (also after the pixels), read from its list of chunks: nothing is decoded. Every other chunk
-    a cleaning removes (e.g. C2PA "caBX", an ICC profile "iCCP") is named "png:<type>"."""
+    """The keys of the text chunks of a PNG file ("exif" for an EXIF chunk), also after the
+    pixels, read from its list of chunks: nothing is decoded. Every other chunk a cleaning
+    removes (e.g. C2PA "caBX", an ICC profile "iCCP") is named "png:<type>", and anything after
+    the image's end (IEND), where Pillow stops reading (chunks or other bytes), "png:after end"."""
     keys = []
     try:
         with open(path, "rb") as fh:
@@ -1156,6 +1162,9 @@ def _png_text_keys(path: str):
                 elif kind == b"eXIf":
                     keys.append("exif")
                 elif kind == b"IEND":
+                    fh.seek(pos + 12 + length)
+                    if fh.read(1):
+                        keys.append("png:after end")
                     break
                 elif kind not in _PNG_IMAGE_CHUNKS:
                     keys.append("png:" + kind.decode("latin-1"))
@@ -1169,15 +1178,18 @@ def _png_text_keys(path: str):
 def _removable_metadata(path: str):
     """The metadata a new cleaning of the file would remove, found without decoding the image
     (quick enough for every clean copy of a folder, checked before its progress bar starts): what
-    Pillow reads when it opens the file (also an ICC profile), for a PNG every chunk besides the
-    image's own ones wherever it is (text, EXIF, C2PA, ...), for a JPEG or WebP every segment or
-    chunk besides the image and its JFIF or Adobe header (also those Pillow keeps out of its info:
-    IPTC, C2PA, and XMP on Pillow 9.5) and any data after the image's end, and for a TIFF its
-    text, XMP, IPTC, Photoshop, EXIF and GPS tags. Text hidden inside the image data itself is
-    not looked for (see _bare_jpeg_or_webp), nor a prompt hidden in the pixels: cleaning cannot
-    remove that. None when the file cannot be read (unknown, never "nothing to remove"),
-    unless it is a PNG with text chunks (e.g. one Pillow refuses to open: a huge compressed text,
-    a damaged chunk)."""
+    Pillow reads when it opens the file (also an ICC profile); for a PNG every chunk besides the
+    image's own ones, also after the pixels (text, EXIF, C2PA, ...), and anything after its end;
+    for a JPEG or WebP every segment or chunk besides the image and its JFIF or Adobe header (also
+    those Pillow keeps out of its info: IPTC, C2PA, and XMP on Pillow 9.5) and any data after the
+    image's end; for a GIF every comment, text or application block (the loop count aside) and
+    any data after its end; for a BMP any data after the size its header gives; for a TIFF, on
+    every page, the tags in _TIFF_META_TAGS (text such as the description, document and page
+    names or the Windows XP comment, XMP, IPTC, Photoshop, ICC, EXIF and GPS blocks). Other TIFF
+    tags are not looked at, nor text hidden inside the image data itself (see
+    _bare_jpeg_or_webp), nor a prompt hidden in the pixels: cleaning cannot remove that. None
+    when the file cannot be read (unknown, never "nothing to remove"), unless it is a PNG with
+    text chunks (e.g. one Pillow refuses to open: a huge compressed text, a damaged chunk)."""
     try:
         with Image.open(path) as im:
             leftovers = [key for key in _LEAK_KEYS + ("icc_profile",) if key in im.info]
@@ -1188,13 +1200,95 @@ def _removable_metadata(path: str):
                     leftovers.append(f"jpeg:{app}")
             if im.format in ("JPEG", "WEBP") and not leftovers and not _bare_jpeg_or_webp(path, text=False):
                 leftovers.append(f"{im.format.lower()}:extra data")  # e.g. data after the image's end
-            tagv2 = getattr(im, "tag_v2", None)
-            if tagv2:  # the TIFF tags checked by _residual_metadata, Photoshop (34377), EXIF and GPS blocks
-                leftovers += [f"tiff:{t}" for t in (270, 305, 315, 33432, 700, 33723, 37510, 34377, 34665, 34853)
-                              if t in tagv2]
+            if im.format == "GIF":
+                leftovers += [key for key in _gif_extra_blocks(path) if key not in leftovers]
+            elif im.format == "BMP" and _bmp_after_end(path):
+                leftovers.append("bmp:after end")
+            if getattr(im, "tag_v2", None) is not None:  # a TIFF: each page has its own tags
+                for page in range(min(getattr(im, "n_frames", 1), _MAX_FRAMES)):
+                    im.seek(page)  # reads the page's tags only
+                    leftovers += [f"tiff:{t}" for t in _TIFF_META_TAGS
+                                  if t in im.tag_v2 and f"tiff:{t}" not in leftovers]
     except Exception:
         return _png_text_keys(path) or None
     return leftovers
+
+
+# TIFF tags that hold text or metadata blocks (strip_file writes none of them): 269 DocumentName,
+# 270 ImageDescription, 271 Make, 272 Model, 285 PageName, 305 Software, 306 DateTime, 315 Artist,
+# 316 HostComputer, 700 XMP, 33432 Copyright, 33723 IPTC, 34377 Photoshop, 34665 EXIF, 34675 ICC,
+# 34853 GPS, 37510 UserComment, 37724 ImageSourceData (Photoshop layers), 40091-40095 the Windows
+# XP title, comment, author, keywords and subject.
+_TIFF_META_TAGS = (269, 270, 271, 272, 285, 305, 306, 315, 316, 700, 33432, 33723, 34377, 34665, 34675,
+                   34853, 37510, 37724, 40091, 40092, 40093, 40094, 40095)
+
+
+def _gif_extra_blocks(path: str):
+    """What a cleaning removes from a GIF file, read from its list of blocks (nothing is decoded),
+    also after the first frame, where Pillow does not read when it opens the file: a comment
+    ("gif:comment"), a plain text block ("gif:text") or an application block other than the loop
+    count ("gif:application", e.g. XMP), and anything that is not a block or comes after the end
+    ("gif:extra data", "gif:after end")."""
+    keys = []
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return keys
+
+    def table(flags):  # bytes of the colour table a descriptor's flags announce
+        return 3 << ((flags & 7) + 1) if flags & 0x80 else 0
+
+    def blocks_end(pos):  # past a series of data sub-blocks, ended by an empty one
+        while data[pos]:
+            pos += 1 + data[pos]
+        return pos + 1
+
+    try:
+        if data[:3] != b"GIF":
+            return keys
+        pos = 13 + table(data[10])
+        while True:
+            kind = data[pos]
+            if kind == 0x3B:  # the end
+                if pos + 1 < len(data):
+                    keys.append("gif:after end")
+                break
+            if kind == 0x2C:  # an image: its descriptor, colour table, LZW code size, data
+                pos = blocks_end(pos + 10 + table(data[pos + 9]) + 1)
+                continue
+            if kind != 0x21:
+                keys.append("gif:extra data")
+                break
+            label = data[pos + 1]
+            if label == 0xFE:
+                key = "gif:comment"
+            elif label == 0x01:
+                key = "gif:text"
+            elif label == 0xFF:
+                loop = data[pos + 2:pos + 14] in (b"\x0bNETSCAPE2.0", b"\x0bANIMEXTS1.0")
+                key = None if loop else "gif:application"
+            else:
+                key = None  # 0xF9: a frame's timing and transparency
+            if key and key not in keys:
+                keys.append(key)
+            pos = blocks_end(pos + 2)
+    except IndexError:  # cut short: there is nothing more to read
+        pass
+    return keys
+
+
+def _bmp_after_end(path: str) -> bool:
+    """True when a BMP file is longer than the size its header gives (e.g. a prompt added at the
+    end)."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(6)
+            size = os.fstat(fh.fileno()).st_size
+    except OSError:
+        return False
+    declared = int.from_bytes(head[2:6], "little")
+    return head[:2] == b"BM" and 0 < declared < size
 
 
 def _read_geninfo(path: str) -> str:
@@ -2367,12 +2461,17 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
             _log(f"Batch from Directory: not cleaned (format not supported here): {p}")
     # Names ending with the copy suffix are the clean copies of earlier runs. One without its
     # original next to it that still holds metadata a new cleaning would remove is not: it is
-    # named in the summary (and not cleaned, so that a re-run never copies the copies).
-    dirty = [c for c in copies if not os.path.isfile(_copy_original(c, suffix)) and _removable_metadata(c)]
+    # named in the summary (and not cleaned, so that a re-run never copies the copies), and so is
+    # one that cannot be read (None: unknown, never "nothing to remove").
+    checked = [(c, _removable_metadata(c)) for c in copies if not os.path.isfile(_copy_original(c, suffix))]
+    dirty = [c for c, found in checked if found != []]
+    damaged = {c for c, found in checked if found is None}
     if dirty:
-        _log(f"Batch from Directory: {len(dirty)} image(s) named like clean copies still hold metadata, left as they are")
+        _log(f"Batch from Directory: {len(dirty)} image(s) named like clean copies still hold metadata "
+             "or cannot be read, left as they are")
         for p in dirty:
-            _log(f"Batch from Directory: named like a clean copy, still holds metadata, left as it is: {p}")
+            why = "cannot be read" if p in damaged else "still holds metadata"
+            _log(f"Batch from Directory: named like a clean copy, {why}, left as it is: {p}")
     if not files:
         if copies:
             head = (f"No images to clean here: {len(copies)} image(s) have a name ending with the copy suffix "
@@ -2383,7 +2482,8 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
                     and _in_folder(skip_c, input_c, _dir_id(input_dir))):
                 head += (f" The dedicated folder <code>{html.escape(skip_dir)}</code> inside it is skipped: "
                          "it holds the clean copies.")
-        return _msg(head + _copies_block(dirty, suffix, input_dir) + _skipped_block(skipped, input_dir)
+        return _msg(head + _copies_block(dirty, suffix, input_dir, damaged)
+                    + _skipped_block(skipped, input_dir)
                     + _unreadable_block(unreadable, input_dir), "warn")
 
     # In dedicated-folder mode, if requested, recreate the source subfolder structure
@@ -2469,7 +2569,7 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
     _log(f"Batch from Directory: done — {ok}/{n} cleaned{again}, {len(errors)} error(s).")
 
     return _dir_report(ok, errors, residual, mode, suffix, len(files), reused, skipped, unreadable, input_dir,
-                       sidecars=sidecars, copies=len(copies), dirty=dirty, linked=linked)
+                       sidecars=sidecars, copies=len(copies), dirty=dirty, linked=linked, damaged=damaged)
 
 
 def pnginfo_clean(pil_image, fname=""):
@@ -2588,14 +2688,18 @@ def _skipped_block(skipped, top=None, why="format not supported here (AVIF, JXL,
     )
 
 
-def _copies_block(dirty, suffix, top=None):
+def _copies_block(dirty, suffix, top=None, damaged=()):
+    """damaged: those among dirty that cannot be read (e.g. a damaged file)."""
     if not dirty:
         return ""
-    rows = "".join(f"<li><code>{html.escape(_shown(p, top))}</code></li>" for p in dirty[:20])
+    why = " — cannot be read (e.g. a damaged file)"
+    rows = "".join(f"<li><code>{html.escape(_shown(p, top))}</code>{why if p in damaged else ''}</li>"
+                   for p in dirty[:20])
     extra = _more(dirty, top)
     return (
         f"<p>❗ Not cleaned: named like clean copies (suffix <code>{html.escape(suffix)}</code>), but "
-        f"metadata was detected and their original is not next to them; rename them to clean them "
+        f"metadata was detected (or they cannot be read) and their original is not next to them; "
+        f"any metadata in them is still there, rename them to clean them "
         f"({len(dirty)}):</p><ul>{rows}{extra}</ul>"
     )
 
@@ -2652,7 +2756,7 @@ def _batch_report(ok, errors, residual, total, out_dir, skipped=()):
 
 
 def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(), unreadable=(), top="",
-                sidecars=(), copies=0, dirty=(), linked=()):
+                sidecars=(), copies=0, dirty=(), linked=(), damaged=()):
     if mode == MODE_OVERWRITE:
         where = "overwriting the originals"
     elif mode == MODE_FOLDER:
@@ -2673,7 +2777,7 @@ def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(),
     kind = "err" if errors else ("warn" if residual or skipped or unreadable or sidecars or dirty or linked
                                  else "info")
     return _msg(head + _residual_block(residual, top) + _sidecar_block(list(sidecars), top)
-                + _hardlink_block(list(linked)) + _copies_block(list(dirty), suffix, top)
+                + _hardlink_block(list(linked)) + _copies_block(list(dirty), suffix, top, damaged)
                 + _skipped_block(list(skipped), top) + _unreadable_block(list(unreadable), top)
                 + _errors_block(errors), kind)
 

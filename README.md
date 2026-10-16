@@ -119,16 +119,19 @@ modes**:
   (`photo_CLEAN.jpg`), is left as it is and reported as an error, and no copy is made until it
   is renamed. Images whose name already ends with the suffix are skipped as clean copies: the
   summary counts them
-  and names any that still holds metadata a new cleaning would remove while its original is
-  not next to it (a prompt hidden in the pixels, which cleaning cannot remove, is reported
+  and names any that still holds metadata a new cleaning would remove, or that cannot be read
+  (e.g. a damaged file), while its original is not next to it (a prompt hidden in the pixels,
+  which cleaning cannot remove, is reported
   when the copy is made). The Image Browser button on such an image says it is already a
   clean copy instead of copying it again (one that still holds such metadata, or that cannot
   be read, gets a clean copy or an error message; the image itself stays intact).
   *The check for metadata a cleaning would remove* (here and for the dedicated folder) reads
   the file without decoding the picture: text fields, EXIF, XMP, IPTC, C2PA and ICC profiles,
-  every PNG chunk and JPEG segment besides the image's own, and data after the end of a JPEG or
-  WEBP. Text hidden inside the compressed image data itself is not looked for: to have such a
-  file cleaned, rename it (so that its name does not end with the suffix) or move it out of
+  every PNG chunk and JPEG segment besides the image's own, the comment and application blocks
+  of a GIF, the text and metadata tags of each TIFF page (e.g. its description, document or page
+  name), and data after the end of a PNG, JPEG, WEBP, GIF or BMP. Other TIFF tags and text
+  hidden inside the compressed image data itself are not looked for: to have such a file
+  cleaned, rename it (so that its name does not end with the suffix) or move it out of
   the dedicated folder.
 - **Overwrite the original image** → rewrites the file directly, no copies. The file keeps
   its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
@@ -223,11 +226,15 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   twice on a folder) adds no loss (except on a drive that reports no file ids, e.g. some
   network or cloud drives), and automatic cleaning leaves a JPEG or WEBP the web UI wrote
   without any metadata (the usual case with the checkbox on) exactly as saved. Such a file is
-  checked without decoding its whole picture: text placed where its image data ends (e.g. a
-  prompt put just before the end of a JPEG) is found and the file is encoded again, as are a
-  few progressive JPEGs (e.g. with fine stripes) whose image data looks like such text there;
-  text hidden elsewhere inside the compressed image data (e.g. in a JPEG coding table the
-  image never uses) stays in a file left as it is. A GIF
+  checked for text placed where its image data ends (e.g. a prompt put just before the end of
+  a JPEG): where 16 printable ASCII characters in a row end it, the picture is decoded with and
+  without them, and text found so gets the file encoded again, as do a few progressive JPEGs
+  (e.g. with fine stripes) whose image data looks like such text there, and a file with more
+  than six such places (it is encoded again without decoding it more). Text there that does not
+  end with 16 printable ASCII characters (e.g. one that ends with a line break or a NUL byte,
+  has accented letters near its end, or is stored as UTF-16) is not found, and text hidden
+  elsewhere inside the compressed image data (e.g. in a JPEG coding table the image never
+  uses) is not looked for: both stay in a file left as it is. A GIF
   animation without transparency whose frames each show at most 256 colours (e.g. made with
   Pillow, as most Stable Diffusion tools make them) keeps its exact colours; the GIF encoder
   reduces the colours of any other GIF again (one whose small update frames each carry their
@@ -241,8 +248,9 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   too, but its pixels are not turned, so it displays as it is stored.
 - **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop (a GIF
   that plays once still plays once, an APNG's still image for viewers without animation
-  support stays out of the animation, and APNG frames drawn over the frame before look as
-  they do in a browser); **multi-page TIFF** files keep every page and its
+  support stays out of the animation, and APNG frames, also those drawn over the frame
+  before or that clear their area when they end, look as they do in a browser);
+  **multi-page TIFF** files keep every page and its
   bit depth (e.g. 16-bit grayscale), each page upright. The PNG Info button is the
   exception: it saves an 8-bit PNG of the first frame, on AUTOMATIC1111 without
   transparency (see point 4).

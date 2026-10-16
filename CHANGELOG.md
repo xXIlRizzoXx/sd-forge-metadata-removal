@@ -62,10 +62,13 @@ versioning follows [SemVer](https://semver.org/).
   virtual drives) the overwrite mode still encodes it again (only file ids are trusted to
   tell that it is cleaned in place), and a clean copy that ends up empty or missing is always
   reported as an error. A file with text placed where its image data ends (e.g. a prompt put
-  just before the end of a JPEG or of a WEBP image chunk) is still encoded again, and so are a
-  few progressive JPEGs (e.g. with fine stripes) whose image data looks like such text there;
-  text hidden elsewhere inside the compressed image data (e.g. in a JPEG coding table the image
-  never uses) stays in a file left as it is.
+  just before the end of a JPEG or of a WEBP image chunk) that ends with 16 printable ASCII
+  characters is still encoded again, and so are a few progressive JPEGs (e.g. with fine
+  stripes) whose image data looks like such text there and a file with more than six such
+  places (each is checked by decoding the picture, so these are not decoded further). Text
+  there that does not end so (e.g. with a line break or a NUL byte, with accented letters near
+  its end, or stored as UTF-16) and text hidden elsewhere inside the compressed image data
+  (e.g. in a JPEG coding table the image never uses) stay in a file left as it is.
 - On a console that is not UTF-8 (e.g. the web UI output redirected to a file on
   Windows), *Single Image* and *Batch Process* no longer fail, and *PNG Info*, the Image
   Browser button and automatic cleaning no longer report false errors.
@@ -108,12 +111,15 @@ versioning follows [SemVer](https://semver.org/).
   pixels that change between frames (e.g. made with a recent Pillow).
 - **APNG** files whose still image is meant only for viewers without animation support
   keep it out of the animation (it became a visible first frame on every loop).
-- **APNG** frames drawn over the frame before (as optimized APNG stickers and some encoders
-  store them) look as they do in a browser: their half-transparent pixels came out darker
-  and more see-through, opaque areas under them let the background show through, in a
-  greyscale APNG with a colour key the pixels meant to show the frame below became holes or
-  patches of the key colour, and the first frame of an APNG with a still image for viewers
-  without animation support was drawn over that still image.
+- **APNG** frames look as they do in a browser. Frames drawn over the frame before (as
+  optimized APNG stickers and some encoders store them): their half-transparent pixels came
+  out darker and more see-through, opaque areas under them let the background show through,
+  in a greyscale APNG with a colour key the pixels meant to show the frame below became holes
+  or patches of the key colour, and the first frame of an APNG with a still image for viewers
+  without animation support was drawn over that still image. In any APNG, an area a frame
+  clears when it ends (*background* disposal) became opaque, in the first palette colour or
+  black, in palette, greyscale and RGB files instead of transparent, and that still image
+  showed through where the first frame of the animation does not reach.
 - An **animated PNG or WebP** that cannot be written back as an animation (e.g. on
   AUTOMATIC1111 an APNG frame shown for 65.5 seconds or more) is listed as an error and left
   as it is: it was saved as its first frame alone and reported as cleaned, so in overwrite
@@ -132,7 +138,8 @@ versioning follows [SemVer](https://semver.org/).
   value of the image library (Pillow) that the X/Y/Z plot script resets (grids and upscales
   over about 89 megapixels then failed to clean) and that another extension can raise to 1
   gigapixel (a crafted file of a few MB then passed). The extension now always refuses images
-  over about 268 megapixels itself, whatever other extensions set. Pillow itself still refuses
+  over about 268 megapixels itself, whatever other extensions set, and never decodes one (also
+  not to look for a prompt hidden in its pixels). Pillow itself still refuses
   images over about 179 megapixels unless the web UI or an extension has raised that value.
 - On **Linux/macOS**, cleaned images (also the originals rewritten by automatic cleaning or
   the overwrite mode) keep normal file permissions: they became readable only by their owner,
@@ -161,8 +168,9 @@ versioning follows [SemVer](https://semver.org/).
   holds no metadata a cleaning would remove, says so and makes no new copy: it made one more
   copy there on every click (`x_1.png`, `x_2.png`, …). One that still holds such metadata
   (text, EXIF, XMP, IPTC, C2PA, an ICC profile, any PNG chunk or JPEG segment besides the
-  image's own, data after the end of a JPEG or WEBP) still gets a clean copy; text hidden
-  inside the compressed image data itself is not looked for.
+  image's own, a GIF comment or application block, the text and metadata tags of each TIFF
+  page, data after the end of a PNG, JPEG, WEBP, GIF or BMP) still gets a clean copy; other
+  TIFF tags and text hidden inside the compressed image data itself are not looked for.
 - **Batch from Directory** on a folder that contains the dedicated folder (e.g. the images
   root) skips it also when the path is typed another way (a lowercase drive letter, through
   a junction or a symlink, and on **macOS**, whose usual volume ignores letter case, another
@@ -231,7 +239,8 @@ versioning follows [SemVer](https://semver.org/).
   dedicated folder: text hidden inside the compressed image data itself is not looked for), or
   that cannot be read (e.g. a damaged file, or a PNG whose compressed text is over 1 MiB once
   unpacked), still gets a clean copy or an error message, not "already a clean copy"; *Batch
-  from Directory* names it among the copies that still hold metadata.
+  from Directory* names it among the copies that still hold metadata, one that cannot be read
+  with a note that says so.
 - A **copy suffix** with a path separator or another character file names cannot hold (e.g.
   `\..\x`, `/x`, `:x`) now falls back to `_clean`: the copies were written into another
   folder, even outside the images root, all onto the same file.
