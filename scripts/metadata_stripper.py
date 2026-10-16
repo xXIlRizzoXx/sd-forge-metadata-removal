@@ -291,7 +291,7 @@ def _tiff_depth_lost(im: Image.Image) -> bool:
         return False
 
 
-def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None):
+def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, over: bool = False):
     """Extract ALL frames of an animated image, cleaned of metadata.
 
     Caps the frame count and the total pixels so a malicious animated image
@@ -299,12 +299,20 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None):
     keep_mode (the pages of a multi-page TIFF): each page keeps its own mode and
     size, e.g. 16-bit grayscale, instead of becoming RGBA.
     grey_key: the colour key of a 1/2/4-bit greyscale APNG, scaled as Pillow holds its pixels.
+    over: an APNG with frames drawn OVER the one before (_apng_blends_over). Pillow draws those
+    as a paste with a mask, which also mixes the alpha (half-transparent pixels come out darker
+    and more see-through) and ignores a grey colour key: such an APNG is drawn here instead, as
+    the PNG specification does, on a canvas that starts clear.
     """
     n = getattr(im, "n_frames", 1)
     if n > _MAX_FRAMES:
         raise ValueError(f"Animated image has too many frames ({n} > {_MAX_FRAMES}).")
     frames, durations = [], []
     budget = _MAX_ANIM_TOTAL_PIXELS
+    # Pillow's own drawing is turned off through its blend_op attribute (Pillow 9.5 to 12): where
+    # it has none, Pillow's frames are used as before.
+    canvas = Image.new("RGBA", im.size) if over and hasattr(im, "blend_op") else None
+    first = 1 if im.info.get("default_image") else 0  # the still image is not part of the animation
     for i in range(n):
         im.seek(i)
         w, h = im.size
@@ -322,12 +330,51 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None):
             continue
         if grey_key is not None:
             im.info["transparency"] = grey_key  # after every seek: going back to frame 0 restores the stored key
+        if canvas is not None:
+            blend, disposal = im.info.get("blend"), im.info.get("disposal")
+            box = im.info.get("bbox") or (0, 0) + im.size
+            im.blend_op = 0  # SOURCE: the frame's own pixels inside box, not Pillow's mix
         frame = im.convert("RGBA")
+        if canvas is not None and i >= first:
+            part = frame.crop(box)
+            before = canvas.copy() if disposal == 2 else None  # 2: the canvas is given back after it
+            if blend == 1 and i > first:
+                canvas.alpha_composite(part, box[:2])
+            else:  # SOURCE, and the first frame (drawn on a clear canvas)
+                canvas.paste(part, box[:2])
+            frame = canvas.copy()
+            if disposal == 1:  # BACKGROUND: the frame's area is cleared to fully transparent
+                canvas.paste((0, 0, 0, 0), box)
+            elif before is not None:
+                canvas = before
         clean = Image.new("RGBA", frame.size)
         clean.paste(frame)
         frames.append(clean)
         durations.append(im.info.get("duration", 100))
     return frames, durations
+
+
+def _apng_blends_over(path: str) -> bool:
+    """True if an APNG has a frame drawn OVER the one before (an fcTL chunk with blend_op 1)."""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(8) != _PNG_SIGNATURE:
+                return False
+            while True:
+                head = fh.read(8)
+                if len(head) < 8:
+                    return False
+                length, kind = struct.unpack(">I4s", head)
+                if kind == b"IEND":
+                    return False
+                if kind == b"fcTL" and length >= 26:
+                    if fh.read(26)[25:26] == b"\x01":
+                        return True
+                    fh.seek(length - 26 + 4, 1)
+                else:
+                    fh.seek(length + 4, 1)  # the chunk and its CRC
+    except (OSError, ValueError):
+        return False
 
 
 # Formats that support multiple frames (for animated images)
@@ -783,7 +830,9 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             depth = _png_grey_depth(src_path) if src_format == "PNG" and isinstance(key, int) else 0
             top = (1 << depth) - 1
             grey_key = (key & top) * (255 // top) if depth in (1, 2, 4) else None
-            frames, durations = _clean_frames(im, keep_mode=kind in (".tiff", ".tif"), grey_key=grey_key)
+            over = src_format == "PNG" and _apng_blends_over(src_path)
+            frames, durations = _clean_frames(im, keep_mode=kind in (".tiff", ".tif"), grey_key=grey_key,
+                                              over=over)
         else:
             if src_format == "TIFF" and _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)

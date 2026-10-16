@@ -96,6 +96,12 @@ versioning follows [SemVer](https://semver.org/).
   pixels that change between frames (e.g. made with a recent Pillow).
 - **APNG** files whose still image is meant only for viewers without animation support
   keep it out of the animation (it became a visible first frame on every loop).
+- **APNG** frames drawn over the frame before (as optimized APNG stickers and some encoders
+  store them) look as they do in a browser: their half-transparent pixels came out darker
+  and more see-through, opaque areas under them let the background show through, in a
+  greyscale APNG with a colour key the pixels meant to show the frame below became holes or
+  patches of the key colour, and the first frame of an APNG with a still image for viewers
+  without animation support was drawn over that still image.
 - An **animated PNG or WebP** that cannot be written back as an animation (e.g. on
   AUTOMATIC1111 an APNG frame shown for 65.5 seconds or more) is listed as an error and left
   as it is: it was saved as its first frame alone and reported as cleaned, so in overwrite

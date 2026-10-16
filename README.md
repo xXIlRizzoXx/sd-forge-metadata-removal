@@ -217,7 +217,8 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   too, but its pixels are not turned, so it displays as it is stored.
 - **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop (a GIF
   that plays once still plays once, an APNG's still image for viewers without animation
-  support stays out of the animation); **multi-page TIFF** files keep every page and its
+  support stays out of the animation, and APNG frames drawn over the frame before look as
+  they do in a browser); **multi-page TIFF** files keep every page and its
   bit depth (e.g. 16-bit grayscale), each page upright. The PNG Info button is the
   exception: it saves an 8-bit PNG of the first frame, on AUTOMATIC1111 without
   transparency (see point 4).

@@ -981,6 +981,100 @@ class CoreCleaning(Base):
                     see_through = [[a == 0 for a in data[3::4]] for _mode, _size, data in pages(dst, "RGBA")]
                     self.assertEqual(see_through, [([True] * 4 + [False] * 4) * 2, ([True] * 2 + [False] * 6) * 2])
 
+    def test_apng_frames_drawn_over_the_previous_one_keep_their_look(self):
+        # An APNG frame with fcTL blend_op 1 (OVER) is drawn over the one before. Pillow decodes
+        # it as a paste with a mask, which mixes the alpha too: half-transparent pixels came out
+        # darker and more see-through, and opaque areas let the background show through. In a
+        # greyscale frame with a colour key the keyed pixels became holes instead of showing the
+        # frame below. Every frame must look as the PNG specification (and a browser) draws it.
+        def over(d, s):  # straight-alpha "source over destination"
+            sa, da = s[3] / 255, d[3] / 255
+            a = sa + da * (1 - sa)
+            if not a:
+                return (0, 0, 0, 0)
+            return tuple(round((s[k] * sa + d[k] * da * (1 - sa)) / a) for k in range(3)) + (round(a * 255),)
+
+        def fctl(seq, box, dispose, blend):  # box: x, y, width, height; 1/10 s
+            x, y, w, h = box
+            return png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, w, h, x, y, 1, 10, dispose, blend))
+
+        def rows(depth, samples):  # one row, filter 0; samples are flat channel values
+            if depth == 8:
+                return b"\x00" + bytes(samples)
+            bits = "".join(format(v, f"0{depth}b") for v in samples)
+            bits += "0" * (-len(bits) % 8)
+            return b"\x00" + int(bits, 2).to_bytes(len(bits) // 8, "big")
+
+        def flat(pixels):
+            return [v for p in pixels for v in (p if isinstance(p, tuple) else (p,))]
+
+        clear, red, white = (0, 0, 0, 0), (255, 0, 0, 255), (255, 255, 255, 255)
+        green, blue = (0, 255, 0, 128), (0, 0, 255, 128)
+        o, k = 255, 0
+        cases = {  # name: (depth, colour type, extra chunks, hidden still image, frames, expected frames)
+            "rgba": (8, 6, b"", None,
+                     [((0, 0, 2, 1), 0, 0, [clear, red]), ((0, 0, 2, 1), 0, 1, [green, green])],
+                     [[clear, red], [green, over(red, green)]]),
+            # background disposal, then a part of the canvas drawn over and given back (previous)
+            "rgba disposal": (8, 6, b"", None,
+                              [((0, 0, 2, 1), 1, 0, [red, red]), ((1, 0, 1, 1), 2, 1, [green]),
+                               ((0, 0, 1, 1), 0, 1, [blue])],
+                              [[red, red], [clear, green], [blue, clear]]),
+            "binary alpha": (8, 6, b"", None,  # already right before: must stay so
+                             [((0, 0, 2, 1), 0, 0, [clear, red]), ((0, 0, 2, 1), 0, 1, [(0, 255, 0, 255), clear])],
+                             [[clear, red], [(0, 255, 0, 255), red]]),
+            "palette": (8, 3, png_chunk(b"PLTE", bytes((0, 0, 0, 255, 0, 0, 0, 255, 0)))
+                        + png_chunk(b"tRNS", bytes((0, 255, 128))), None,
+                        [((0, 0, 2, 1), 0, 0, [0, 1]), ((0, 0, 2, 1), 0, 1, [2, 2])],
+                        [[clear, red], [green, over(red, green)]]),
+            "grey key 8-bit": (8, 0, png_chunk(b"tRNS", struct.pack(">H", 200)), None,
+                               [((0, 0, 2, 1), 0, 0, [170, 170]), ((0, 0, 2, 1), 0, 1, [200, 85])],
+                               [[(170, 170, 170, o)] * 2, [(170, 170, 170, o), (85, 85, 85, o)]]),
+            "grey key 2-bit": (2, 0, png_chunk(b"tRNS", struct.pack(">H", 3)), None,
+                               [((0, 0, 2, 1), 0, 0, [2, 2]), ((0, 0, 2, 1), 0, 1, [3, 1])],
+                               [[(170, 170, 170, o)] * 2, [(170, 170, 170, o), (85, 85, 85, o)]]),
+            "rgb key": (8, 2, png_chunk(b"tRNS", struct.pack(">3H", 0, 0, 0)), None,  # already right
+                        [((0, 0, 2, 1), 0, 0, [(255, 0, 0), (0, 0, 255)]),
+                         ((0, 0, 2, 1), 0, 1, [(k, k, k), (0, 255, 0)])],
+                        [[red, (0, 0, 255, o)], [red, (0, 255, 0, o)]]),
+            # the animation starts on a clear canvas, not on the still image shown without APNG support
+            "hidden still": (8, 6, b"", [white, white],
+                             [((0, 0, 2, 1), 0, 1, [green, red]), ((0, 0, 1, 1), 0, 1, [blue])],
+                             [[white, white], [green, red], [over(green, blue), red]]),
+        }
+        for name, (depth, ctype, extra, still, frames, want) in cases.items():
+            data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, depth, ctype, 0, 0, 0))
+                    + png_chunk(b"acTL", struct.pack(">II", len(frames), 0)) + extra
+                    + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B))
+            if still:
+                data += png_chunk(b"IDAT", zlib.compress(rows(depth, flat(still))))
+            seq = 0
+            for i, (box, dispose, blend, pixels) in enumerate(frames):
+                data += fctl(seq, box, dispose, blend)
+                seq += 1
+                body = zlib.compress(rows(depth, flat(pixels)))
+                if i or still:
+                    data += png_chunk(b"fdAT", struct.pack(">I", seq) + body)
+                    seq += 1
+                else:
+                    data += png_chunk(b"IDAT", body)
+            src = self.path("in", f"over-{name.replace(' ', '-')}.png")
+            with open(src, "wb") as fh:
+                fh.write(data + png_chunk(b"IEND", b""))
+            for dst in (self.path("out", os.path.basename(src)), src):  # a copy, then in place
+                with self.subTest(name, dst=dst):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    got = [[tuple(px[j:j + 4]) for j in range(0, len(px), 4)] for _m, _s, px in pages(dst, "RGBA")]
+                    self.assertEqual(len(got), len(want))
+                    for i, (g_frame, w_frame) in enumerate(zip(got, want)):
+                        for g, w in zip(g_frame, w_frame):
+                            near = abs(g[3] - w[3]) <= 1 and (not w[3] or max(abs(g[c] - w[c]) for c in range(3)) <= 2)
+                            self.assertTrue(near, f"frame {i}: {g_frame} instead of {w_frame}")
+                    if still:
+                        with Image.open(dst) as out:
+                            self.assertTrue(out.info.get("default_image"))
+
     def test_16bit_colour_png_keeps_its_16_bits(self):
         # Pillow holds 16-bit RGB, RGBA and grey+alpha only with 8 bits per sample: the low
         # byte of every sample was lost, although the PNG rewrite is documented as lossless.
