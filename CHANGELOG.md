@@ -60,7 +60,11 @@ versioning follows [SemVer](https://semver.org/).
   mode on every run or click. On a drive that reports no file ids (some network, cloud or
   virtual drives) the overwrite mode still encodes it again (only file ids are trusted to
   tell that it is cleaned in place), and a clean copy that ends up empty or missing is always
-  reported as an error.
+  reported as an error. A file with text placed where its image data ends (e.g. a prompt put
+  just before the end of a JPEG or of a WEBP image chunk) is still encoded again, and so are a
+  few progressive JPEGs (e.g. with fine stripes) whose image data looks like such text there;
+  text hidden elsewhere inside the compressed image data (e.g. in a JPEG coding table the image
+  never uses) stays in a file left as it is.
 - On a console that is not UTF-8 (e.g. the web UI output redirected to a file on
   Windows), *Single Image* and *Batch Process* no longer fail, and *PNG Info*, the Image
   Browser button and automatic cleaning no longer report false errors.
@@ -80,6 +84,9 @@ versioning follows [SemVer](https://semver.org/).
   listed as an error: it was rewritten with 8 bits per sample (only the high byte of each)
   and reported as cleaned, so in overwrite mode the 16-bit original was lost. 16-bit
   grayscale TIFF pages still keep their depth.
+- A **16-bit animated PNG** (e.g. exported by a video tool) is left as it is and listed as an
+  error too: its frames were rewritten with 8 bits per sample (and an alpha channel) and
+  reported as cleaned. A 16-bit PNG with a single frame keeps its 16 bits.
 - **Transparency** stored as a PNG colour key (common for optimized logos and icons, also
   in 1-, 2- and 4-bit greyscale files) and the alpha channel of 32-bit BMP files are kept
   (the transparent areas became opaque).
@@ -148,7 +155,9 @@ versioning follows [SemVer](https://semver.org/).
   image already in the dedicated folder (e.g. shown in the Image Browser's *Others* tab) that
   holds no metadata a cleaning would remove, says so and makes no new copy: it made one more
   copy there on every click (`x_1.png`, `x_2.png`, …). One that still holds such metadata
-  still gets a clean copy.
+  (text, EXIF, XMP, IPTC, C2PA, an ICC profile, any PNG chunk or JPEG segment besides the
+  image's own, data after the end of a JPEG or WEBP) still gets a clean copy; text hidden
+  inside the compressed image data itself is not looked for.
 - **Batch from Directory** on a folder that contains the dedicated folder (e.g. the images
   root) skips it also when the path is typed another way (a lowercase drive letter, through
   a junction or a symlink, and on **macOS**, whose usual volume ignores letter case, another
@@ -159,11 +168,18 @@ versioning follows [SemVer](https://semver.org/).
   **videos** it finds (`.mp4`, `.mkv`: Forge Neo's Wan videos keep the prompt in their
   metadata, and only automatic cleaning cleans them): they were skipped without a word and
   the summary looked complete.
+- **Batch from Directory**, the Image Browser button and the upload boxes clean JPEG files
+  named `.jfif` or `.jpe` (as web browsers on Windows often save them) and animated PNG files
+  named `.apng`: *Batch from Directory* skipped them without a word ("No supported images
+  found" when they were alone) and they kept the prompt.
 - **Batch from Directory** with *Include subfolders*: a folder reached through a junction or
   a symlink is scanned once (the same images were cleaned twice, up to 64 times with a link
   to a parent folder), subfolders that are directory symlinks (usual on Linux/macOS) are
   scanned too (their images kept the prompt), and a drive root is refused also through a
-  link (a link to a whole drive inside the folder is not followed).
+  link (a link to a whole drive inside the folder is not followed). A link to a folder above
+  the scanned one (e.g. a junction inside a day folder that leads to `txt2img-images`) is
+  listed among the folders not scanned instead of followed: the images of the other folders
+  in it, outside the chosen folder, were cleaned too (in overwrite mode rewritten).
 - **Batch from Directory**: subfolders that cannot be read (no permission, a broken link or a
   directory symlink whose target is missing, a disconnected drive) are listed with a warning
   (the summary said "errors: 0"), and an input folder that cannot be read gives the same error
@@ -206,10 +222,11 @@ versioning follows [SemVer](https://semver.org/).
 - **Copy mode**: the Image Browser **Delete metadata** button on a clean copy (the Image
   Browser lists it next to its original) says it is already a clean copy: it wrote a copy of
   the copy, `a_clean_clean.png` (and `a_clean_clean_clean.png` when that one was clicked in
-  turn, and so on). A copy-named image that still holds metadata, or that cannot be read
-  (e.g. a damaged file, or a PNG whose compressed text is over 1 MiB once unpacked), still
-  gets a clean copy or an error message, never "already a clean copy"; *Batch from Directory*
-  names such a PNG among the copies that still hold metadata.
+  turn, and so on). A copy-named image that still holds metadata (the same check as in the
+  dedicated folder: text hidden inside the compressed image data itself is not looked for), or
+  that cannot be read (e.g. a damaged file, or a PNG whose compressed text is over 1 MiB once
+  unpacked), still gets a clean copy or an error message, not "already a clean copy"; *Batch
+  from Directory* names it among the copies that still hold metadata.
 - A **copy suffix** with a path separator or another character file names cannot hold (e.g.
   `\..\x`, `/x`, `:x`) now falls back to `_clean`: the copies were written into another
   folder, even outside the images root, all onto the same file.
@@ -218,6 +235,10 @@ versioning follows [SemVer](https://semver.org/).
   *Batch from Directory* file and Image Browser click failed, and each upload went to a new
   temporary folder outside the images root. When the dedicated folder really cannot be
   created, uploads now share one temporary folder instead of a new one on every click.
+- A **dedicated folder name** of your own whose folder in the images root is a junction or a
+  symlink (e.g. the copies moved to another disk) is now used, as the default name already
+  was: it was ignored without a word, the copies went to a new `Metadata Removal` folder, and
+  *Batch from Directory* on the images root cleaned the old copies again into it.
 - A **dedicated folder name** that is not text in the settings (e.g. a number in
   `config.json` edited by hand, or set through the API) now counts as `Metadata Removal`:
   every upload, the PNG Info button and every *Batch from Directory* run, in any save mode,

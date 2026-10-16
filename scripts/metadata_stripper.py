@@ -42,11 +42,12 @@ What it adds:
          cannot show);
        - Batch Process       → cleans several uploaded images (saved into the dedicated
          folder, also downloadable; an upload it cannot clean is named in the summary);
-       - Batch from Directory → cleans every image in a folder on disk (with
-         subfolders: also those reached through a junction or a symlink, each
-         folder once). Images in a format it cannot clean (AVIF, JXL, HEIF), videos
-         (cleaned by auto-clean only) and folders it cannot read are listed in the
-         summary; every file the summary names (e.g. an image that failed or still
+       - Batch from Directory → cleans every image in a folder on disk, also JPEG files
+         named .jfif or .jpe and animated PNG files named .apng (with subfolders: also those
+         reached through a junction or a symlink, each folder once; a link to a folder above
+         the scanned one is listed, not followed). Images in a format it cannot clean
+         (AVIF, JXL, HEIF), videos (cleaned by auto-clean only) and folders it cannot read
+         are listed in the summary; every file the summary names (e.g. an image that failed or still
          holds metadata) is named with its subfolder (all of them in the console).
          Disabled when the web UI is launched with --hide-ui-dir-config.
      The tab works with Gradio 3 (AUTOMATIC1111) and Gradio 4 (Forge Neo); on AUTOMATIC1111
@@ -77,7 +78,9 @@ three modes (an unknown value counts as the default):
     at the top of the folder: one image cleaned both ways gets a copy in each place), and
     two operations running at the same time never take the same name. The Image Browser
     button on an image already in the dedicated folder makes no new copy of it (one that
-    still holds metadata a cleaning would remove gets a clean copy).
+    still holds metadata a cleaning would remove gets a clean copy: see _removable_metadata for
+    what is looked at; text hidden inside the compressed image data is not). A junction or
+    symlink the user put in the images root under the folder's name is followed.
   - "Save a clean copy in the same folder": the copy has a suffix in its name (a file already
     under that name is replaced only when it can be a clean copy made here: one with metadata
     of its own, or on Windows one named so in another letter case, is reported as an error and
@@ -85,7 +88,8 @@ three modes (an unknown value counts as the default):
     as clean copies (the summary counts them
     and names any that still holds metadata a new cleaning would remove, without its
     original next to it; the Image Browser button makes no copy of a clean copy, but one
-    that holds such metadata or cannot be read is copied clean or reported as an error).
+    that holds such metadata or cannot be read is copied clean or reported as an error; text
+    hidden inside the compressed image data is not looked for, as in the dedicated folder).
   - "Overwrite the original image": a <name>.txt next to an image that still holds the
     prompt (the web UI's "save_txt" file) is reported, never deleted; the image keeps
     its modification date (and on Windows its Hidden flag), a file symlink has the image
@@ -119,15 +123,19 @@ its depth):
   - The alpha (transparency) channel, when present, also as a PNG colour key or
     in a 32-bit BMP.
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
-    is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, is
-    reported as an error and left as it is); JPEG keeps its own quality settings
+    is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, and a 16-bit
+    animated PNG, whose frames are rebuilt with 8, are reported as an error and left as they
+    are); JPEG keeps its own quality settings
     (quantization tables, subsampling) and its progressive layout, with coding tables made
     for the image (about its size; a subsampling Pillow cannot write, 4:4:0 or 4:1:1, and a
     4:2:2 photo turned upright by its orientation get every colour sample, 4:4:4, and may
     grow a little); lossy WebP is re-encoded at quality 95 (a JPEG
     or WebP that already holds nothing but the image is not encoded again when it is
     cleaned in place, by the overwrite mode (not on a drive that reports no file ids, e.g.
-    some network or cloud drives) or by auto-clean, so cleaning it again adds no loss); a
+    some network or cloud drives) or by auto-clean, so cleaning it again adds no loss: text
+    placed where its image data ends is found and the file is encoded again, as are a few
+    progressive JPEGs whose image data looks like such text there, but text hidden elsewhere
+    inside the image data, e.g. in a JPEG table the image never uses, stays); a
     GIF animation without transparency whose frames each show at most
     256 colours keeps its exact colours (the GIF encoder reduces
     the colours of any other GIF again, e.g. one with transparency or one whose update
@@ -157,6 +165,7 @@ from __future__ import annotations
 import html
 import io
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -202,8 +211,10 @@ def _log(msg: str) -> None:
 # ---------------------------------------------------------------------------
 # Supported formats
 # ---------------------------------------------------------------------------
-SUPPORTED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".gif"}
-_IMG_TYPES = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".gif"]
+# .jfif: the name web browsers on Windows often give a downloaded JPEG.
+SUPPORTED_EXTS = {".png", ".apng", ".jpg", ".jpeg", ".jpe", ".jfif", ".webp", ".bmp", ".tiff", ".tif", ".gif"}
+_IMG_TYPES = [".png", ".apng", ".jpg", ".jpeg", ".jpe", ".jfif", ".webp", ".bmp", ".tiff", ".tif", ".gif"]
+_JPEG_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif")
 # The upload boxes of Gradio 4 check a dropped file's extension letter case included (IMG_1234.JPG).
 _IMG_TYPES += [e.upper() for e in _IMG_TYPES]
 # Image formats the web UI can save (Forge Neo: AVIF, JXL, HEIF, with the prompt in the EXIF of
@@ -277,6 +288,8 @@ def _build_clean_static(src: Image.Image) -> Image.Image:
 
 _TIFF_DEEP_ERROR = ("16-bit colour TIFF (more than 8 bits per sample): it cannot be rewritten here "
                     "without losing its bit depth, so it is left as it is")
+_APNG_DEEP_ERROR = ("16-bit animated PNG: its frames cannot be rewritten here without losing their "
+                    "bit depth, so it is left as it is")
 
 
 def _tiff_depth_lost(im: Image.Image) -> bool:
@@ -445,10 +458,85 @@ def _webp_flag_alpha(path: str) -> None:
             fh.write(bytes((head[20] | 0x10,)))
 
 
-def _bare_jpeg_or_webp(path: str) -> bool:
+# Text where a decoder stops reading the image data (before a JPEG marker, at the end of a WebP
+# image chunk): a crafted file can keep a prompt there and still show its picture. The image data
+# of ordinary files can end with such a run too (e.g. a flat or striped area, whose blocks all
+# give the same bytes), so a run counts as text only once _not_image_data confirms it.
+_TEXT_TAIL = re.compile(rb"[\x20-\x7e]{16}")
+
+
+def _decoded_frames(data: bytes):
+    """(mode, size, pixels) of each frame of the image file held in data, within the limits of
+    a cleaning (ValueError beyond them)."""
+    with Image.open(io.BytesIO(data)) as im:
+        n = getattr(im, "n_frames", 1)
+        if n > _MAX_FRAMES:
+            raise ValueError(f"Animated image has too many frames ({n} > {_MAX_FRAMES}).")
+        budget = _MAX_ANIM_TOTAL_PIXELS
+        for i in range(n):
+            im.seek(i)
+            _check_bomb(im.size)
+            budget -= im.size[0] * im.size[1]
+            if budget < 0:
+                raise ValueError("Animated image exceeds the total-pixel safety budget.")
+            yield im.mode, im.size, im.tobytes()
+
+
+def _not_image_data(data: bytes, end: int, sizes=()) -> bool:
+    """True when the 16 bytes that end at offset `end` of the image file held in data carry
+    nothing of its picture: without them (each RIFF size at the offsets in `sizes` made 16
+    smaller) it decodes to the same frames. True too when the file itself does not decode
+    within the limits of a cleaning (it is then rewritten, or reported, as any other)."""
+    cut = bytearray(data[:end - 16] + data[end:])
+    for at in sizes:
+        cut[at:at + 4] = (int.from_bytes(cut[at:at + 4], "little") - 16).to_bytes(4, "little")
+    whole, other = _decoded_frames(data), _decoded_frames(bytes(cut))
+    try:
+        while True:
+            try:
+                frame = next(whole, None)
+            except Exception:
+                return True
+            try:
+                if next(other, None) != frame:
+                    return False
+            except Exception:  # those bytes are needed to decode the picture
+                return False
+            if frame is None:
+                return True
+    finally:
+        whole.close()
+        other.close()
+
+
+def _read_all(fh) -> bytes:
+    fh.seek(0)
+    return fh.read()
+
+
+def _text_at_end(fh, chunks, parents=()) -> bool:
+    """True when an image chunk (VP8, VP8L, ALPH) among chunks (from _riff_chunks; inside the
+    chunks whose data starts at the offsets in parents) ends with text (_TEXT_TAIL) that is not
+    image data."""
+    for kind, start, n in chunks:
+        if kind in (b"VP8 ", b"VP8L", b"ALPH") and n >= 16:
+            fh.seek(start + n - 16)
+            if _TEXT_TAIL.fullmatch(fh.read(16)) and _not_image_data(
+                    _read_all(fh), start + n, [4, start - 4] + [at - 4 for at in parents]):
+                return True
+    return False
+
+
+def _bare_jpeg_or_webp(path: str, text: bool = True) -> bool:
     """True for a JPEG or WebP file that holds the image and nothing else: no EXIF, XMP, ICC
-    profile, comment or any other extra segment or chunk (as the web UI writes these formats
-    when it has no infotext, and as strip_file writes them). Anything unexpected gives False."""
+    profile, comment or any other extra segment or chunk, nothing after the image's end (as the
+    web UI writes these formats when it has no infotext, and as strip_file writes them), and no
+    text where the image data ends (before a JPEG marker or restart marker, at the end of a WebP
+    image chunk): 16 printable characters there that the picture decodes the same without.
+    Anything unexpected gives False. Bytes elsewhere inside the compressed image data (e.g. in
+    a JPEG table the image never uses) are not looked at. text=False: that text is not looked
+    for either (nothing is decoded; a few ordinary progressive JPEGs, also written by
+    strip_file, look like they hold such text)."""
     try:
         with open(path, "rb") as fh:
             size = os.fstat(fh.fileno()).st_size
@@ -469,6 +557,9 @@ def _bare_jpeg_or_webp(path: str) -> bool:
                         i = data.find(b"\xff", pos - start)
                         while i != -1:  # in the image data a 0xFF byte is followed by 0 or RSTn
                             code = data[i + 1:i + 2]
+                            if (text and code != b"\x00" and i - 16 >= pos - start and _TEXT_TAIL.fullmatch(data, i - 16, i)
+                                    and _not_image_data(_read_all(fh), start + i)):
+                                return False  # text between this scan's image data and a marker
                             if code == b"\xd9":
                                 return i + 2 == len(data)
                             if not (code == b"\x00" or b"\xd0" <= code <= b"\xd7"):
@@ -490,18 +581,20 @@ def _bare_jpeg_or_webp(path: str) -> bool:
                 chunks = _riff_chunks(fh, 12, size) if int.from_bytes(head[4:8], "little") + 8 == size else None
                 kinds = [kind for kind, _start, _n in chunks or ()]
                 if kinds in ([b"VP8 "], [b"VP8L"]):  # one image chunk, nothing else
-                    return True
+                    return not (text and _text_at_end(fh, chunks))
                 if kinds[:1] != [b"VP8X"] or chunks[0][2] != 10:
                     return False
                 fh.seek(chunks[0][1])
                 flags = fh.read(1)[0]  # alpha 0x10, animation 0x02 (ICC 0x20, EXIF 0x08, XMP 0x04)
                 if flags == 0x10:  # a still image with transparency
-                    return kinds[1:] == [b"ALPH", b"VP8 "]
+                    return kinds[1:] == [b"ALPH", b"VP8 "] and not (text and _text_at_end(fh, chunks))
                 if flags not in (0x02, 0x12) or kinds[1:2] != [b"ANIM"] or chunks[1][2] != 6 or len(kinds) < 3:
                     return False
                 for kind, start, n in chunks[2:]:  # the frames: a 16-byte header, then the image
                     frame = _riff_chunks(fh, start + 16, start + n) if kind == b"ANMF" and n > 16 else None
                     if [k for k, _start, _n in frame or ()] not in ([b"VP8 "], [b"VP8L"], [b"ALPH", b"VP8 "]):
+                        return False
+                    if text and _text_at_end(fh, frame, (start,)):
                         return False
                 return True
     except (OSError, ValueError, IndexError):
@@ -773,7 +866,9 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     Returns False when the file is left as it is: cleaned in place, a JPEG or WebP that holds
     nothing but the image (as written here) is not encoded again, which would only lose detail
     (except on a drive that reports no file ids: only they are trusted to tell it is cleaned in
-    place).
+    place). Text placed where its image data ends counts as more than the image (it is then
+    encoded again); text hidden elsewhere inside the image data stays (see _bare_jpeg_or_webp).
+    A 16-bit animated PNG raises ValueError (its frames would be rebuilt with 8 bits per sample).
     """
     ext = (ext or os.path.splitext(dst_path)[1]).lower()
     try:  # the same file (in place, or through a link): its dates are given back (_keep_file_dates)
@@ -810,8 +905,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             see_through = "transparency" in im.info or (
                 im.mode in ("RGBA", "LA", "PA") and im.getchannel("A").getextrema()[0] < 255)
             animated = getattr(im, "n_frames", 1) > 1
-            kind = ".png" if ((see_through and ext in (".jpg", ".jpeg"))
-                              or (animated and ext in (".jpg", ".jpeg", ".bmp"))) else ext
+            kind = ".png" if ((see_through and ext in _JPEG_EXTS)
+                              or (animated and ext in _JPEG_EXTS + (".bmp",))) else ext
         # A JPEG keeps its own quantization tables and subsampling (no added loss from a
         # different quality) and its progressive layout.
         qtables = getattr(im, "quantization", None) if src_format in ("JPEG", "MPO") else None
@@ -821,6 +916,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
         is_anim = (getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1
                    and src_format != "MPO")
         if is_anim:
+            if src_format == "PNG" and (_png16_colour(src_path) or _png_grey_depth(src_path) == 16):
+                raise ValueError(_APNG_DEEP_ERROR)  # the frames are rebuilt as 8-bit RGBA
             loop = im.info.get("loop")  # None: a GIF without a loop block plays once
             # APNG whose still (IDAT) image is not part of the animation: read at frame 0.
             hidden_default = bool(im.info.get("default_image"))
@@ -858,7 +955,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     # copies. (Not inside the block: Pillow 9.5 then fails.)
     im.close()
 
-    if kind in (".jpg", ".jpeg"):
+    if kind in _JPEG_EXTS:
         out_format, save_kwargs = "JPEG", {"quality": 95}
         if qtables:
             # Huffman tables made for the image (as in most photos): only how the same values
@@ -1028,9 +1125,14 @@ def _residual_metadata(path: str):
     return leftovers
 
 
+# The chunks strip_file writes into a PNG (an APNG's too): any other one is removed by a cleaning.
+_PNG_IMAGE_CHUNKS = {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"acTL", b"fcTL", b"fdAT"}
+
+
 def _png_text_keys(path: str):
     """The keys of the text chunks of a PNG file ("exif" for an EXIF chunk), wherever they are
-    (also after the pixels), read from its list of chunks: nothing is decoded."""
+    (also after the pixels), read from its list of chunks: nothing is decoded. Every other chunk
+    a cleaning removes (e.g. C2PA "caBX", an ICC profile "iCCP") is named "png:<type>"."""
     keys = []
     try:
         with open(path, "rb") as fh:
@@ -1048,6 +1150,8 @@ def _png_text_keys(path: str):
                     keys.append("exif")
                 elif kind == b"IEND":
                     break
+                elif kind not in _PNG_IMAGE_CHUNKS:
+                    keys.append("png:" + kind.decode("latin-1"))
                 pos += 12 + length
                 fh.seek(pos)
     except (OSError, ValueError):
@@ -1058,23 +1162,29 @@ def _png_text_keys(path: str):
 def _removable_metadata(path: str):
     """The metadata a new cleaning of the file would remove, found without decoding the image
     (quick enough for every clean copy of a folder, checked before its progress bar starts): what
-    Pillow reads when it opens the file, for a PNG its text chunks wherever they are and, for a
-    JPEG, every segment besides its JFIF or Adobe header (also those Pillow keeps out of its info:
-    IPTC, C2PA, and XMP on Pillow 9.5). A prompt hidden in the pixels is not looked for: cleaning
-    cannot remove it. None when the file cannot be read (unknown, never "nothing to remove"),
+    Pillow reads when it opens the file (also an ICC profile), for a PNG every chunk besides the
+    image's own ones wherever it is (text, EXIF, C2PA, ...), for a JPEG or WebP every segment or
+    chunk besides the image and its JFIF or Adobe header (also those Pillow keeps out of its info:
+    IPTC, C2PA, and XMP on Pillow 9.5) and any data after the image's end, and for a TIFF its
+    text, XMP, IPTC, Photoshop, EXIF and GPS tags. Text hidden inside the image data itself is
+    not looked for (see _bare_jpeg_or_webp), nor a prompt hidden in the pixels: cleaning cannot
+    remove that. None when the file cannot be read (unknown, never "nothing to remove"),
     unless it is a PNG with text chunks (e.g. one Pillow refuses to open: a huge compressed text,
     a damaged chunk)."""
     try:
         with Image.open(path) as im:
-            leftovers = [key for key in _LEAK_KEYS if key in im.info]
+            leftovers = [key for key in _LEAK_KEYS + ("icc_profile",) if key in im.info]
             if im.format == "PNG":
                 leftovers += [key for key in _png_text_keys(path) if key not in leftovers]
             for app, data in getattr(im, "applist", None) or ():  # a JPEG (strip_file writes only the header)
                 if not (app == "APP0" and data[:5] == b"JFIF\x00" or app == "APP14" and data[:5] == b"Adobe"):
                     leftovers.append(f"jpeg:{app}")
+            if im.format in ("JPEG", "WEBP") and not leftovers and not _bare_jpeg_or_webp(path, text=False):
+                leftovers.append(f"{im.format.lower()}:extra data")  # e.g. data after the image's end
             tagv2 = getattr(im, "tag_v2", None)
-            if tagv2:  # the TIFF tags checked by _residual_metadata
-                leftovers += [f"tiff:{t}" for t in (270, 305, 315, 33432, 700, 33723, 37510) if t in tagv2]
+            if tagv2:  # the TIFF tags checked by _residual_metadata, Photoshop (34377), EXIF and GPS blocks
+                leftovers += [f"tiff:{t}" for t in (270, 305, 315, 33432, 700, 33723, 37510, 34377, 34665, 34853)
+                              if t in tagv2]
     except Exception:
         return _png_text_keys(path) or None
     return leftovers
@@ -1214,14 +1324,9 @@ def _extension_dir():
             name = ""
     if not name or name in (".", "..") or os.path.splitdrive(name)[0]:
         name = TAB_TITLE
-    root = _images_root()
-    out = os.path.join(root, name)
-    try:
-        if os.path.commonpath([os.path.realpath(out), os.path.realpath(root)]) != os.path.realpath(root):
-            out = os.path.join(root, TAB_TITLE)
-    except Exception:
-        out = os.path.join(root, TAB_TITLE)
-    return out
+    # A single segment: always a folder right inside the images root. A link the user put there
+    # under that name (e.g. the folder moved to another disk) is followed, whatever the name.
+    return os.path.join(_images_root(), name)
 
 
 _FALLBACK_DIR = []  # the temporary folder used while the dedicated one cannot be created
@@ -1894,10 +1999,11 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
 
     Folders are compared by their resolved path: skip_dir is skipped however it is reached,
     and the images of a subfolder reached through a junction or a symlink are listed once
-    (also when one of its links cannot be listed; a link back to a parent is not followed).
-    Images in a format that cannot be cleaned here, and videos, are added to `skipped`;
-    subfolders that cannot be listed (or that are a link to a whole drive, or a link that leads
-    nowhere) to `unreadable`, as (path, reason). An input folder that cannot be listed raises,
+    (also when one of its links cannot be listed; a link back to the input folder or to a
+    folder above it is not followed). Images in a format that cannot be cleaned here, and videos,
+    are added to `skipped`; subfolders that cannot be listed (or that are a link to a whole drive,
+    to a folder above the input folder, or a link that leads nowhere) to `unreadable`, as
+    (path, reason). An input folder that cannot be listed raises,
     as without subfolders."""
     found = []
     skip_c = _canon(skip_dir) if skip_dir else None
@@ -1940,6 +2046,9 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
                 continue  # the output folder, or a folder already listed (loop, second link)
             if os.path.dirname(sub_c) == sub_c:
                 not_listed(sub, "a link to a whole drive")
+                continue
+            if _in_folder(top_c, sub_c, _dir_id(sub)):  # a link up: the folders around the chosen one
+                not_listed(sub, "a link to a folder that contains the scanned one")
                 continue
             # Seen only once listed: a link that cannot be listed (e.g. the "Application Data"
             # junction of a Windows profile) must not hide the folder it points to.

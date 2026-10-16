@@ -1100,6 +1100,64 @@ class CoreCleaning(Base):
                 with Image.open(dst) as out:
                     out.load()
 
+    def test_16bit_apng_is_left_as_it_is(self):
+        # The frames of an animation are rebuilt as 8-bit RGBA: a 16-bit APNG (e.g. written by
+        # ffmpeg with -pix_fmt rgb48be) lost the low byte of every sample under a report saying it
+        # was cleaned, for good in overwrite mode, although the PNG rewrite is documented as
+        # lossless. It is refused, as a 16-bit colour TIFF; an 8-bit APNG and a 16-bit PNG with a
+        # single frame are still cleaned.
+        rnd = random.Random(7)
+        w, h = 5, 3
+
+        def apng(depth, ctype, frames):
+            bpp = {0: 1, 2: 3, 4: 2, 6: 4}[ctype] * depth // 8
+            data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, ctype, 0, 0, 0))
+                    + png_chunk(b"acTL", struct.pack(">II", frames, 0)) + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B))
+            seq = 0
+            for i in range(frames):
+                data += png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, w, h, 0, 0, 1, 10, 0, 0))
+                seq += 1
+                body = zlib.compress(png16_rows(w, h, bpp, 0, rnd))
+                if i:
+                    data += png_chunk(b"fdAT", struct.pack(">I", seq) + body)
+                    seq += 1
+                else:
+                    data += png_chunk(b"IDAT", body)
+            return data + png_chunk(b"IEND", b"")
+
+        folder = os.path.dirname(self.path("deep", "x"))
+        out = os.path.dirname(self.path("out", "x"))
+        cases = {f"deep-{ctype}.png": apng(16, ctype, 2) for ctype in (2, 6, 4, 0)}
+        for name, data in cases.items():
+            src = os.path.join(folder, name)
+            with open(src, "wb") as fh:
+                fh.write(data)
+            with Image.open(src) as im:
+                self.assertEqual(im.n_frames, 2, name)
+            for dst in (os.path.join(out, name), src):  # a copy, then in place
+                with self.subTest(name=name, dst=dst):
+                    with self.assertRaises(ValueError):
+                        self.mr.strip_file(src, dst)
+                    self.assertTrue(raw(src) == data)
+        self.assertEqual(os.listdir(out), [])
+        self.assertEqual(sorted(os.listdir(folder)), sorted(cases))  # no temporary file left
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("cleaned: 0 — errors: 4", report)
+        self.assertIn("16-bit animated PNG", report)
+        self.assertTrue({n: raw(os.path.join(folder, n)) for n in cases} == cases)
+        # Neighbours that are still cleaned: an 8-bit APNG keeps its frames, a 16-bit PNG whose
+        # animation has a single frame keeps its 16 bits.
+        for name, data, frames in (("anim8.png", apng(8, 6, 2), 2), ("single16.png", apng(16, 2, 1), 1)):
+            src = self.path("ok", name)
+            with open(src, "wb") as fh:
+                fh.write(data)
+            self.mr.strip_file(src, src)
+            self.assertNoSecret(src)
+            with Image.open(src) as im:
+                self.assertEqual(getattr(im, "n_frames", 1), frames, name)
+            self.assertEqual(png_chunks(src)[0][1][8], 16 if frames == 1 else 8, name)
+
     def test_16bit_colour_png_with_an_orientation_keeps_its_samples_as_stored(self):
         # Pillow cannot turn 16-bit colour pixels losslessly: such a file keeps every sample bit
         # for bit and loses its orientation tag with the rest, so it displays as stored (the docs
@@ -1781,6 +1839,98 @@ class AutoClean(Base):
             with Image.open(path) as im:
                 im.load()  # still a valid JPEG
             self.assertFalse(bare(path), name)
+
+    def test_text_where_the_image_data_ends_is_not_bare(self):
+        # Text put where a decoder stops reading the image data (before a JPEG marker, at the end
+        # of a WebP image chunk whose size is grown) leaves a file that still decodes and has no
+        # metadata segment or chunk: it counted as bare, so the overwrite mode left the text in
+        # place under a report without errors.
+        bare = self.mr._bare_jpeg_or_webp
+        img = noise("RGB", (32, 32))
+        folder = os.path.dirname(self.path("hidden", "x"))
+
+        def end_of_first_scan(data):
+            i = data.index(b"\xff\xda")
+            i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+            while data[i] != 0xFF or data[i + 1] == 0 or 0xD0 <= data[i + 1] <= 0xD7:
+                i += 1
+            return i
+
+        def grown(data, pos, parents=()):
+            """data with SECRET_B added at the end of the RIFF chunk at pos (inside the chunks at
+            parents), every size fixed."""
+            size = struct.unpack("<I", data[pos + 4:pos + 8])[0]
+            body = data[pos + 8:pos + 8 + size] + SECRET_B
+            chunk = data[pos:pos + 4] + struct.pack("<I", len(body)) + body + b"\0" * (len(body) & 1)
+            delta = len(chunk) - 8 - size - (size & 1)
+            data = bytearray(data[:pos] + chunk + data[pos + 8 + size + (size & 1):])
+            for at in (0,) + tuple(parents):
+                data[at + 4:at + 8] = struct.pack("<I", struct.unpack("<I", data[at + 4:at + 8])[0] + delta)
+            return bytes(data)
+
+        files = {}
+        for name, kwargs in (("base.jpg", {"quality": 85}), ("prog.jpg", {"quality": 85, "progressive": True})):
+            img.save(os.path.join(folder, "src-" + name), **kwargs)
+            data = raw(os.path.join(folder, "src-" + name))
+            files["end-" + name] = data[:-2] + SECRET_B + data[-2:]  # before the end of the image
+            if "prog" in name:  # between two scans
+                i = end_of_first_scan(data)
+                files["scan-" + name] = data[:i] + SECRET_B + data[i:]
+        rgba = noise("RGBA", (32, 32), seed=2)
+        rgba.putalpha(Image.new("L", (32, 32), 128))
+        for name, image, kwargs in (("vp8.webp", img, {"quality": 80}), ("vp8l.webp", img, {"lossless": True}),
+                                    ("alpha.webp", rgba, {"quality": 80}),
+                                    ("anim.webp", rgba, {"quality": 80, "save_all": True,
+                                                         "append_images": [noise("RGBA", (32, 32), seed=3)]})):
+            image.save(os.path.join(folder, "src-" + name), **kwargs)
+            data = raw(os.path.join(folder, "src-" + name))
+            for kind in (b"VP8 ", b"VP8L", b"ALPH"):
+                pos = data.find(kind, 12)
+                if pos != -1:
+                    frame = data.rfind(b"ANMF", 12, pos)
+                    files[f"{kind.decode().strip().lower()}-{name}"] = grown(data, pos, [frame] if frame != -1 else [])
+        self.assertEqual(len(files), 9, sorted(files))
+        for name in os.listdir(folder):
+            os.remove(os.path.join(folder, name))
+        for name, data in files.items():
+            path = os.path.join(folder, name)
+            with open(path, "wb") as fh:
+                fh.write(data)
+            with Image.open(path) as im:
+                for frame in range(getattr(im, "n_frames", 1)):
+                    im.seek(frame)
+                    im.load()  # still decodes
+            self.assertFalse(bare(path), name)
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        summary = self.mr.clean_directory(folder, False)
+        self.assertIn("errors: 0", summary)
+        for name in files:
+            self.assertNoSecret(os.path.join(folder, name))
+
+    def test_ordinary_jpeg_and_webp_files_count_as_bare(self):
+        # What the web UI and strip_file write stays bare: printable bytes can run on for 64 bytes
+        # and more inside the scan data of a smooth progressive JPEG, but not up to a marker.
+        bare = self.mr._bare_jpeg_or_webp
+        g = Image.linear_gradient("L").resize((128, 128))
+        smooth = Image.merge("RGB", (g, g.rotate(90), g.transpose(Image.FLIP_LEFT_RIGHT)))
+        path = self.path("ordinary", "smooth.jpg")
+        smooth.save(path, quality=85, progressive=True)
+        self.assertTrue(re.search(rb"[\x20-\x7e]{64}", raw(path)[raw(path).index(b"\xff\xda"):]))
+        self.assertTrue(bare(path))
+        images = [smooth, noise("RGB", (96, 64)), gradient("RGB", (160, 96)), Image.new("RGB", (64, 64), "white")]
+        cases = [(".jpg", {"quality": q, "progressive": prog}) for q in (75, 95) for prog in (False, True)]
+        cases += [(".jpg", {"quality": 85, "subsampling": 0}), (".jpg", {"quality": 85, "optimize": True}),
+                  (".webp", {"quality": 80}), (".webp", {"lossless": True})]
+        for n, image in enumerate(images):
+            for m, (ext, kwargs) in enumerate(cases):
+                path = self.path("ordinary", f"{n}-{m}{ext}")
+                image.save(path, **kwargs)
+                self.assertTrue(bare(path), (n, ext, kwargs))
+        frames = [noise("RGBA", (32, 32), seed=s) for s in (1, 2)] + [gradient("RGBA", (32, 32))]
+        for kwargs in ({"quality": 80}, {"lossless": True}):
+            path = self.path("ordinary", "anim.webp")
+            frames[0].save(path, save_all=True, append_images=frames[1:], **kwargs)
+            self.assertTrue(bare(path), kwargs)
 
     # ---- formats the extension cannot rewrite (AVIF, JXL, ...)
     def plugin_or_skip(self, ext, module):
@@ -3202,6 +3352,28 @@ class BatchFromDirectory(Base):
         root = os.path.realpath(self.root)
         self.assertEqual(os.path.commonpath([os.path.realpath(out), root]), root)
 
+    def test_dedicated_folder_moved_to_another_disk_through_a_link_is_used(self):
+        # The user moved the dedicated folder elsewhere and left a junction (or a symlink) with its
+        # name in the images root: with a name of his own in Settings it was ignored without a
+        # word, the copies went to a new "Metadata Removal" folder and a scan of the images root
+        # cleaned the old copies again into it. The default name followed the link.
+        src = self.path("outputs", "txt2img-images", "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        for n, name in enumerate(("Clean", "Metadata Removal")):
+            with self.subTest(name=name):
+                self.opts.mr_folder_name = name
+                moved = os.path.dirname(self.path(f"other-disk-{n}", "x"))
+                gradient().save(os.path.join(moved, "old.png"))  # a copy made before the move
+                dir_link(self, moved, os.path.join(self.root, name))
+                self.assertEqual(os.path.realpath(self.mr._extension_dir()), os.path.realpath(moved))
+                self.mr.ib_delete_metadata(src)
+                self.assertNoSecret(os.path.join(moved, "a.png"))
+                report = self.mr.clean_directory(self.root, True)
+                self.assertIn("Images found: 1 —", report)  # the copies behind the link are skipped
+                self.assertEqual(files_in(moved), ["a.png", "old.png", "txt2img-images/a.png"])
+                self.assertEqual(sorted(os.listdir(self.root)), sorted([name, "txt2img-images"]))
+                remove_link(os.path.join(self.root, name))
+
     def system_temp(self):
         """Point the temp folder of tempfile at a folder of this test (the fallback of uploads)."""
         folder = os.path.join(self.tmp, "system-temp")
@@ -3353,6 +3525,27 @@ class BatchFromDirectory(Base):
         self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
         report = self.mr.clean_directory(folder, True)
         self.assertIn("Images found: 1 —", report)  # a junction loop gave 64
+
+    def test_a_link_to_a_folder_above_the_scanned_one_is_not_followed(self):
+        # A junction inside the chosen day folder that leads to the folder holding every day: the
+        # scan went up through it and cleaned (in overwrite mode rewrote) the images of the other
+        # days, outside the chosen folder, under a report without warnings.
+        days = os.path.dirname(self.path("txt2img-images", "x"))
+        for day, name in (("2026-09-25", "a.png"), ("2026-09-26", "b.png")):
+            gradient().save(self.path("txt2img-images", day, name), pnginfo=png_info(parameters=SECRET))
+        chosen = os.path.join(days, "2026-09-26")
+        other = os.path.join(days, "2026-09-25", "a.png")
+        before = raw(other)
+        dir_link(self, days, os.path.join(chosen, "up"))
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_OVERWRITE):
+            with self.subTest(mode=mode):
+                self.opts.mr_output_mode = mode
+                report = self.mr.clean_directory(chosen, True)
+                self.assertIn("Images found: 1 —", report)
+                self.assertIn("<code>up</code> — a link to a folder that contains the scanned one", report)
+                self.assertTrue(raw(other) == before)
+        self.assertNoSecret(os.path.join(chosen, "b.png"))
+        self.assertEqual(files_in(os.path.join(self.root, "Metadata Removal")), ["b.png"])
 
     def test_subfolder_behind_a_directory_symlink_is_cleaned(self):
         # os.walk does not enter directory symlinks (usual for output folders on Linux/macOS):
@@ -3515,6 +3708,35 @@ class BatchFromDirectory(Base):
         with open(self.path("outputs", "Metadata Removal", "z.avif"), "wb") as fh:
             fh.write(b"x")
         self.assertNotIn("z.avif", self.mr.clean_directory(self.root, True))
+
+    def test_jpeg_and_apng_files_with_other_extensions_are_cleaned(self):
+        # A JPEG saved by a web browser as .jfif (or named .jpe) and an animated PNG named .apng
+        # were skipped without a word: "No supported images found", and the prompt stayed.
+        folder = os.path.dirname(self.path("downloads", "x"))
+        names = {"photo.jfif": "JPEG", "pic.JPE": "JPEG", "anim.apng": "PNG"}
+        for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER, self.mr.MODE_COPY):
+            with self.subTest(mode=mode):
+                for name, fmt in names.items():
+                    if fmt == "JPEG":
+                        noise().save(os.path.join(folder, name), format="JPEG", quality=85, exif=exif_bytes())
+                    else:
+                        frames = [gradient("RGBA"), gradient("RGBA").transpose(Image.FLIP_LEFT_RIGHT)]
+                        frames[0].save(os.path.join(folder, name), format="PNG", save_all=True,
+                                       append_images=frames[1:], pnginfo=png_info(parameters=SECRET))
+                self.opts.mr_output_mode = mode
+                report = self.mr.clean_directory(folder, False)
+                self.assertIn("Images found: 3 — cleaned: 3 — errors: 0", report)
+                for name, fmt in names.items():
+                    stem, ext = os.path.splitext(name)
+                    out = {self.mr.MODE_OVERWRITE: os.path.join(folder, name),
+                           self.mr.MODE_FOLDER: os.path.join(self.root, "Metadata Removal", name),
+                           self.mr.MODE_COPY: os.path.join(folder, stem + "_clean" + ext)}[mode]
+                    self.assertNoSecret(out)
+                    with Image.open(out) as im:
+                        self.assertEqual((im.format, getattr(im, "n_frames", 1)), (fmt, 2 if fmt == "PNG" else 1))
+        # Uploads keep these names too (they became "photo.jfif.jpg").
+        self.assertEqual(self.mr._upload_name(os.path.join(folder, "photo.jfif")), "photo.jfif")
+        self.assertIn(".jfif", self.mr._IMG_TYPES)
 
     def test_videos_in_the_folder_are_listed(self):
         # Forge Neo writes the videos of Wan models (.mp4 / .mkv, the prompt in the container's
@@ -4193,6 +4415,89 @@ class UploadsAndButtons(Base):
             self.assertIn("already a clean copy", status)
         self.assertTrue({name: raw(os.path.join(folder, name)) for name in before} == before)
         self.assertEqual(len(os.listdir(folder)), len(before) + len(dirty))
+
+    def test_files_with_metadata_outside_the_text_fields_are_never_called_clean(self):
+        # A copy-named file (copy mode) or a file put by hand into the dedicated folder whose
+        # metadata sits where the quick check did not look (a PNG C2PA or ICC chunk, a TIFF
+        # Photoshop or EXIF block, data after the end of a JPEG, a WebP ICC profile) was called
+        # "already a clean copy" / "already in the dedicated folder": nothing was cleaned and
+        # the prompt stayed. Every copy the extension writes still counts as clean.
+        def png_with(kind, body):
+            buf = io.BytesIO()
+            noise().save(buf, format="PNG")
+            data = buf.getvalue()
+            return data[:33] + png_chunk(kind, body) + data[33:]  # after the signature and IHDR
+
+        def save(image, **kwargs):
+            buf = io.BytesIO()
+            image.save(buf, **kwargs)
+            return buf.getvalue()
+
+        exif = Image.Exif()
+        exif.get_ifd(0x8769)[0x9286] = SECRET  # UserComment in the EXIF block
+        dirty = {"cabx.png": png_with(b"caBX", b"jumb" + SECRET_B),
+                 "icc.png": save(noise(), format="PNG", icc_profile=b"\x00" * 128),
+                 "irb.tif": save(noise(), format="TIFF", tiffinfo={34377: b"8BIM" + SECRET_B}),
+                 "exif.tif": save(noise(), format="TIFF", exif=exif.tobytes()),
+                 "tail.jpg": save(noise(), format="JPEG", quality=90) + SECRET_B,
+                 "icc.webp": save(noise(), format="WEBP", quality=80, icc_profile=b"\x00" * 64 + SECRET_B)}
+        # Pillow 9.5 does not write every one of these blocks: a case without the prompt is left out.
+        dirty = {name: data for name, data in dirty.items() if SECRET_B in data or name == "icc.png"}
+        folder = os.path.dirname(self.path("lib", "x"))
+        out = self.mr._extension_dir()
+        os.makedirs(out)
+        for name, data in dirty.items():
+            for place in (folder, out):
+                stem, ext = os.path.splitext(name)
+                with open(os.path.join(place, stem + ("_clean" if place == folder else "") + ext), "wb") as fh:
+                    fh.write(data)
+        # Copies this extension writes, from sources with metadata: still called clean.
+        sources = {"rgb.png": (gradient(), {"pnginfo": png_info(parameters=SECRET)}),
+                   "key.png": (Image.new("L", (8, 8), 7), {"transparency": 7, "pnginfo": png_info(parameters=SECRET)}),
+                   "pal.png": (gradient().convert("P"), {"pnginfo": png_info(parameters=SECRET)}),
+                   "anim.png": (gradient("RGBA"), {"save_all": True, "append_images": [noise("RGBA")],
+                                                   "pnginfo": png_info(parameters=SECRET)}),
+                   "prog.jpg": (noise(), {"quality": 85, "progressive": True, "exif": exif_bytes()}),
+                   "cmyk.jpg": (noise("CMYK"), {"quality": 85, "exif": exif_bytes()}),
+                   "grey.jpg": (noise("L"), {"quality": 85, "exif": exif_bytes()}),
+                   "lossy.webp": (noise("RGBA"), {"quality": 80, "exif": exif_bytes()}),
+                   "lossless.webp": (noise(), {"lossless": True, "exif": exif_bytes()}),
+                   "anim.webp": (noise("RGBA"), {"quality": 80, "save_all": True, "append_images": [gradient("RGBA")],
+                                                 "exif": exif_bytes()}),
+                   "page.tif": (noise(), {"description": SECRET}),
+                   "pages.tif": (noise(), {"save_all": True, "append_images": [Image.new("I;16", (8, 8), 300)],
+                                           "description": SECRET}),
+                   "alpha.bmp": (noise("RGBA"), {}),
+                   "anim.gif": (noise(), {"save_all": True, "append_images": [gradient()], "comment": SECRET_B})}
+        made = []
+        for name, (image, kwargs) in sources.items():
+            src = self.path("src", name)
+            image.save(src, **kwargs)
+            stem, ext = os.path.splitext(name)
+            made.append(os.path.join(folder, f"{stem}-made_clean{ext}"))
+            self.mr.strip_file(src, made[-1])
+            self.assertEqual(self.mr._removable_metadata(made[-1]), [], name)
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        report = self.mr.clean_directory(folder, False)
+        for name in dirty:
+            stem, ext = os.path.splitext(name)
+            self.assertIn(f"<code>{stem}_clean{ext}</code>", report)  # among the copies with metadata
+        for path in made:
+            self.assertNotIn(f"<code>{os.path.basename(path)}</code>", report)
+        for name in dirty:
+            stem, ext = os.path.splitext(name)
+            _, status = self.mr.ib_delete_metadata(os.path.join(folder, f"{stem}_clean{ext}"))
+            self.assertNotIn("already a clean copy", status, name)
+            self.assertNoSecret(os.path.join(folder, f"{stem}_clean_clean{ext}"))
+        for path in made[:3]:
+            self.assertIn("already a clean copy", self.mr.ib_delete_metadata(path)[1])
+        self.opts.mr_output_mode = self.mr.MODE_FOLDER
+        for name in dirty:
+            stem, ext = os.path.splitext(name)
+            _, status = self.mr.ib_delete_metadata(os.path.join(out, name))
+            self.assertNotIn("already in the dedicated folder", status, name)
+            self.assertNoSecret(os.path.join(out, f"{stem}_1{ext}"))
+            self.assertIn("already in the dedicated folder", self.mr.ib_delete_metadata(os.path.join(out, f"{stem}_1{ext}"))[1])
 
     def image_browser_tab(self):
         """The components the Image Browser creates for one of its tabs, in its order, handed to

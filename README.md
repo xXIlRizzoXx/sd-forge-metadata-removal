@@ -52,9 +52,11 @@ The extension works in **four places**:
      TIFF, which web browsers cannot show);
    - **Batch Process** → clean several uploaded images and download them (an upload it cannot
      clean, e.g. a HEIC photo from a phone, is named in the summary);
-   - **Batch from Directory** → clean every image in a folder on disk
-     (with a progress bar; *Include subfolders* option, which also enters subfolders
-     reached through a junction or a symlink, each folder once). Images in a format it
+   - **Batch from Directory** → clean every image in a folder on disk, also JPEG files named
+     `.jfif` or `.jpe` (as web browsers on Windows often save them) and animated PNG files named
+     `.apng` (with a progress bar; *Include subfolders* option, which also enters subfolders
+     reached through a junction or a symlink, each folder once; a link to a folder above the
+     scanned one is listed among the folders not scanned, never followed). Images in a format it
      cannot clean (AVIF, JXL, HEIF), videos (only automatic cleaning cleans them) and
      folders it cannot read are listed in the summary;
      every file the summary names (e.g. an image that could not be cleaned or that still holds
@@ -102,7 +104,8 @@ modes**:
   inside it), *Batch from Directory* cleans nothing and says so: use the overwrite mode to
   clean the files there in place. The Image Browser button on an image already in the
   dedicated folder (e.g. shown in its *Others* tab) says so instead of copying it again (one
-  that still holds metadata a cleaning would remove, e.g. put there by hand, gets a clean copy).
+  that still holds metadata a cleaning would remove, e.g. put there by hand, gets a clean copy;
+  see the note on this check below).
 - **Save a clean copy in the same folder** → creates a clean copy in the same folder as
   the original, with a suffix in the name (default `_clean`); the original stays intact.
   The suffix is **reserved** for clean copies: if a file with that name already exists it
@@ -117,6 +120,12 @@ modes**:
   when the copy is made). The Image Browser button on such an image says it is already a
   clean copy instead of copying it again (one that still holds such metadata, or that cannot
   be read, gets a clean copy or an error message; the image itself stays intact).
+  *The check for metadata a cleaning would remove* (here and for the dedicated folder) reads
+  the file without decoding the picture: text fields, EXIF, XMP, IPTC, C2PA and ICC profiles,
+  every PNG chunk and JPEG segment besides the image's own, and data after the end of a JPEG or
+  WEBP. Text hidden inside the compressed image data itself is not looked for: to have such a
+  file cleaned, rename it (so that its name does not end with the suffix) or move it out of
+  the dedicated folder.
 - **Overwrite the original image** → rewrites the file directly, no copies. The file keeps
   its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
   Through a file symlink, the image it points to is rewritten and the link stays (a link to a
@@ -192,10 +201,11 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   colour key (common for optimized logos) or a 32-bit BMP has one (not in the PNG Info
   button's copy on AUTOMATIC1111, see point 4).
 - The **pixels**: for PNG (16-bit colour PNG included), lossless WEBP and TIFF the rewrite
-  is **lossless**. A 16-bit colour TIFF (e.g. a photo exported from a raw converter) is the
-  exception: it cannot be rewritten without losing its bit depth, so it is listed as an
-  error and left as it is. JPEG is re-encoded with its **original quality settings**
-  (quantization tables and chroma subsampling), with coding tables made for the image and,
+  is **lossless**. A 16-bit colour TIFF (e.g. a photo exported from a raw converter) and a
+  16-bit animated PNG (e.g. exported by a video tool) are the exceptions: they cannot be
+  rewritten without losing their bit depth, so they are listed as an error and left as they
+  are. JPEG is re-encoded with its **original quality settings** (quantization tables and
+  chroma subsampling), with coding tables made for the image and,
   if it was progressive, still progressive, so it keeps about its size (a chroma subsampling
   the encoder cannot write, 4:4:0 or 4:1:1, and a 4:2:2 photo turned upright by its
   orientation get full colour resolution, 4:4:4, so they may grow a little); lossy WEBP is
@@ -203,7 +213,12 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   re-encoded when it is cleaned in place, so cleaning it again (e.g. the overwrite mode run
   twice on a folder) adds no loss (except on a drive that reports no file ids, e.g. some
   network or cloud drives), and automatic cleaning leaves a JPEG or WEBP the web UI wrote
-  without any metadata (the usual case with the checkbox on) exactly as saved. A GIF
+  without any metadata (the usual case with the checkbox on) exactly as saved. Such a file is
+  checked without decoding its whole picture: text placed where its image data ends (e.g. a
+  prompt put just before the end of a JPEG) is found and the file is encoded again, as are a
+  few progressive JPEGs (e.g. with fine stripes) whose image data looks like such text there;
+  text hidden elsewhere inside the compressed image data (e.g. in a JPEG coding table the
+  image never uses) stays in a file left as it is. A GIF
   animation without transparency whose frames each show at most 256 colours (e.g. made with
   Pillow, as most Stable Diffusion tools make them) keeps its exact colours; the GIF encoder
   reduces the colours of any other GIF again (one whose small update frames each carry their
@@ -259,11 +274,12 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
 - **Save mode** for on-disk operations (dedicated folder / copy in the same folder /
   overwrite). *(default: dedicated folder)* An unknown value (e.g. `config.json` edited by
   hand, or set through the API) counts as the default.
-- **Dedicated folder name** created in the images root (default `Metadata Removal`). A value
-  that is not text (e.g. a number in `config.json` edited by hand, or set through the API)
-  counts as the default. On Windows, a name Windows cannot create (with a character such as
-  `:` or `?`, or a device name such as `NUL`) falls back to the default, and trailing dots
-  and spaces are dropped.
+- **Dedicated folder name** created in the images root (default `Metadata Removal`). A
+  junction or a symlink you put in the images root under that name (e.g. to keep the copies
+  on another disk) is followed, whatever the name. A value that is not text (e.g. a number
+  in `config.json` edited by hand, or set through the API) counts as the default. On
+  Windows, a name Windows cannot create (with a character such as `:` or `?`, or a device
+  name such as `NUL`) falls back to the default, and trailing dots and spaces are dropped.
 - **Recreate the source subfolder structure** (default **on**): in dedicated-folder mode,
   *Batch from Directory* recreates inside «Metadata Removal» the same folder structure as
   the source (e.g. `2026-05-28/keep/photo.png`). If off, all cleaned images go "flat" into
@@ -322,8 +338,8 @@ publication) and includes several protections:
   Settings cannot write outside the images root, and a copy suffix that is not a plain name
   part is not used, so a copy is never written into another folder; with *Include
   subfolders* on, cleaning from a drive root (e.g. `C:\`, also typed as just `C:`) is refused
-  **in all modes**, also through a link, and a
-  link to a whole drive inside the folder is not followed. When the web UI is launched with
+  **in all modes**, also through a link, and a link to a whole drive inside the folder, or
+  to a folder above the scanned one, is not followed. When the web UI is launched with
   `--hide-ui-dir-config`, *Batch from Directory* is disabled, like the web UI's own
   batch-from-directory features.
 - **No accidental overwrites**: in the dedicated folder, names that already exist
