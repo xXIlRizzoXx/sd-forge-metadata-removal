@@ -43,7 +43,8 @@ versioning follows [SemVer](https://semver.org/).
   *X/Y/Z plot*'s warning for its images after the first cell comes with its grid save (with
   the img2img *Batch* tab, also for the later input images): with *Always save all generated
   image grids* (Forge Neo: *Automatically save every generated image grid*, on by default)
-  turned off, they are listed only in the console (AUTOMATIC1111 also shows the pop-up).
+  turned off, they are listed only in the console (AUTOMATIC1111 also shows the pop-up,
+  except when launched with `--no-gradio-queue`, since its pop-ups need the Gradio queue).
 - **Lossless WEBP** files (e.g. Forge's *Lossless WebP* setting) stay lossless, with the
   same pixels, instead of being re-encoded as lossy WEBP. **JPEG** files keep their original
   quality settings (quantization tables and chroma subsampling), with coding tables made for
@@ -318,19 +319,34 @@ versioning follows [SemVer](https://semver.org/).
   the web UI removes from the name of an uploaded file every character that is not a letter,
   a digit, `.`, `_`, `-` or a space, so the clean copy of `photo (2).png` is `photo 2.png`.
   They said the clean copy keeps the upload's name.
+- Documentation: the text below the **automatic cleaning** checkbox, the README and the
+  description at the top of the source file now say that the web UI writes the last
+  generation's whole infotext (prompt, negative prompt, seed, model) to `params.txt` in its
+  own folder at every generation, for its button that reads the last prompt back, and that
+  the extension does not touch it: launching the web UI with `--no-prompt-history` stops it
+  from creating that file. They did not name this file.
+- Documentation: the README and the description at the top of the source file now say that
+  the **colour profile** is removed too: the ICC profile of PNG, JPEG, WEBP and TIFF files
+  and, for a PNG, its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change,
+  but a photo with a wide-gamut profile (e.g. Display P3 or Adobe RGB, from a phone, a camera
+  or a photo editor) can look different in colour in programs that use colour profiles (web
+  browsers, photo editors); in overwrite mode the profile is lost. They listed only text,
+  EXIF, XMP and comments.
 
 ### Changed
 
 - **Batch from Directory** is disabled when the web UI is launched with
   `--hide-ui-dir-config`, like the web UI's own batch-from-directory features: it could copy
   or rewrite the images of any folder the server can reach.
-- **Copy mode** no longer replaces an image the extension did not make, although the 1.0.0
-  README said a file under the copy's name is always replaced: the clean copy of `photo.jpg`
-  replaced the user's own `photo_clean.jpg` (e.g. a retouched version) and, on Windows,
-  `photo_CLEAN.jpg`, which the same run had just cleaned as an original, so the user's
-  picture was lost under a report without errors. An image under the copy's name that holds
-  metadata of its own, or whose name differs only in letter case, is now left as it is and
-  reported as an error; a clean copy made earlier is still replaced as before.
+- **Copy mode** no longer replaces an image under the copy's name that holds metadata of its
+  own, or whose name differs only in letter case, although the 1.0.0 README said a file under
+  the copy's name is always replaced: the clean copy of `photo.jpg` replaced the user's own
+  `photo_clean.jpg` (e.g. a retouched version) and, on Windows, `photo_CLEAN.jpg`, which the
+  same run had just cleaned as an original, so the user's picture was lost under a report
+  without errors. Such an image is now left as it is and reported as an error. A clean copy
+  made earlier is still replaced as before: an image with no metadata under the exact copy
+  name is taken for such a copy and still replaced, without an error (e.g. your own picture
+  without metadata, saved by a paint program as `photo_clean.jpg`).
 
 ### Added
 

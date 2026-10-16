@@ -17,7 +17,10 @@ What it adds:
      button: when it was on for that click or for the generation it upscaled, as is
      every image of a script selected for that click, e.g. X/Y/Z plot: on Forge Neo
      its grid only when grids are saved automatically, the default);
-     the log.csv those buttons write keeps the prompt. The "save_txt" sidecar
+     the log.csv those buttons write keeps the prompt, and so does the params.txt the
+     web UI rewrites in its own folder at every generation (the last generation's whole
+     infotext, untouched here; the web UI launched with --no-prompt-history does not
+     create it). The "save_txt" sidecar
      is not written (or kept, if the setting says so); any other .txt file with
      the same name (e.g. a training caption) is never deleted (with the setting
      off the sidecar is written as the web UI would, replacing a file with that
@@ -111,6 +114,10 @@ the pixels, see below):
   - PNG : all text chunks (parameters, prompt, workflow, Comment,
           Description, Software, XMP, ...) and any embedded EXIF.
   - JPEG/WEBP : EXIF (including UserComment with prompt and parameters), XMP, comments.
+  - The colour profile : the ICC profile of PNG, JPEG, WEBP and TIFF files and a PNG's
+          gAMA, cHRM and sRGB chunks. The pixel values stay, but a photo with a wide-gamut
+          profile (e.g. Display P3, Adobe RGB) can look different in colour in colour-managed
+          programs (web browsers, photo editors); in overwrite mode the profile is lost.
   - Videos (auto-clean) : the container metadata (the prompt is its "description").
   Not removed: a prompt hidden inside the pixels (the "stealth" infotext of NovelAI
   images, the stealth-pnginfo extension, some Forge versions: the lowest bit of the
@@ -1644,7 +1651,9 @@ class MetadataRemovalScript(scripts.Script):
                 "such an image is reported below the gallery. "
                 "Copies made later with the gallery's Save and Zip buttons are clean only for the last "
                 f"{_MR_JOBS_MAX} generations made with this on since the web UI started; the log.csv "
-                "those buttons write still holds the prompt.</div>"
+                "those buttons write still holds the prompt, and so does the params.txt the web UI "
+                "rewrites in its own folder at every generation (unless it is launched with "
+                "--no-prompt-history).</div>"
             )
         return [enabled]
 
@@ -1751,7 +1760,8 @@ def _show_notice(result, msg: str) -> None:
     """Show msg in the UI, in the text under the image gallery: the generation result's
     comments (Processed.comments, or p.comment() while the result is not built yet).
     Also as a Gradio warning: AUTOMATIC1111 shows it, Forge Neo does not (its generations
-    run outside the Gradio request)."""
+    run outside the Gradio request). Gradio 3 shows it only with its queue on, so
+    AUTOMATIC1111 launched with --no-gradio-queue does not either."""
     try:
         comments = getattr(result, "comments", None)
         if isinstance(comments, str):

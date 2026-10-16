@@ -37,6 +37,10 @@ The extension works in **four places**:
      `log.csv` file these buttons write next to their copies still holds the prompt: turn
      off its setting in *Settings → Saving images/grids* (on by default) if you share that
      folder.
+     The web UI also writes the last generation's whole infotext (prompt, negative prompt,
+     seed, model) to `params.txt` in its own folder, rewritten at every generation, for the
+     button that reads the last prompt back; the extension does not touch it. Launch the web
+     UI with `--no-prompt-history` if it should not create that file.
      With a **Wan** video model (Forge Neo) the generated **video** is rewritten without its
      metadata too, by a lossless stream copy with the web UI's own `ffmpeg` (also a video
      written over an older one with the same name, when *Append an ascending number to the
@@ -182,6 +186,11 @@ below):
   `Description`, `Software`, XMP and any key added by other nodes/extensions) and any
   embedded EXIF.
 - **JPEG / WEBP**: EXIF (including `UserComment`), XMP and comments.
+- **The colour profile**: the ICC profile of PNG, JPEG, WEBP and TIFF files and, for a PNG,
+  its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change, but a photo
+  with a wide-gamut profile (e.g. Display P3 or Adobe RGB, from a phone, a camera or a photo
+  editor) can look different in colour (usually duller) in programs that use colour profiles,
+  such as web browsers and photo editors; in overwrite mode the profile is lost.
 - **Videos** (automatic cleaning, Wan models on Forge Neo): the container metadata (the
   prompt is stored as its `description`).
 
@@ -354,7 +363,8 @@ publication) and includes several protections:
   what it is (`.metadata-removal-….tmp`) and is never taken for an image; it can be deleted.
 - **Best-effort auto-clean**: if automatic cleaning fails for a file, a **visible
   warning** appears in the UI, in the text **below the image gallery** (AUTOMATIC1111 also
-  shows it as a pop-up), and the console lists the files, so you know they may still
+  shows it as a pop-up, unless it is launched with `--no-gradio-queue`), and the console
+  lists the files, so you know they may still
   contain metadata. This also covers files saved after the generation itself or apart from
   it (e.g. the final image of the *SD upscale* script, also with *Save to Extras
   folder instead*, PiD results, the *X/Y/Z plot* and *Prompt matrix* grids) and scripts that
@@ -362,7 +372,8 @@ publication) and includes several protections:
   warning for the *X/Y/Z plot*'s images after the first cell (with the img2img *Batch* tab,
   also those of the later input images) reaches the gallery when its grid is saved: with
   *Always save all generated image grids* off (Forge Neo: *Automatically save every generated
-  image grid*) they are listed only in the console (AUTOMATIC1111 also shows the pop-up); if
+  image grid*) they are listed only in the console (AUTOMATIC1111 also shows the pop-up,
+  except when launched with `--no-gradio-queue`: then the console is the only place); if
   the generation stops with an error, only the console lists them.
 - **Console log**: works on any console encoding (e.g. the web UI output redirected to a
   file on Windows): the log never makes a cleaning fail.

@@ -5583,6 +5583,76 @@ class PublicTexts(Base):
             self.assertIn(also, found[0], topic)
             self.assertFalse(found[0].startswith("- Documentation:"), topic)
 
+    def test_auto_clean_docs_name_the_params_txt_of_the_web_ui(self):
+        # Both hosts write the last generation's whole infotext to params.txt in their own folder
+        # (processing.py: unless launched with --no-prompt-history), outside the image callbacks.
+        # The places said to keep the prompt named only the log.csv, the API's JSON and a video's
+        # .txt, so the list read as complete.
+        start = len(forge_stubs.COMPONENTS)
+        self.mr.MetadataRemovalScript().ui(False)
+        accordion = " ".join(a for c in forge_stubs.COMPONENTS[start:] for a in c.args if isinstance(a, str))
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        for name, text in (("README point 1", readme[readme.index("1. **"):readme.index("2. **")]),
+                           ("module docstring item 1", doc[doc.index("1)"):doc.index("2)")]),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                           ("accordion text", accordion)):
+            text = " ".join(text.split())
+            self.assertIn("params.txt", text, name)
+            self.assertIn("--no-prompt-history", text, name)
+
+    def test_copy_mode_note_says_which_images_under_the_copy_name_are_still_replaced(self):
+        # An image with no metadata under the exact copy name is still taken for a clean copy
+        # made earlier and replaced (BatchFromDirectory.test_copy_mode_never_replaces_an_image_it_did_not_make
+        # keeps only images with metadata of their own or another letter case): the note opened
+        # with "Copy mode no longer replaces an image the extension did not make".
+        blocks = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))]
+        found = [b for b in blocks if "**Copy mode**" in b and "letter case" in b]
+        self.assertEqual(len(found), 1, found)
+        self.assertNotIn("an image the extension did not make", found[0])
+        self.assertRegex(found[0], r"no metadata under the exact copy name[^.]* still replaced")
+
+    def test_docs_say_the_colour_profile_is_removed(self):
+        # The ICC profile (and a PNG's other colour chunks) is not written again, so a photo with
+        # a wide-gamut profile can look different in colour-managed programs: "What is removed"
+        # named only text, EXIF, XMP and comments.
+        img, icc = noise(), b"\x00" * 128
+        colour = (png_chunk(b"gAMA", struct.pack(">I", 45455)) + png_chunk(b"cHRM", bytes(32))
+                  + png_chunk(b"sRGB", b"\x00"))
+        for ext, kwargs in ((".png", {}), (".jpg", {"quality": 85}), (".webp", {"quality": 80}), (".tif", {})):
+            src, dst = self.path("icc", "in" + ext), self.path("icc", "out" + ext)
+            img.save(src, icc_profile=icc, **kwargs)
+            if ext == ".png":
+                data = raw(src)
+                with open(src, "wb") as fh:
+                    fh.write(data[:33] + colour + data[33:])  # after IHDR
+            self.mr.strip_file(src, dst)
+            with Image.open(dst) as out:
+                self.assertNotIn("icc_profile", out.info, ext)
+            if ext == ".png":
+                self.assertEqual([k for k, _ in png_chunks(dst)], [b"IHDR", b"IDAT", b"IEND"])
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        for name, text in (("README What is removed", readme[readme.index("## What is removed"):
+                                                             readme.index("## What is kept")]),
+                           ("module docstring", doc[doc.index("What is removed"):doc.index("What is kept")]),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
+            blocks = [" ".join(b.split()) for b in text_blocks(text) if "colour profile" in b]
+            self.assertTrue(blocks, name)
+            self.assertTrue(any("ICC" in b and "gAMA" in b and "Display P3" in b for b in blocks), name)
+
+    def test_pop_up_docs_name_the_gradio_queue_it_needs(self):
+        # Gradio 3 (AUTOMATIC1111) shows gr.Warning only with its queue on (helpers.log_message:
+        # without it only warnings.warn), and AUTOMATIC1111 launched with --no-gradio-queue has
+        # none: the docs said "AUTOMATIC1111 also shows the pop-up" without exception.
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))))
+        for name, text in texts:
+            blocks = [" ".join(b.split()) for b in text_blocks(text)]
+            blocks = [b for b in blocks if "pop-up" in b and "AUTOMATIC1111" in b]
+            self.assertTrue(blocks, name)
+            for block in blocks:
+                self.assertIn("--no-gradio-queue", block, f"{name}: {block[:120]}")
+        self.assertIn("--no-gradio-queue", " ".join(self.mr._show_notice.__doc__.split()))
+
 
 if __name__ == "__main__":
     unittest.main()
