@@ -20,7 +20,8 @@ What it adds:
      the log.csv those buttons write keeps the prompt, and so does the params.txt the
      web UI rewrites in its own folder at every generation (the last generation's whole
      infotext, untouched here; the web UI launched with --no-prompt-history does not
-     create it). The "save_txt" sidecar
+     create it, but a params.txt already there stays until it is deleted: the option only
+     stops the web UI from writing it). The "save_txt" sidecar
      is not written (or kept, if the setting says so); any other .txt file with
      the same name (e.g. a training caption) is never deleted (with the setting
      off the sidecar is written as the web UI would, replacing a file with that
@@ -120,6 +121,9 @@ the pixels, see below):
           gAMA, cHRM and sRGB chunks. The pixel values stay, but a photo with a wide-gamut
           profile (e.g. Display P3, Adobe RGB) can look different in colour in colour-managed
           programs (web browsers, photo editors); in overwrite mode the profile is lost.
+  - The print resolution (dpi) of a rewritten image : a PNG's pHYs chunk, a JPEG's density
+          and a TIFF's resolution tags are not written again (a BMP gets the usual 96 dpi):
+          a 300 dpi scan comes out without its stated resolution; in overwrite mode it is lost.
   - Videos (auto-clean) : the container metadata (the prompt is its "description").
   Not removed: a prompt hidden inside the pixels (the "stealth" infotext of NovelAI
   images, the stealth-pnginfo extension, some Forge versions: the lowest bit of the
@@ -163,7 +167,12 @@ its depth):
     upright (the PNG Info button: an 8-bit PNG of the first frame, on AUTOMATIC1111 without
     transparency, see 4). An animated PNG or WebP that
     cannot be written as an animation (e.g. on AUTOMATIC1111 an APNG frame of 65.5 s or
-    more) is reported as an error and left as it is; only a GIF becomes one clean frame.
+    more, or an animation written as an APNG whose transparency changes where its colours
+    do not, e.g. a fade: the image library there would lose that change) is reported as an
+    error and left as it is; only a GIF becomes one clean frame. Animations and multi-page
+    TIFF files with more than 2000 frames or pages, or over about 268 megapixels summed over
+    all their frames or pages (e.g. 1024x1024 beyond 256 frames), are refused and left as
+    they are.
   - The real format of a file whose name says otherwise (e.g. a PNG named .jpg; one in a
     format not written here, e.g. an AVIF or ICO named .jpg, follows its name, or becomes a
     PNG where that would lose its transparency or frames), and on Linux/macOS the
@@ -255,6 +264,8 @@ def _is_supported(path: str) -> bool:
 _MAX_FRAMES = 2000                          # max frames per animated image
 _MAX_ANIM_TOTAL_PIXELS = 256 * 1024 * 1024  # ~268 Mpx total (~1 GB in RGBA)
 _MAX_IMAGE_PIXELS = 256 * 1024 * 1024       # ~268 Mpx: above the web UIs' grid limits (100/200 MP)
+_BUDGET_ERROR = ("Image exceeds the total-pixel safety budget: about 268 megapixels summed over "
+                 "all its frames or pages.")
 
 
 def _pixel_cap() -> int:
@@ -334,7 +345,7 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng:
     """
     n = getattr(im, "n_frames", 1)
     if n > _MAX_FRAMES:
-        raise ValueError(f"Animated image has too many frames ({n} > {_MAX_FRAMES}).")
+        raise ValueError(f"Image has too many frames or pages ({n} > {_MAX_FRAMES}).")
     frames, durations = [], []
     budget = _MAX_ANIM_TOTAL_PIXELS
     # Pillow's own drawing is turned off through its blend_op attribute (Pillow 9.5 to 12): where
@@ -346,7 +357,7 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng:
         w, h = im.size
         budget -= (w or 0) * (h or 0)
         if budget < 0:
-            raise ValueError("Animated image exceeds the total-pixel safety budget.")
+            raise ValueError(_BUDGET_ERROR)
         if keep_mode:
             if _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)
@@ -380,6 +391,46 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng:
         frames.append(clean)
         durations.append(im.info.get("duration", 100))
     return frames, durations
+
+
+_APNG_ALPHA_ERROR = ("animation whose transparency changes where its colours do not: the image library "
+                     "of this web UI (Pillow 9.5, e.g. on AUTOMATIC1111) would lose that change when "
+                     "writing it as an APNG, so it is left as it is")
+_apng_alpha_writer = []  # the probe's result, once it has run
+
+
+def _apng_writer_sees_alpha() -> bool:
+    """True if Pillow's APNG writer compares frames with their alpha (Pillow 12). Pillow 9.5
+    compares only their colours: a frame that changes only in transparency is merged into the one
+    before, and a change of transparency outside the area where the colours change is not written.
+    Probed once, by writing two frames that differ only in alpha (a failed probe is not kept)."""
+    if _apng_alpha_writer:
+        return _apng_alpha_writer[0]
+    try:
+        buf = io.BytesIO()
+        Image.new("RGBA", (1, 1), (255, 255, 255, 255)).save(
+            buf, format="PNG", save_all=True,
+            append_images=[Image.new("RGBA", (1, 1), (255, 255, 255, 128))])
+        buf.seek(0)
+        with Image.open(buf) as im:
+            _apng_alpha_writer.append(getattr(im, "n_frames", 1) == 2)
+    except Exception:
+        return False  # the frames are then checked
+    return _apng_alpha_writer[0]
+
+
+def _apng_alpha_lost(frames, first: int) -> bool:
+    """True if a colour-only APNG writer would lose a change of transparency between two
+    consecutive full-canvas RGBA frames (from frames[first]: a hidden still image is not compared)."""
+    from PIL import ImageChops
+    for a, b in zip(frames[first:], frames[first + 1:]):
+        box = ImageChops.subtract_modulo(b.convert("RGB"), a.convert("RGB")).getbbox()
+        alpha = ImageChops.difference(a.getchannel("A"), b.getchannel("A"))
+        if box:
+            alpha.paste(0, box)  # the writer stores that area whole, alpha included
+        if alpha.getbbox():
+            return True
+    return False
 
 
 # Formats that support multiple frames (for animated images)
@@ -467,14 +518,14 @@ def _decoded_frames(data: bytes):
     with Image.open(io.BytesIO(data)) as im:
         n = getattr(im, "n_frames", 1)
         if n > _MAX_FRAMES:
-            raise ValueError(f"Animated image has too many frames ({n} > {_MAX_FRAMES}).")
+            raise ValueError(f"Image has too many frames or pages ({n} > {_MAX_FRAMES}).")
         budget = _MAX_ANIM_TOTAL_PIXELS
         for i in range(n):
             im.seek(i)
             _check_bomb(im.size)
             budget -= im.size[0] * im.size[1]
             if budget < 0:
-                raise ValueError("Animated image exceeds the total-pixel safety budget.")
+                raise ValueError(_BUDGET_ERROR)
             yield im.mode, im.size, im.tobytes()
 
 
@@ -864,7 +915,9 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     Writes to a temporary file first and then replaces it, so an interruption
     never leaves a corrupted file in place of the original.
     Animated images (GIF/WEBP/APNG) keep all frames, timings and the loop (an APNG or WebP
-    the encoder cannot write raises; a GIF falls back to one clean frame);
+    the encoder cannot write raises, as does one whose transparency changes where its colours
+    do not under Pillow 9.5, whose APNG writer would lose that change; a GIF falls back to one
+    clean frame);
     for PNG the rewrite is lossless. A multi-page TIFF keeps every page; a 16-bit colour TIFF
     raises ValueError (Pillow reads it with 8 bits per sample). The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
@@ -1020,6 +1073,11 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             elif out_format == "PNG" and hidden_default:
                 # frames[0] stays the hidden still image; Pillow then times the appended frames only.
                 anim_kwargs.update(default_image=True, duration=durations[1:])
+            if (out_format == "PNG" and not _apng_writer_sees_alpha()
+                    and _apng_alpha_lost(frames, 1 if hidden_default else 0)):
+                # Not flattened in silence (a fade would become one still frame): as for an
+                # error of the writer, the original stays untouched.
+                raise ValueError(_APNG_ALPHA_ERROR)
             try:
                 frames[0].save(tmp, format=out_format, **anim_kwargs)
             except Exception:
@@ -1749,7 +1807,8 @@ class MetadataRemovalScript(scripts.Script):
                 f"{_MR_JOBS_MAX} generations made with this on since the web UI started; the log.csv "
                 "those buttons write still holds the prompt, and so does the params.txt the web UI "
                 "rewrites in its own folder at every generation (unless it is launched with "
-                "--no-prompt-history). With a Wan video model (Forge Neo) and the save_txt setting on "
+                "--no-prompt-history, which only stops it from writing that file: delete the one "
+                "already there). With a Wan video model (Forge Neo) and the save_txt setting on "
                 "(Write infotext to a text file next to every generated image), the .txt written next "
                 "to the video still holds the prompt: it is not removed.</div>"
             )

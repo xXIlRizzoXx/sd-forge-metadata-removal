@@ -40,7 +40,8 @@ The extension works in **four places**:
      The web UI also writes the last generation's whole infotext (prompt, negative prompt,
      seed, model) to `params.txt` in its own folder, rewritten at every generation, for the
      button that reads the last prompt back; the extension does not touch it. Launch the web
-     UI with `--no-prompt-history` if it should not create that file.
+     UI with `--no-prompt-history` if it should not create that file, and delete the
+     `params.txt` already there: the option only stops the web UI from writing it.
      With a **Wan** video model (Forge Neo) the generated **video** is rewritten without its
      metadata too, by a lossless stream copy with the web UI's own `ffmpeg` (also a video
      written over an older one with the same name, when *Append an ascending number to the
@@ -196,6 +197,12 @@ below):
   with a wide-gamut profile (e.g. Display P3 or Adobe RGB, from a phone, a camera or a photo
   editor) can look different in colour (usually duller) in programs that use colour profiles,
   such as web browsers and photo editors; in overwrite mode the profile is lost.
+- **The print resolution** (dpi) of a rewritten image: a PNG's `pHYs` chunk, the density of
+  a JPEG and the resolution tags of a TIFF are not written again, and a BMP gets the usual
+  96 dpi. The pixels do not change, but a 300 dpi scan comes out without its stated
+  resolution (a photo editor shows e.g. 72 dpi, a word processor may place it at another
+  size); in overwrite mode the value is lost. A JPEG left as it is (see *What is kept*)
+  keeps it.
 - **Videos** (automatic cleaning, Wan models on Forge Neo): the container metadata (the
   prompt is stored as its `description`).
 
@@ -251,16 +258,23 @@ image loses its bit depth (see point 4). Everything below holds for the other to
 - **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop (a GIF
   that plays once still plays once, an APNG's still image for viewers without animation
   support stays out of the animation, and APNG frames, also those drawn over the frame
-  before or that clear their area when they end, look as they do in a browser);
+  before or that clear their area when they end, look as they do in a browser; on
+  AUTOMATIC1111 an animation whose transparency changes where its colours do not, e.g. a
+  fade, is listed as an error and left as it is, because the image library there would lose
+  that change when writing it as an APNG);
   **multi-page TIFF** files keep every page and its
-  bit depth (e.g. 16-bit grayscale), each page upright. The PNG Info button is the
-  exception: it saves an 8-bit PNG of the first frame, on AUTOMATIC1111 without
+  bit depth (e.g. 16-bit grayscale), each page upright. Animations and multi-page TIFF
+  files with more than 2000 frames or pages, or over about 268 megapixels summed over all
+  their frames or pages, are refused (see *Security and robustness*). The PNG Info button
+  is the exception: it saves an 8-bit PNG of the first frame, on AUTOMATIC1111 without
   transparency (see point 4).
 - The **real format** of each file, also when its name says otherwise (e.g. a transparent
   PNG saved as `.jpg`): it is rewritten in its own format under the same name. A file in a
-  format the extension does not write (e.g. an AVIF, HEIC or ICO image saved as `.jpg`) is
+  format the extension does not write (e.g. an AVIF or ICO image saved as `.jpg`) is
   rewritten in the format of its name, or as a PNG under the same name when that format
   would lose its transparency or its frames (a JPEG name, or a BMP name for an animation).
+  A HEIC or JXL image is opened only where the web UI has their plugin (Forge Neo): on
+  AUTOMATIC1111 one saved as `.jpg` is listed as an error and left as it is.
 - On **Linux/macOS**, the **file permissions** of a file that is rewritten; new files get
   the usual ones, as when the web UI saves an image.
 
@@ -344,15 +358,19 @@ The extension went through two multi-agent security audits (one final audit befo
 publication) and includes several protections:
 
 - **Malicious images**: refuses images with disproportionate dimensions (*decompression
-  bomb*, over about 268 megapixels, whatever other extensions set) and animations with a
-  huge number of frames, to avoid exhausting memory. Below that, Pillow (the web UI's image
-  library) may refuse an image first: it refuses images over about 179 megapixels unless the
-  web UI or an extension has raised its limit (e.g. the *X/Y/Z plot* does when it runs); such
-  an image is reported as not cleaned.
+  bomb*, over about 268 megapixels, whatever other extensions set) and animations and
+  multi-page TIFF files with more than 2000 frames or pages, or over about 268 megapixels
+  summed over all their frames or pages (e.g. a 1024x1024 animation of more than 256 frames,
+  or a 17-page scan of 4000x4000 pixels), to avoid exhausting memory: they are listed as an
+  error and left as they are. Below that, Pillow (the web UI's image library) may refuse an
+  image first: it refuses images over about 179 megapixels unless the web UI or an extension
+  has raised its limit (e.g. the *X/Y/Z plot* does when it runs); such an image is reported
+  as not cleaned.
 - **Animated GIFs**: if the encoder can't save the animation, it falls back to a single
   **still-cleaned** frame (the image never stays with its metadata). An animated PNG or WEBP
   that can't be saved as an animation (e.g. on AUTOMATIC1111 an APNG frame shown for 65.5
-  seconds or more) is instead listed as an error and left as it is.
+  seconds or more, or an APNG whose transparency changes where its colours do not, e.g. a
+  fade) is instead listed as an error and left as it is.
 - **Paths**: the dedicated folder name is reduced to a simple name, so a wrong value in
   Settings cannot write outside the images root, and a copy suffix that is not a plain name
   part is not used, so a copy is never written into another folder; with *Include

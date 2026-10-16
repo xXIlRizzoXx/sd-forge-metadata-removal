@@ -112,8 +112,10 @@ versioning follows [SemVer](https://semver.org/).
   pixels that change between frames (e.g. made with a recent Pillow).
 - **APNG** files whose still image is meant only for viewers without animation support
   keep it out of the animation (it became a visible first frame on every loop).
-- **APNG** frames look as they do in a browser. Frames drawn over the frame before (as
-  optimized APNG stickers and some encoders store them): their half-transparent pixels came
+- **APNG** frames look as they do in a browser (on AUTOMATIC1111 an APNG whose transparency
+  changes where its colours do not is listed as an error instead: see the next bullet).
+  Frames drawn over the frame before (as optimized APNG stickers and some encoders store
+  them): their half-transparent pixels came
   out darker and more see-through, opaque areas under them let the background show through,
   in a greyscale APNG with a colour key the pixels meant to show the frame below became holes
   or patches of the key colour, and the first frame of an APNG with a still image for viewers
@@ -124,7 +126,12 @@ versioning follows [SemVer](https://semver.org/).
 - An **animated PNG or WebP** that cannot be written back as an animation (e.g. on
   AUTOMATIC1111 an APNG frame shown for 65.5 seconds or more) is listed as an error and left
   as it is: it was saved as its first frame alone and reported as cleaned, so in overwrite
-  mode the animation was lost. Only a GIF still falls back to one clean still frame.
+  mode the animation was lost. Only a GIF still falls back to one clean still frame. On
+  AUTOMATIC1111 the same now holds for an animation written as an APNG whose transparency
+  changes where its colours do not (e.g. a fade, or an outline that disappears): the image
+  library there (Pillow 9.5) compares frames by their colours only, so such a fade came out as
+  one still frame, and a change of transparency next to a change of colour was lost, under a
+  report saying the file was cleaned.
 - An **animated WEBP** whose first frame is an opaque rectangle on a transparent background
   (e.g. a banner or a clip with transparent margins) keeps its transparency: the WebP encoder
   wrote it without its alpha flag, so the web UI and other programs showed the transparent
@@ -148,10 +155,12 @@ versioning follows [SemVer](https://semver.org/).
 - A file whose **extension does not match its content** (e.g. a transparent PNG or an
   animated WebP saved as `.jpg`) keeps its real format: it was converted by its name,
   losing its transparency, its frames or colours. One in a format the extension does not
-  write (e.g. a transparent or animated AVIF, HEIC, ICO or TGA image saved as `.jpg`) is
+  write (e.g. a transparent or animated AVIF, ICO or TGA image saved as `.jpg`) is
   rewritten as a PNG under the same name when the format of its name would lose its
   transparency or its frames; an opaque one still follows its name, also when it is stored
-  with an alpha channel that is fully opaque (e.g. a 32-bit TGA or ICO image).
+  with an alpha channel that is fully opaque (e.g. a 32-bit TGA or ICO image). A HEIC or JXL
+  image is opened only where the web UI has their plugin (Forge Neo): on AUTOMATIC1111 one
+  saved as `.jpg` is listed as an error and left as it is.
 - The **temporary file** left behind when the web UI is closed while an image is being written
   is now named `.metadata-removal-….tmp`: it was an anonymous `tmpXXXXXXXX.png` that the Image
   Browser listed and that every later *Batch from Directory* run reported as an error.
@@ -182,10 +191,11 @@ versioning follows [SemVer](https://semver.org/).
   **videos** it finds (`.mp4`, `.mkv`: Forge Neo's Wan videos keep the prompt in their
   metadata, and only automatic cleaning cleans them): they were skipped without a word and
   the summary looked complete.
-- **Batch from Directory**, the Image Browser button and the upload boxes clean JPEG files
-  named `.jfif` or `.jpe` (as web browsers on Windows often save them) and animated PNG files
-  named `.apng`: *Batch from Directory* skipped them without a word ("No supported images
-  found" when they were alone) and they kept the prompt.
+- **Batch from Directory** and the upload boxes clean JPEG files named `.jfif` or `.jpe` (as
+  web browsers on Windows often save them) and animated PNG files named `.apng`: *Batch from
+  Directory* skipped them without a word ("No supported images found" when they were alone)
+  and they kept the prompt. (The Image Browser does not list such files, so its button never
+  reaches them.)
 - **Batch from Directory** with *Include subfolders*: a folder reached through a junction or
   a symlink is scanned once (the same images were cleaned twice, up to 64 times with a link
   to a parent folder), subfolders that are directory symlinks (usual on Linux/macOS) are
@@ -346,7 +356,8 @@ versioning follows [SemVer](https://semver.org/).
   generation's whole infotext (prompt, negative prompt, seed, model) to `params.txt` in its
   own folder at every generation, for its button that reads the last prompt back, and that
   the extension does not touch it: launching the web UI with `--no-prompt-history` stops it
-  from creating that file. They did not name this file.
+  from writing that file, but does not delete a `params.txt` already there, which keeps the
+  last prompt until it is deleted by hand. They did not name this file.
 - Documentation: the README, the description at the top of the source file and the text at
   the top of the tab now say that the **colour profile** is removed too: the ICC profile of
   PNG, JPEG, WEBP and TIFF files and, for a PNG, its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change,
@@ -354,6 +365,19 @@ versioning follows [SemVer](https://semver.org/).
   or a photo editor) can look different in colour in programs that use colour profiles (web
   browsers, photo editors); in overwrite mode the profile is lost. They listed only text,
   EXIF, XMP and comments.
+- Documentation: the README and the description at the top of the source file now say that
+  the **print resolution** (dpi) of a rewritten image is not kept: a PNG's `pHYs` chunk, the
+  density of a JPEG and the resolution tags of a TIFF are not written again, and a BMP gets
+  the usual 96 dpi. The pixels do not change, but a 300 dpi scan comes out without its stated
+  resolution (a photo editor shows e.g. 72 dpi, a word processor may place it at another
+  size); in overwrite mode the value is lost. They did not mention it.
+- Documentation: the README and the description at the top of the source file now give the
+  limits of animations and multi-page TIFF files: more than 2000 frames or pages, or over
+  about 268 million pixels summed over all their frames or pages (e.g. a 1024x1024 GIF of
+  more than 256 frames, or a 17-page scan of 4000x4000 pixels), are refused and left as they
+  are. They spoke only of animations "with a huge number of frames", and the README said a
+  multi-page TIFF keeps every page. The refusal now says "frames or pages" instead of
+  "Animated image", also for a TIFF.
 
 ### Changed
 

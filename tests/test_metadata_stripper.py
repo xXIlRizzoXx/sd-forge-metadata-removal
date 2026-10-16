@@ -766,6 +766,74 @@ class CoreCleaning(Base):
                     self.assertTrue(raw(src) == before, name)
         self.assertEqual(sorted(os.listdir(os.path.dirname(src))), ["anim.gif", "anim.png", "anim.webp"])
 
+    def test_apng_whose_transparency_changes_alone_is_never_flattened_in_silence(self):
+        # Pillow 9.5 (AUTOMATIC1111) compares APNG frames by their colours only: a frame that
+        # changes only its transparency (a fade) was merged into the one before, and a change of
+        # transparency outside the area where the colours change was lost. The cleaned file came
+        # out as one still frame, reported as cleaned (for good in overwrite mode). Such a file is
+        # now left as it is and listed as an error where the writer is like that; Pillow 12.3
+        # (Forge Neo) writes it whole.
+        def rows(pixels):
+            return zlib.compress(b"\x00" + bytes(v for p in pixels for v in p))
+
+        def apng(frames, still=None):  # frames: one row of RGBA pixels each, SOURCE, no disposal
+            w = len(frames[0])
+            data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, 1, 8, 6, 0, 0, 0))
+                    + png_chunk(b"acTL", struct.pack(">II", len(frames), 0))
+                    + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B))
+            if still is not None:
+                data += png_chunk(b"IDAT", rows(still))
+            seq = 0
+            for i, pixels in enumerate(frames):
+                data += png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, w, 1, 0, 0, 1, 10, 0, 0))
+                seq += 1
+                if i or still is not None:
+                    data += png_chunk(b"fdAT", struct.pack(">I", seq) + rows(pixels))
+                    seq += 1
+                else:
+                    data += png_chunk(b"IDAT", rows(pixels))
+            return data + png_chunk(b"IEND", b"")
+
+        # The writer of this host, probed as the extension must probe it.
+        buf = io.BytesIO()
+        Image.new("RGBA", (1, 1), (255, 255, 255, 255)).save(
+            buf, format="PNG", save_all=True, append_images=[Image.new("RGBA", (1, 1), (255, 255, 255, 128))])
+        buf.seek(0)
+        with Image.open(buf) as probe:
+            sees_alpha = probe.n_frames == 2
+        self.assertEqual(self.mr._apng_writer_sees_alpha(), sees_alpha)
+        red, black, green = (255, 0, 0), (0, 0, 0), (0, 255, 0)
+        lost = {  # name: frames whose alpha change the colour-only writer loses
+            "fade": [[red + (255,)], [red + (128,)], [red + (40,)]],
+            "outside the colour change": [[black + (255,), red + (255,)], [black + (0,), green + (255,)]],
+        }
+        kept = {  # name: (still image or None, frames) written right by every host
+            "soft edges that move": (None, [[red + (255,), red + (128,)], [green + (128,), green + (255,)]]),
+            "still image outside the animation": ([red + (255,)], [[red + (128,)], [(0, 0, 255, 128)]]),
+        }
+        cases = [(n, None, f, not sees_alpha) for n, f in lost.items()] + [(n, s, f, False) for n, (s, f) in kept.items()]
+        for name, still, frames, refused in cases:
+            data = apng(frames, still)
+            src = self.path("alpha", name.replace(" ", "_") + ".png")
+            with open(src, "wb") as fh:
+                fh.write(data)
+            if refused:
+                with self.assertRaisesRegex(ValueError, "transparency", msg=name):
+                    self.mr.strip_file(src, src)  # in place, as the overwrite mode
+                self.assertTrue(raw(src) == data, name)
+                continue
+            self.mr.strip_file(src, src)
+            self.assertNoSecret(src)
+            with Image.open(src) as out:
+                self.assertEqual(out.n_frames, len(frames) + (still is not None), name)
+                seen = []
+                for i in range(out.n_frames):
+                    out.seek(i)
+                    frame = out.convert("RGBA")
+                    seen.append([frame.getpixel((x, 0)) for x in range(frame.width)])
+            self.assertEqual(seen[1:] if still is not None else seen, frames, name)
+        self.assertEqual(len(os.listdir(os.path.dirname(src))), len(cases))  # no temporary file left
+
     def test_multipage_tiff_keeps_every_page(self):
         # Pages 2..n were dropped, and a 16-bit page became solid white (RGBA conversion).
         pages = [noise(), Image.new("L", (20, 10), 90), Image.new("I;16", (8, 8), 25000),
@@ -5992,6 +6060,122 @@ class PublicTexts(Base):
             for block in blocks:
                 self.assertIn("--no-gradio-queue", block, f"{name}: {block[:120]}")
         self.assertIn("--no-gradio-queue", " ".join(self.mr._show_notice.__doc__.split()))
+
+    def test_docs_name_the_apng_transparency_limit_of_automatic1111(self):
+        # The README and the CHANGELOG said APNG frames "look as they do in a browser" without an
+        # exception, while on AUTOMATIC1111 (Pillow 9.5) an APNG whose transparency changes where
+        # its colours do not (a fade) cannot be written: it is now listed as an error
+        # (test_apng_whose_transparency_changes_alone_is_never_flattened_in_silence).
+        self.assertIn("transparency changes where its colours do not", self.mr._APNG_ALPHA_ERROR)
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        texts = (("README Animated images", [b for b in text_blocks(readme) if "**Animated images**" in b]),
+                 ("README Security", [b for b in text_blocks(readme) if "**Animated GIFs**" in b]),
+                 ("CHANGELOG.md (unreleased)", text_blocks(unreleased(repo_text("CHANGELOG.md")))),
+                 ("module docstring", text_blocks(doc[doc.index("What is kept"):])))
+        for name, blocks in texts:
+            blocks = [" ".join(b.split()) for b in blocks]
+            self.assertTrue(any("AUTOMATIC1111" in b and "transparency changes where its colours do not" in b
+                                for b in blocks), name)
+            for block in blocks:
+                if "look as they do in a browser" in block:
+                    self.assertIn("transparency changes where its colours do not", block, name)
+
+    def test_params_txt_docs_say_an_existing_file_stays(self):
+        # --no-prompt-history only stops the web UI from writing params.txt (processing.py of both
+        # hosts; nothing deletes it): a params.txt already there keeps the last prompt. The texts
+        # said only that the option stops the web UI from creating the file.
+        start = len(forge_stubs.COMPONENTS)
+        self.mr.MetadataRemovalScript().ui(False)
+        accordion = " ".join(a for c in forge_stubs.COMPONENTS[start:] for a in c.args if isinstance(a, str))
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        for name, text in (("README point 1", readme[readme.index("1. **"):readme.index("2. **")]),
+                           ("module docstring item 1", doc[doc.index("1)"):doc.index("2)")]),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                           ("accordion text", accordion)):
+            text = " ".join(text.split())
+            at = text.index("--no-prompt-history")
+            near = text[max(0, at - 300):at + 300]
+            self.assertIn("delete", near, name)
+            self.assertIn("already there", near, name)
+
+    def test_docs_say_the_print_resolution_is_not_kept(self):
+        # A rewritten image gets no print resolution (PNG pHYs, JPEG density, TIFF resolution tags;
+        # a BMP gets Pillow's default): a 300 dpi scan comes out without its 300 dpi. "What is
+        # removed" and "What is kept" said nothing about it.
+        for ext in (".png", ".jpg", ".tif", ".bmp"):
+            src, dst = self.path("dpi", "in" + ext), self.path("dpi", "out" + ext)
+            noise().save(src, dpi=(300, 300))
+            with Image.open(src) as im:
+                self.assertEqual(round(im.info["dpi"][0]), 300, ext)
+            self.mr.strip_file(src, dst)
+            with Image.open(dst) as out:
+                self.assertNotEqual(round((out.info.get("dpi") or (0, 0))[0]), 300, ext)
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        for name, text in (("README What is removed", readme[readme.index("## What is removed"):
+                                                             readme.index("## What is kept")]),
+                           ("module docstring", doc[doc.index("What is removed"):doc.index("What is kept")]),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
+            blocks = [" ".join(b.split()) for b in text_blocks(text) if "print resolution" in b]
+            self.assertTrue(any("dpi" in b and "pHYs" in b and "TIFF" in b for b in blocks), name)
+
+    def test_docs_name_the_total_pixel_limit_of_animations_and_pages(self):
+        # Animations and multi-page TIFF files are refused over about 268 megapixels summed over
+        # all their frames or pages (a 1024x1024 GIF of 260 frames, a 17-page 4000x4000 scan),
+        # not only with "a huge number of frames"; the refusal of a TIFF said "Animated image".
+        self.assertEqual((self.mr._MAX_FRAMES, self.mr._MAX_ANIM_TOTAL_PIXELS), (2000, 256 * 1024 * 1024))
+        src = self.path("pages", "scan.tif")
+        pages = [noise(), noise(), noise()]
+        pages[0].save(src, save_all=True, append_images=pages[1:], description=SECRET)
+        before = raw(src)
+        w, h = pages[0].size
+        with mock.patch.object(self.mr, "_MAX_ANIM_TOTAL_PIXELS", w * h * 2):
+            with self.assertRaisesRegex(ValueError, "total-pixel") as caught:
+                self.mr.strip_file(src, src)
+        self.assertNotIn("Animated", str(caught.exception))
+        self.assertIn("frames or pages", str(caught.exception))
+        self.assertTrue(raw(src) == before)
+        with mock.patch.object(self.mr, "_MAX_FRAMES", 2):
+            with self.assertRaisesRegex(ValueError, "too many frames") as caught:
+                self.mr.strip_file(src, src)
+        self.assertNotIn("Animated", str(caught.exception))
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        for name, blocks in (("README Security", [b for b in text_blocks(readme) if "Malicious images" in b]),
+                             ("README What is kept", [b for b in text_blocks(readme) if "**Animated images**" in b]),
+                             ("module docstring", text_blocks(doc)),
+                             ("CHANGELOG.md (unreleased)", text_blocks(unreleased(repo_text("CHANGELOG.md"))))):
+            blocks = [" ".join(b.split()) for b in blocks]
+            self.assertTrue(any("2000 frames" in b and "multi-page TIFF" in b and "summed over" in b
+                                for b in blocks), name)
+
+    def test_changelog_does_not_promise_jfif_files_to_the_image_browser(self):
+        # The images-browser extension lists only .png, .jpg, .jpeg, .bmp, .gif, .webp, .svg and
+        # .avif files (image_ext_list): a .jfif, .jpe or .apng file never shows there, so its
+        # button cannot reach one. The note said the Image Browser button now cleans them.
+        blocks = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))
+                  if "`.jfif`" in b]
+        self.assertTrue(blocks)
+        for block in blocks:
+            self.assertNotIn("the Image Browser button,", block)
+            if "Image Browser" in block:
+                self.assertIn("does not list", block)
+
+    def test_docs_tie_heic_and_jxl_files_to_their_plugin(self):
+        # Only Forge Neo has the HEIC and JXL plugins (pillow_heif, pillow-jxl-plugin): on
+        # AUTOMATIC1111 a HEIC photo named .jpg cannot be opened, is listed as an error and keeps
+        # its prompt. The README and the CHANGELOG gave it as an example of a file rewritten in the
+        # format of its name.
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        found = 0
+        for name, text in (("README.md", readme), ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                           ("module docstring", doc)):
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if "saved as `.jpg`" in block or "named .jpg" in block:
+                    found += 1
+                    if re.search(r"\b(HEIC|JXL)\b", block):
+                        self.assertIn("AUTOMATIC1111", block, name)
+                        self.assertIn("listed as an error", block, name)
+        self.assertGreaterEqual(found, 3)
 
 
 if __name__ == "__main__":
