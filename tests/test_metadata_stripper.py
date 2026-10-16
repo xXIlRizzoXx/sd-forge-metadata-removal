@@ -2805,6 +2805,42 @@ class BatchFromDirectory(Base):
         self.assertNoSecret(os.path.join(out, "sub", "c.png"))
         self.assertEqual(raw(os.path.join(folder, "a.png")), before)
 
+    def test_nothing_cleaned_does_not_say_saved(self):
+        # A folder whose only image cannot be cleaned: the summary said "Saved in <dedicated
+        # folder> (subfolder structure preserved)." (or "Saved as clean copies" / "Saved
+        # overwriting the originals") with "cleaned: 0" and nothing saved.
+        said = {self.mr.MODE_FOLDER: "Saved in <code>", self.mr.MODE_COPY: "Saved as clean copies",
+                self.mr.MODE_OVERWRITE: "Saved overwriting the originals"}
+        for mode, saved in said.items():
+            with self.subTest(mode=mode):
+                self.opts.mr_output_mode = mode
+                folder = os.path.dirname(self.path(f"broken-{len(saved)}", "x"))
+                with open(os.path.join(folder, "broken.png"), "wb") as fh:
+                    fh.write(b"not an image " + SECRET_B)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report = self.mr.clean_directory(folder, False)
+                self.assertIn("cleaned: 0 — errors: 1", report)
+                self.assertIn("Nothing was saved.", report)
+                self.assertNotIn("Saved", report)
+                self.assertEqual(sorted(os.listdir(folder)), ["broken.png"])
+                # one image cleaned next to it: still said
+                gradient().save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=SECRET))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report = self.mr.clean_directory(folder, False)
+                self.assertIn("cleaned: 1 — errors: 1", report)
+                self.assertIn(saved, report)
+                self.assertNotIn("Nothing was saved.", report)
+        # Copy mode, the bad image next to a clean copy of an earlier run: the copy is still named.
+        folder = os.path.dirname(self.path("copies", "x"))
+        gradient().save(os.path.join(folder, "c_clean.png"))
+        with open(os.path.join(folder, "broken.png"), "wb") as fh:
+            fh.write(b"not an image")
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        with contextlib.redirect_stdout(io.StringIO()):
+            report = self.mr.clean_directory(folder, False)
+        self.assertIn("Nothing was saved.", report)
+        self.assertIn("Skipped as clean copies", report)
+
     def test_copy_mode_creates_suffixed_copies_once(self):
         folder = self.make_folder()
         self.opts.mr_output_mode = self.mr.MODE_COPY
@@ -4749,6 +4785,64 @@ class UploadsAndButtons(Base):
         hidden, message = cleared[0].calls[0]["fn"]()
         self.assertEqual((hidden.get("visible"), message), (False, ""))
 
+    def test_tab_message_and_download_go_when_another_image_is_uploaded(self):
+        # Single Image and Batch Process: after a clean, loading another image (or removing it)
+        # left "Done.", the preview and the download of the previous one under the new upload,
+        # as if the new image were already cleaned and saved.
+        for version in ("3.41.2", "4.40.0"):
+            with self.subTest(gradio=version):
+                self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
+                start = len(forge_stubs.COMPONENTS)
+                self.mr.on_ui_tabs()
+                tab = forge_stubs.COMPONENTS[start:]
+                uploads = [c for c in tab if "file_types" in c.kw]
+                buttons = [c for c in tab if c.args == ("Clean metadata",)]
+                self.assertEqual([c.label for c in uploads], ["Image", "Images (drop here or click to choose)"])
+                for upload, button, shown in zip(uploads, buttons, (3, 2)):
+                    outputs = button.events[0].calls[-1]["outputs"]  # what the clean fills in
+                    self.assertEqual(len(outputs), shown)
+                    cleared = [ev for ev in upload.events if ev.kind == "change"]
+                    self.assertEqual(len(cleared), 1, upload.label)
+                    self.assertEqual(cleared[0].calls[0]["outputs"], outputs)
+                    self.assertEqual(cleared[0].calls[0].get("show_progress"), "hidden")
+                    message, *hidden = cleared[0].calls[0]["fn"]()
+                    self.assertEqual(message, "")
+                    self.assertEqual([h.get("visible") for h in hidden], [False] * (shown - 1))
+                    self.assertTrue(all("value" not in h for h in hidden))
+                    # the click still clears first and then cleans
+                    self.assertEqual([ev.kind for ev in button.events], ["click"])
+                    self.assertEqual(len(button.events[0].calls), 2)
+                    self.assertEqual(button.events[0].calls[-1]["inputs"], [upload])
+
+    def test_batch_process_with_nothing_cleaned_does_not_say_saved(self):
+        # Only uploads that cannot be cleaned (a damaged PNG, a text file named .png): the summary
+        # said "Saved to <folder> — also downloadable below." with nothing saved and no download.
+        good = self.path("upload", "good.png")
+        gradient().save(good, pnginfo=png_info(parameters=SECRET))
+        cut, fake = self.path("upload", "cut.png"), self.path("upload", "fake.png")
+        with open(cut, "wb") as fh:
+            fh.write(raw(good)[:16] + b"\xff" * 64)  # the PNG signature, then garbage
+        with open(fake, "wb") as fh:
+            fh.write(b"not an image " + SECRET_B)
+        out = os.path.join(self.root, "Metadata Removal")
+        for uploads in ([cut], [fake], [cut, fake]):
+            with self.subTest(uploads=[os.path.basename(u) for u in uploads]):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    status, files = self.mr.clean_batch(uploads)
+                self.assertIn(f"cleaned: 0 — errors: {len(uploads)}", status)
+                self.assertIn("Nothing was saved.", status)
+                self.assertNotIn("Saved to", status)
+                self.assertNotIn("downloadable", status)
+                self.assertFalse(files.get("visible"))
+                self.assertEqual(os.listdir(out), [])
+        # one image cleaned: still said, next to the error
+        with contextlib.redirect_stdout(io.StringIO()):
+            status, files = self.mr.clean_batch([good, cut])
+        self.assertIn("cleaned: 1 — errors: 1", status)
+        self.assertIn(f"Saved to <code>{html.escape(out)}</code> — also downloadable below.", status)
+        self.assertNotIn("Nothing was saved.", status)
+        self.assertEqual(files.get("value"), [os.path.join(out, "good.png")])
+
     def fake_image_browser(self, indexed):
         """A loaded images-browser script as the extension finds it: its in-memory index of the
         parameters of every image it listed (exif_cache, aes_cache) and its database
@@ -5794,6 +5888,14 @@ class PublicTexts(Base):
             text = " ".join(text.split())
             self.assertIn("params.txt", text, name)
             self.assertIn("--no-prompt-history", text, name)
+            # Forge Neo's save_video writes the whole infotext to a .txt next to a Wan video when
+            # save_txt is on, outside the image callbacks: it keeps the prompt too. The text below
+            # the checkbox said every video is saved without prompt and the docstring said "the
+            # save_txt sidecar is not written".
+            blocks = [b for b in re.split(r"(?<=[.;])\s", text) if "save_txt" in b and "video" in b]
+            self.assertTrue(blocks, name)
+            self.assertTrue(any(w in b for b in blocks for w in ("not removed", "still holds the prompt",
+                                                                 "keeps the prompt")), (name, blocks))
 
     def test_copy_mode_note_says_which_images_under_the_copy_name_are_still_replaced(self):
         # An image with no metadata under the exact copy name is still taken for a clean copy
@@ -5862,6 +5964,20 @@ class PublicTexts(Base):
             blocks = [" ".join(b.split()) for b in text_blocks(text) if "colour profile" in b]
             self.assertTrue(blocks, name)
             self.assertTrue(any("ICC" in b and "gAMA" in b and "Display P3" in b for b in blocks), name)
+
+    def test_tab_intro_names_the_files_left_as_they_are_and_the_colour_profile(self):
+        # The text at the top of the tab, the first one a user reads, named only the 16-bit colour
+        # TIFF as left as it is (a 16-bit animated PNG is too) and said nothing about the colour
+        # profile, which is removed (the colours of a Display P3 photo change).
+        start = len(forge_stubs.COMPONENTS)
+        self.mr.on_ui_tabs()
+        intro = next(c for c in forge_stubs.COMPONENTS[start:] if type(c).__name__ == "HTML" and c.args)
+        text = " ".join(intro.args[0].split())
+        for part in ("a 16-bit colour TIFF and a 16-bit animated PNG are left as they are and listed as an error",
+                     "The colour profile (ICC) is removed too"):
+            self.assertIn(part, text)
+        # the error those files get (test_16bit_apng_is_left_as_it_is) uses the same words
+        self.assertTrue(self.mr._APNG_DEEP_ERROR.startswith("16-bit animated PNG"))
 
     def test_pop_up_docs_name_the_gradio_queue_it_needs(self):
         # Gradio 3 (AUTOMATIC1111) shows gr.Warning only with its queue on (helpers.log_message:

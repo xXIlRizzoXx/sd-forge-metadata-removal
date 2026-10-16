@@ -94,7 +94,8 @@ versioning follows [SemVer](https://semver.org/).
   same colours and transparency, as is each such page of a multi-page TIFF.
 - A **16-bit animated PNG** (e.g. exported by a video tool) is left as it is and listed as an
   error too: its frames were rewritten with 8 bits per sample (and an alpha channel) and
-  reported as cleaned. A 16-bit PNG with a single frame keeps its 16 bits.
+  reported as cleaned. A 16-bit PNG with a single frame keeps its 16 bits. The text at the
+  top of the tab names it next to the 16-bit colour TIFF.
 - **Transparency** stored as a PNG colour key (common for optimized logos and icons, also
   in 1-, 2- and 4-bit greyscale files) and the alpha channel of 32-bit BMP files are kept
   (the transparent areas became opaque).
@@ -302,6 +303,14 @@ versioning follows [SemVer](https://semver.org/).
 - **Single Image** no longer shows a broken preview of a cleaned **TIFF** (web browsers other
   than Safari cannot show one): the preview is left out and the message says why; the
   download is unchanged.
+- **Single Image** and **Batch Process**: the message, the preview and the download of the
+  last clean go as soon as another image is uploaded (or the upload is removed). They stayed
+  below the new upload until the next click, so a new image that was not cleaned yet looked
+  cleaned and saved, and the download offered the file of the previous one.
+- **Batch Process** and **Batch from Directory** no longer say "Saved to … — also
+  downloadable below" (or "Saved in …", "Saved as clean copies …", "Saved overwriting the
+  originals") when no image was cleaned, e.g. when every image is damaged: the summary says
+  "Nothing was saved." next to the errors.
 - Documentation: the PNG Info **Remove metadata** button saves an 8-bit PNG of the first frame
   as the web UI decoded it (e.g. `photo.jpg` becomes `photo.png`, an animation becomes a still
   image, a 16-bit image loses its depth, and on AUTOMATIC1111 the copy has no transparency),
@@ -338,9 +347,9 @@ versioning follows [SemVer](https://semver.org/).
   own folder at every generation, for its button that reads the last prompt back, and that
   the extension does not touch it: launching the web UI with `--no-prompt-history` stops it
   from creating that file. They did not name this file.
-- Documentation: the README and the description at the top of the source file now say that
-  the **colour profile** is removed too: the ICC profile of PNG, JPEG, WEBP and TIFF files
-  and, for a PNG, its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change,
+- Documentation: the README, the description at the top of the source file and the text at
+  the top of the tab now say that the **colour profile** is removed too: the ICC profile of
+  PNG, JPEG, WEBP and TIFF files and, for a PNG, its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change,
   but a photo with a wide-gamut profile (e.g. Display P3 or Adobe RGB, from a phone, a camera
   or a photo editor) can look different in colour in programs that use colour profiles (web
   browsers, photo editors); in overwrite mode the profile is lost. They listed only text,
@@ -371,7 +380,8 @@ versioning follows [SemVer](https://semver.org/).
   file permissions on Linux/macOS, and a temporary file left behind when the web UI is closed
   during the copy is named `.metadata-removal-….mp4.tmp` (or `.mkv.tmp`), so the Image Browser
   does not list it. The `.txt` the web UI's *save_txt* option writes next to a video is not
-  removed.
+  removed: it still holds the whole infotext, as the text below the checkbox and the
+  description at the top of the source file say.
 - A prompt hidden **inside the pixels** (the *stealth* infotext of NovelAI images, of the
   stealth-pnginfo extension and of some Forge versions) is now reported as metadata still
   present (in the summary, by the Image Browser button and, for automatic cleaning, below

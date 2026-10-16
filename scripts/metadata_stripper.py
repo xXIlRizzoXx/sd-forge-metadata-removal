@@ -27,9 +27,10 @@ What it adds:
      name). The videos of Wan models
      (Forge Neo) are rewritten without their metadata by a stream copy with the
      web UI's own ffmpeg (also one written over an older video with the same name, when
-     "Append an ascending number to the filename" is off). A file that could not be
-     cleaned is reported below the image gallery (and in the console; only there for
-     the X/Y/Z plot's images after the first cell, with the img2img Batch tab also those
+     "Append an ascending number to the filename" is off); the .txt the web UI's
+     "save_txt" option writes next to a video still holds the whole infotext and is not
+     removed. A file that could not be cleaned is reported below the image gallery
+     (and in the console; only there for the X/Y/Z plot's images after the first cell, with the img2img Batch tab also those
      of the later input images, when grids are not saved automatically: their notice
      reaches the result shown through the grid's save).
      File and folder names are not changed: they follow the web UI's naming settings,
@@ -45,6 +46,7 @@ What it adds:
          cannot show);
        - Batch Process       → cleans several uploaded images (saved into the dedicated
          folder, also downloadable; an upload it cannot clean is named in the summary);
+         in both, the result of the last clean goes when another image is uploaded;
        - Batch from Directory → cleans every image in a folder on disk, also JPEG files
          named .jfif or .jpe and animated PNG files named .apng (with subfolders: also those
          reached through a junction or a symlink, each folder once; a link to a folder above
@@ -1747,7 +1749,9 @@ class MetadataRemovalScript(scripts.Script):
                 f"{_MR_JOBS_MAX} generations made with this on since the web UI started; the log.csv "
                 "those buttons write still holds the prompt, and so does the params.txt the web UI "
                 "rewrites in its own folder at every generation (unless it is launched with "
-                "--no-prompt-history).</div>"
+                "--no-prompt-history). With a Wan video model (Forge Neo) and the save_txt setting on "
+                "(Write infotext to a text file next to every generated image), the .txt written next "
+                "to the video still holds the prompt: it is not removed.</div>"
             )
         return [enabled]
 
@@ -2748,7 +2752,8 @@ def _batch_report(ok, errors, residual, total, out_dir, skipped=()):
     head = (
         f"<b>Done.</b><br>"
         f"Images received: {total} — cleaned: {ok} — errors: {len(errors)}{not_images}.<br>"
-        f"Saved to <code>{html.escape(out_dir)}</code> — also downloadable below."
+        + (f"Saved to <code>{html.escape(out_dir)}</code> — also downloadable below." if ok
+           else "Nothing was saved.")
     )
     kind = "err" if errors else ("warn" if residual or skipped else "info")
     return _msg(head + _residual_block(residual) + _skipped_block(list(skipped), why=_UPLOAD_SKIPPED)
@@ -2767,7 +2772,7 @@ def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(),
     head = (
         f"<b>Done.</b><br>"
         f"Images found: {total} — cleaned: {ok} — errors: {len(errors)}.<br>"
-        f"Saved {where}."
+        + (f"Saved {where}." if ok else "Nothing was saved.")
     )
     if reused:
         head += f"<br>Already there from an earlier run (identical copy kept, not saved again): {reused}."
@@ -2808,9 +2813,10 @@ def on_ui_tabs():
             "<p style='opacity:.75;margin:.4em 0 1em'>Removes everything readable by "
             "«PNG Info» (prompt, parameters, EXIF, XMP, …) from your images, except a prompt "
             "hidden in the pixels themselves (a stealth infotext), which is only reported. "
-            "PNG, lossless WEBP and TIFF are rewritten losslessly (a 16-bit colour TIFF is left "
-            "as it is and listed as an error); JPEG keeps its original quality; lossy WEBP is "
-            "re-encoded at high quality (95).</p>"
+            "PNG, lossless WEBP and TIFF are rewritten losslessly (a 16-bit colour TIFF and a "
+            "16-bit animated PNG are left as they are and listed as an error); JPEG keeps its "
+            "original quality; lossy WEBP is re-encoded at high quality (95). The colour profile "
+            "(ICC) is removed too, so a photo with a wide-gamut profile may look duller.</p>"
         )
         with gr.Tabs(elem_id="metadata_removal_tabs"):
 
@@ -2837,6 +2843,9 @@ def on_ui_tabs():
                     inputs=[single_in],
                     outputs=[single_status, single_preview, single_download],
                 )
+                # Another image loaded (or the image removed): the result of the previous one goes.
+                single_in.change(fn=lambda: ("", gr.update(visible=False), gr.update(visible=False)),
+                                 outputs=[single_status, single_preview, single_download], show_progress="hidden")
 
             with gr.TabItem("Batch Process", elem_id="mr_tab_batch"):
                 batch_in = gr.File(
@@ -2856,6 +2865,9 @@ def on_ui_tabs():
                     inputs=[batch_in],
                     outputs=[batch_status, batch_download],
                 )
+                # Other images loaded (or the images removed): the result of the previous ones goes.
+                batch_in.change(fn=lambda: ("", gr.update(visible=False)), outputs=[batch_status, batch_download],
+                                show_progress="hidden")
 
             with gr.TabItem("Batch from Directory", elem_id="mr_tab_dir"):
                 dir_in = gr.Textbox(label="Input directory",

@@ -53,9 +53,11 @@ The extension works in **four places**:
    *Tab position*)
    Three *Extras*-style sub-tabs:
    - **Single Image** → clean an uploaded image and download it (with a preview; none for a
-     TIFF, which web browsers cannot show);
+     TIFF, which web browsers cannot show); the message, the preview and the download go when
+     another image is uploaded;
    - **Batch Process** → clean several uploaded images and download them (an upload it cannot
-     clean, e.g. a HEIC photo from a phone, is named in the summary);
+     clean, e.g. a HEIC photo from a phone, is named in the summary); the summary and the
+     download go when other images are uploaded;
    - **Batch from Directory** → clean every image in a folder on disk, also JPEG files named
      `.jfif` or `.jpe` (as web browsers on Windows often save them) and animated PNG files named
      `.apng` (with a progress bar; *Include subfolders* option, which also enters subfolders
