@@ -1474,8 +1474,12 @@ class CoreCleaning(Base):
             self.assertEqual(im.n_frames, self.mr._MAX_FRAMES + 1)
         before = raw(src)
         dst = self.path("out", "many.gif")
-        with self.assertRaisesRegex(ValueError, "too many frames"):
+        # Every frame is turned into RGBA as it is decoded: no conversion at all proves the
+        # refusal comes before the frames, not after all of them have been held in memory.
+        with mock.patch.object(Image.Image, "convert", autospec=True, side_effect=Image.Image.convert) as conv, \
+                self.assertRaisesRegex(ValueError, "too many frames"):
             self.mr.strip_file(src, dst)
+        self.assertEqual(conv.call_count, 0)
         self.assertEqual(os.listdir(os.path.dirname(dst)), [])  # no output, no temporary file
         self.assertTrue(raw(src) == before)
 
@@ -1490,9 +1494,13 @@ class CoreCleaning(Base):
         frames[0].save(src, save_all=True, append_images=frames[1:], duration=20, loop=0, comment=SECRET_B)
         before = raw(src)
         dst = self.path("out", "big.gif")
+        # The frame that goes over the budget is refused before it is decoded: at most the two
+        # frames that fit are turned into RGBA.
         with mock.patch.object(self.mr, "_MAX_ANIM_TOTAL_PIXELS", 2 * 16 * 16), \
+                mock.patch.object(Image.Image, "convert", autospec=True, side_effect=Image.Image.convert) as conv, \
                 self.assertRaisesRegex(ValueError, "total-pixel"):
             self.mr.strip_file(src, dst)
+        self.assertLessEqual(conv.call_count, 2)
         self.assertEqual(os.listdir(os.path.dirname(dst)), [])  # no output, no temporary file
         self.assertTrue(raw(src) == before)
         with mock.patch.object(self.mr, "_MAX_ANIM_TOTAL_PIXELS", 3 * 16 * 16):  # just enough
