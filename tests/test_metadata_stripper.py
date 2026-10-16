@@ -4681,7 +4681,7 @@ class UploadsAndButtons(Base):
     def test_files_with_metadata_outside_the_text_fields_are_never_called_clean(self):
         # A copy-named file (copy mode) or a file put by hand into the dedicated folder whose
         # metadata sits where the quick check did not look (a PNG C2PA or ICC chunk, a TIFF
-        # Photoshop or EXIF block, data after the end of a JPEG, a WebP ICC profile) was called
+        # Photoshop, EXIF, GPS or ICC block, data after the end of a JPEG, a WebP ICC profile) was called
         # "already a clean copy" / "already in the dedicated folder": nothing was cleaned and
         # the prompt stayed. Every copy the extension writes still counts as clean.
         def png_with(kind, body):
@@ -4701,14 +4701,26 @@ class UploadsAndButtons(Base):
             with Image.open(path) as page:  # Pillow writes its XMP block again on that page
                 return save(noise(), format="TIFF", save_all=True, append_images=[page])
 
+        def avif_with_icc():  # Pillow 9.5 cannot write an AVIF: the case is left out below
+            try:
+                return save(noise(), format="AVIF", icc_profile=b"\x00" * 64 + SECRET_B)
+            except (KeyError, OSError, ValueError):
+                return b""
+
         exif = Image.Exif()
         exif.get_ifd(0x8769)[0x9286] = SECRET  # UserComment in the EXIF block
+        gps = Image.Exif()
+        gps.get_ifd(0x8825)[0x1B] = b"ASCII\x00\x00\x00" + SECRET_B  # GPSProcessingMethod in the GPS block
         gif = save(noise(), format="GIF", save_all=True, append_images=[gradient()])
         self.assertEqual(gif[-1:], b";")  # the trailer
         dirty = {"cabx.png": png_with(b"caBX", b"jumb" + SECRET_B),
                  "icc.png": save(noise(), format="PNG", icc_profile=b"\x00" * 128),
                  "irb.tif": save(noise(), format="TIFF", tiffinfo={34377: b"8BIM" + SECRET_B}),
                  "exif.tif": save(noise(), format="TIFF", exif=exif.tobytes()),
+                 "gps.tif": save(noise(), format="TIFF", exif=gps.tobytes()),
+                 "icc.tif": save(noise(), format="TIFF", icc_profile=b"\x00" * 64 + SECRET_B),
+                 # A profile only Pillow's info shows: an AVIF given a name this extension cleans.
+                 "icc-avif.png": avif_with_icc(),
                  "tail.jpg": save(noise(), format="JPEG", quality=90) + SECRET_B,
                  "icc.webp": save(noise(), format="WEBP", quality=80, icc_profile=b"\x00" * 64 + SECRET_B),
                  # After the image's end, where Pillow stops reading (PNG Info does not show it either).
