@@ -60,7 +60,9 @@ The extension works in **four places**:
      another image is uploaded;
    - **Batch Process** → clean several uploaded images and download them (an upload it cannot
      clean, e.g. a HEIC photo from a phone, is named in the summary); the summary and the
-     download go when other images are uploaded (also those of a clean still running then);
+     download go when other images are uploaded. In both, a click while a clean is still
+     running does not start another one, and if another image was uploaded meanwhile, the
+     result of that clean does not appear and a message asks to click *Clean metadata* again;
    - **Batch from Directory** → clean every image in a folder on disk, also JPEG files named
      `.jfif` or `.jpe` (as web browsers on Windows often save them) and animated PNG files named
      `.apng` (with a progress bar; *Include subfolders* option, which also enters subfolders

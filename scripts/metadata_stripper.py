@@ -51,8 +51,10 @@ What it adds:
          cannot show);
        - Batch Process       → cleans several uploaded images (saved into the dedicated
          folder, also downloadable; an upload it cannot clean is named in the summary);
-         in both, the result of the last clean goes when another image is uploaded (also
-         the result of a clean still running then);
+         in both, the result of the last clean goes when another image is uploaded, and a
+         click while a clean is still running does not start another one; if another image
+         was uploaded meanwhile, the result of that clean does not appear and a message asks
+         to click «Clean metadata» again;
        - Batch from Directory → cleans every image in a folder on disk, also JPEG files
          named .jfif or .jpe and animated PNG files named .apng (with subfolders: also those
          reached through a junction or a symlink, each folder once; a link to a folder above
@@ -2603,9 +2605,10 @@ def clean_batch(file_paths, progress=gr.Progress()):
 
 
 # Batch from Directory runs one folder at a time. A click while a folder is still being cleaned
-# starts nothing and says so: Forge Neo's Gradio 4 drops the cleaning step of such a click
-# without a word (its first step still runs), and AUTOMATIC1111's Gradio 3 would run both, the
-# summary left on screen being the one of the run that ends last.
+# starts nothing and says so: in the same browser tab both Gradio versions (Forge Neo's 4,
+# AUTOMATIC1111's 3) drop the cleaning step of such a click without a word (its first step
+# still runs), and from another tab, or by another person, a second folder would be cleaned at
+# the same time.
 _DIR_LOCK = threading.Lock()
 _DIR_RUNNING = [""]  # the folder being cleaned ("" while its run is still starting)
 
@@ -3053,18 +3056,66 @@ def _no_result(shown: int):
 
 
 def _upload_changed(count, shown: int):
-    """Single Image / Batch Process / the PNG Info button: another image uploaded (or the upload
-    removed). Counted (a clean still running compares the count when it ends), and the last
-    result goes."""
+    """The PNG Info button: another image loaded (or the image removed). Counted (a clean still
+    running compares the count when it ends), and the last result goes."""
     return ((count or 0) + 1,) + _no_result(shown)
 
 
 def _result_if_current(started, count, shown: int):
-    """Single Image / Batch Process / the PNG Info button, last step of the button: a clean that
-    was still running when another image was uploaded (or the upload removed) ends with its
-    result about the previous upload, which goes again; otherwise nothing changes."""
+    """The PNG Info button, last step: a clean that was still running when another image was
+    loaded (or the image removed) ends with its result about the previous image, which goes
+    again; otherwise nothing changes."""
     if started == count:
         return tuple(gr.update() for _ in range(shown))
+    return _no_result(shown)
+
+
+# Single Image / Batch Process. In one browser tab the web UI drops a click while the clean of
+# the previous one is still running, but runs the first step of that click; and another image
+# can be uploaded while a clean runs. So the clean shows nothing itself: its result goes, with the upload it is about,
+# into a ticket that the last step of the button shows only while that upload is still the one
+# uploaded. The first step of every click empties the ticket.
+_UPLOAD_CHANGED = _msg("Not cleaned: the upload changed while the previous clean was still running. "
+                       "Click «Clean metadata» again.", "warn")
+
+
+def _upload_key(files):
+    """Single Image / Batch Process: the upload a clean is about, as the paths Gradio hands over
+    (a string on Gradio 4, a file object with .name on Gradio 3; the same path each time a step
+    takes the same upload), or None without an upload."""
+    items = files if isinstance(files, (list, tuple)) else ([] if files is None else [files])
+    return tuple(str(f) if isinstance(f, str) else getattr(f, "name", None) for f in items) or None
+
+
+def _ticketed(clean, shown: int, where: str):
+    """Single Image / Batch Process, cleaning step of the button: the message box is left as it is
+    (Gradio draws the progress bar there) and the result of `clean` goes into the ticket, with the
+    upload it is about. An unexpected error becomes the message of the ticket."""
+    def run(files, progress=gr.Progress()):
+        key = _upload_key(files)
+        try:
+            result = tuple(clean(files, progress))
+        except Exception as e:  # noqa: BLE001
+            _log(f"{where}: ERROR: {e}")
+            result = (_msg(f"Error: {html.escape(str(e))}", "err"),) + _no_result(shown)[1:]
+        return gr.update(), (key, result)
+    return run
+
+
+def _shown_if_current(ticket, current, shown: int):
+    """Single Image / Batch Process, last step of the button (the only one that shows a result):
+    the result in the ticket while its upload is still the one uploaded; a message asking to click
+    again when another image was uploaded meanwhile; nothing without a ticket (a click came after
+    that clean, or it failed) or without an upload."""
+    if ticket is None:
+        return _no_result(shown)
+    key, result = ticket
+    now = _upload_key(current)
+    if key == now:
+        # copies: Gradio changes the update dictionaries it is given
+        return tuple(dict(v) if isinstance(v, dict) else v for v in result)
+    if now is not None:
+        return (_UPLOAD_CHANGED,) + _no_result(shown)[1:]
     return _no_result(shown)
 
 
@@ -3098,26 +3149,24 @@ def on_ui_tabs():
                         single_preview = gr.Image(label="Cleaned image", interactive=False, height="50vh", visible=False)
                         single_download = gr.File(label="Download cleaned image", interactive=False, visible=False)
                 single_status = gr.HTML()
-                single_uploads = gr.State(value=0)  # how many times the upload changed
-                single_started = gr.State(value=0)  # that count when the last clean started
+                single_ticket = gr.State(value=None)  # the result of the last clean, and its upload
                 single_btn.click(
-                    fn=lambda n: (n,) + _no_result(3),
-                    inputs=[single_uploads],
-                    outputs=[single_started, single_status, single_preview, single_download],
+                    fn=lambda: (None,) + _no_result(3),
+                    outputs=[single_ticket, single_status, single_preview, single_download],
                 ).then(
-                    fn=_ui_fn(clean_single),
+                    fn=_ui_fn(_ticketed(clean_single, 3, "Single Image")),
                     inputs=[single_in],
-                    outputs=[single_status, single_preview, single_download],
+                    outputs=[single_status, single_ticket],
                 ).then(
-                    fn=lambda started, n: _result_if_current(started, n, 3),
-                    inputs=[single_started, single_uploads],
+                    fn=lambda ticket, current: _shown_if_current(ticket, current, 3),
+                    inputs=[single_ticket, single_in],
                     outputs=[single_status, single_preview, single_download],
                     show_progress="hidden",
                 )
-                # Another image loaded (or the image removed): the result of the previous one goes,
-                # also when its clean is still running (the last step above hides it again).
-                single_in.change(fn=lambda n: _upload_changed(n, 3), inputs=[single_uploads],
-                                 outputs=[single_uploads, single_status, single_preview, single_download],
+                # Another image loaded (or the image removed): the result of the previous one goes
+                # (that of a clean still running then is not shown, see _shown_if_current).
+                single_in.change(fn=lambda: _no_result(3),
+                                 outputs=[single_status, single_preview, single_download],
                                  show_progress="hidden")
 
             with gr.TabItem("Batch Process", elem_id="mr_tab_batch"):
@@ -3130,26 +3179,24 @@ def on_ui_tabs():
                 batch_btn = gr.Button("Clean metadata", variant="primary")
                 batch_status = gr.HTML()
                 batch_download = gr.File(label="Download cleaned images", file_count="multiple", interactive=False, height=320, visible=False)
-                batch_uploads = gr.State(value=0)  # how many times the uploads changed
-                batch_started = gr.State(value=0)  # that count when the last clean started
+                batch_ticket = gr.State(value=None)  # the result of the last clean, and its uploads
                 batch_btn.click(
-                    fn=lambda n: (n,) + _no_result(2),
-                    inputs=[batch_uploads],
-                    outputs=[batch_started, batch_status, batch_download],
+                    fn=lambda: (None,) + _no_result(2),
+                    outputs=[batch_ticket, batch_status, batch_download],
                 ).then(
-                    fn=_ui_fn(clean_batch),
+                    fn=_ui_fn(_ticketed(clean_batch, 2, "Batch Process")),
                     inputs=[batch_in],
-                    outputs=[batch_status, batch_download],
+                    outputs=[batch_status, batch_ticket],
                 ).then(
-                    fn=lambda started, n: _result_if_current(started, n, 2),
-                    inputs=[batch_started, batch_uploads],
+                    fn=lambda ticket, current: _shown_if_current(ticket, current, 2),
+                    inputs=[batch_ticket, batch_in],
                     outputs=[batch_status, batch_download],
                     show_progress="hidden",
                 )
-                # Other images loaded (or the images removed): the result of the previous ones goes,
-                # also when their clean is still running (the last step above hides it again).
-                batch_in.change(fn=lambda n: _upload_changed(n, 2), inputs=[batch_uploads],
-                                outputs=[batch_uploads, batch_status, batch_download], show_progress="hidden")
+                # Other images loaded (or the images removed): the result of the previous ones goes
+                # (that of a clean still running then is not shown, see _shown_if_current).
+                batch_in.change(fn=lambda: _no_result(2),
+                                outputs=[batch_status, batch_download], show_progress="hidden")
 
             with gr.TabItem("Batch from Directory", elem_id="mr_tab_dir"):
                 dir_in = gr.Textbox(label="Input directory",

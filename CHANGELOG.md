@@ -244,13 +244,12 @@ versioning follows [SemVer](https://semver.org/).
   that keep their prompt could not be found. *Batch Process* failures are logged too.
 - **Batch from Directory** clicked again while a folder is still being cleaned (e.g. another
   folder typed meanwhile) now says that this click did not start a new cleaning, naming the
-  folder still being cleaned, and the summary names the folder it cleaned. On Forge Neo such a
-  click showed "Cleaning metadata… please wait." again but cleaned nothing, and the summary of
-  the first folder ("Done. Images found: … — cleaned: …", with no folder named) then read as
-  the summary of the second one, whose images all kept the prompt. On AUTOMATIC1111 both
-  folders were cleaned at the same time and the summary left on screen was the one of the run
-  that ended last. One folder is now cleaned at a time (also when several people use the same
-  web UI): click again when its summary appears.
+  folder still being cleaned, and the summary names the folder it cleaned. Such a click, on
+  Forge Neo and on AUTOMATIC1111 alike, showed "Cleaning metadata… please wait." again but
+  cleaned nothing, and the summary of the first folder ("Done. Images found: … — cleaned: …",
+  with no folder named) then read as the summary of the second one, whose images all kept the
+  prompt. One folder is now cleaned at a time (also from another browser tab, or when several
+  people use the same web UI): click again when its summary appears.
 - **Batch from Directory** in the dedicated-folder mode: the summary names the folder the
   run saved in and whether it kept the subfolder structure, as read when the run started. The
   folder name changed in Settings (or *Recreate the source subfolder structure* turned off)
@@ -357,11 +356,12 @@ versioning follows [SemVer](https://semver.org/).
   than Safari cannot show one): the preview is left out and the message says why; the
   download is unchanged.
 - **Single Image** and **Batch Process**: the message, the preview and the download of the
-  last clean go as soon as another image is uploaded (or the upload is removed), also when
-  that clean is still running (e.g. a long *Batch Process*): its result no longer appears
-  when it ends. They stayed below the new upload until the next click, so a new image that
-  was not cleaned yet looked cleaned and saved, and the download offered the file of the
-  previous one.
+  last clean go as soon as another image is uploaded (or the upload is removed). A click
+  while a clean is still running (e.g. a long *Batch Process*) does not start another one,
+  and if another image was uploaded meanwhile, the result of that clean does not appear when
+  it ends: a message asks to click *Clean metadata* again. They stayed below the new upload
+  until the next click, so a new image that was not cleaned yet looked cleaned and saved,
+  and the download offered the file of the previous one.
 - **Batch Process** and **Batch from Directory** no longer say "Saved to … — also
   downloadable below" (or "Saved in …", "Saved as clean copies …", "Saved overwriting the
   originals") when no image was cleaned, e.g. when every image is damaged: the summary says

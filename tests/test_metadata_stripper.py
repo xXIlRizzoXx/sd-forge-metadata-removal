@@ -4538,6 +4538,227 @@ class BatchFromDirectory(Base):
         self.assertNoSecret(os.path.join(folder, "a-no meta.png"))
 
 
+class UploadTabPlayer:
+    """Single Image or Batch Process played in one browser tab on its components' values, as the
+    installed frontends of both web UIs run the steps of these buttons. None of the steps has a
+    `js`: on Gradio 4.40 a step with a `js` skips the trigger_mode check below, so the first rule
+    holds for these steps, not for every step.
+    - A step whose previous run is still going is dropped, with the steps chained after it
+      (Gradio 3.41 Blocks-*.js: a dependency "pending" or "generating" returns at once, also
+      without the queue; Gradio 4.40: trigger_mode "once", the default of click and .then, and
+      its pending_request).
+    - The step after a .then also runs when the step before it failed.
+    - The uploads a step takes are sent by the page when the step is triggered; a gr.State is
+      read on the server when the step starts (blocks.py of Gradio 3.41 and 4.40).
+    - Gradio 3 hands each read of an upload over as a new file object (its .name is the path).
+
+    Events: A / B / N = the upload becomes a.png / b.png / nothing (its change event runs);
+    C = a click, whose clean (when not dropped) starts at once; W = a click whose clean waits in
+    the server's queue and starts only as it ends; E = the running clean ends; F = it fails in the
+    web UI (no output written); R = it raises an exception; D = it ends, and a click lands before
+    the steps after it run."""
+
+    CHANGED = "upload changed"
+
+    def __init__(self, mr, upload, button, files, version):
+        self.mr, self.upload, self.files, self.version = mr, upload, files, version
+        self.chain = button.events[0].calls
+        self.clean = next(i for i, call in enumerate(self.chain) if upload in call.get("inputs", []))
+        self.change = next(ev for ev in upload.events if ev.kind == "change").calls[0]
+        self.status, *self.others = self.chain[-1]["outputs"]
+        self.download = self.others[-1]
+
+    @staticmethod
+    def is_state(comp):
+        return type(comp).__name__ == "State"
+
+    def read(self, comp, values):
+        if comp is self.upload:
+            files = self.files[values[id(comp)]]
+            if self.version.startswith("3.") and files is not None:
+                if isinstance(files, list):
+                    return [types.SimpleNamespace(name=p) for p in files]
+                return types.SimpleNamespace(name=files)
+            return files
+        return values.get(id(comp), comp.kw.get("value", comp.args[0] if comp.args else None))
+
+    def sent(self, call, values):
+        """What the page sends for a step when it is triggered (its uploads)."""
+        return {id(c): self.read(c, values) for c in call.get("inputs", []) if not self.is_state(c)}
+
+    def run(self, call, values, sent=None):
+        sent = self.sent(call, values) if sent is None else sent
+        args = [sent[id(c)] if id(c) in sent else self.read(c, values) for c in call.get("inputs", [])]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return call["fn"](*args)
+
+    def apply(self, call, got, w):
+        outputs = call["outputs"]
+        got = got if len(outputs) > 1 else [got]
+        if len(got) != len(outputs):
+            raise AssertionError(f"{len(got)} values for {len(outputs)} outputs")
+        for comp, val in zip(outputs, got):
+            if isinstance(val, dict) and val.get("__type__") == "update":
+                if "visible" in val:
+                    w["shown"][id(comp)] = val["visible"]
+                if "value" not in val:
+                    continue
+                val = val["value"]
+            w["values"][id(comp)] = val
+
+    def play(self, call, w, sent=None):
+        self.apply(call, self.run(call, w["values"], sent), w)
+
+    def text(self, w):
+        return str(w["values"].get(id(self.status)) or "")
+
+    def owner(self, w):
+        """Whose result is shown: "A", "B", "Done" (a "Done." without a download), or None."""
+        if w["shown"].get(id(self.download)):
+            v = w["values"].get(id(self.download))
+            v = v[0] if isinstance(v, list) and v else v
+            if v:
+                return os.path.splitext(os.path.basename(v))[0].upper()
+        return "Done" if "Done." in self.text(w) else None
+
+    def start(self):
+        w = dict(values={id(self.upload): "A"}, shown={}, current="A", running=None, cleaned=None,
+                 last_click=None, started_for=None, failed=False, errored=False, bad=set())
+        self.play(self.change, w)
+        return w
+
+    @staticmethod
+    def copy(w):
+        return dict(w, values=dict(w["values"]), shown=dict(w["shown"]), bad=set(w["bad"]))
+
+    def moment(self, w):
+        o = self.owner(w)
+        if o is not None and o != w["current"]:
+            w["bad"].add("flash")
+        if self.CHANGED in self.text(w) and w["current"] in ("N", w["cleaned"]):
+            w["bad"].add("false_warning")
+
+    def event(self, w, ev):
+        if ev in "ABN":
+            w["values"][id(self.upload)] = ev
+            w["current"] = ev
+            self.play(self.change, w)
+            w["last_click"] = w["started_for"] = None
+        elif ev in "CW":
+            self.click(w, queued=ev == "W")
+        elif ev == "F":
+            w["running"], w["failed"] = None, True
+            for call in self.chain[self.clean + 1:]:
+                self.play(call, w)
+        else:
+            self.end(w, raising=ev == "R", click_between=ev == "D")
+        self.moment(w)
+
+    def click(self, w, queued=False):
+        w["failed"] = w["errored"] = False
+        for call in self.chain[:self.clean]:
+            self.play(call, w)
+        if w["running"] is not None:  # dropped, with the steps after it
+            w["last_click"] = "dropped"
+            return
+        step = self.chain[self.clean]
+        states = {id(c): self.read(c, w["values"]) for c in step["inputs"] if self.is_state(c)}
+        w["running"] = dict(upload=w["current"], sent=self.sent(step, w["values"]),
+                            states=None if queued else states)
+        w["last_click"], w["started_for"] = "started", w["current"]
+
+    def end(self, w, raising=False, click_between=False):
+        run, w["running"] = w["running"], None
+        step = self.chain[self.clean]
+        sent = dict(run["sent"])
+        sent.update(run["states"] if run["states"] is not None else
+                    {id(c): self.read(c, w["values"]) for c in step["inputs"] if self.is_state(c)})
+        try:
+            if raising:
+                with mock.patch.object(self.mr, "_upload_name", side_effect=MemoryError("simulated failure")):
+                    got = self.run(step, w["values"], sent)
+            else:
+                got = self.run(step, w["values"], sent)
+            failed = False
+        except Exception:  # noqa: BLE001 - the web UI writes nothing; the next steps still run
+            failed = True
+        if failed:
+            w["failed"] = True
+        else:
+            self.apply(step, got, w)
+            w["cleaned"], w["errored"] = run["upload"], raising
+            self.moment(w)  # the clean ended, the steps after it not run yet
+        after = self.chain[self.clean + 1:]
+        if click_between:
+            sent_after = [self.sent(call, w["values"]) for call in after]  # triggered now...
+            for call in self.chain[:self.clean]:  # ...but the click's first step runs before them
+                self.play(call, w)
+            for call, s in zip(after, sent_after):
+                self.play(call, w, s)
+            self.moment(w)
+            w["running"] = None
+            self.click_clean(w)
+            return
+        for call in after:
+            self.play(call, w)
+        self.moment(w)
+        if not failed and w["current"] not in ("N", run["upload"]) and self.CHANGED not in self.text(w):
+            w["bad"].add("missing_warning")
+        if (not failed and raising and w["current"] == run["upload"] != "N"
+                and "Error: simulated failure" not in self.text(w)):
+            w["bad"].add("error_hidden")
+
+    def click_clean(self, w):
+        """The clean of a click whose first step already ran starts (nothing else running)."""
+        step = self.chain[self.clean]
+        w["failed"] = w["errored"] = False
+        w["running"] = dict(upload=w["current"], sent=self.sent(step, w["values"]),
+                            states={id(c): self.read(c, w["values"]) for c in step["inputs"] if self.is_state(c)})
+        w["last_click"], w["started_for"] = "started", w["current"]
+
+    def verdict(self, w):
+        bad = set(w["bad"])
+        if w["failed"] and w["running"] is None and "Done." in self.text(w):
+            bad.add("done_after_error")
+        f = self.copy(w)
+        if f["running"] is not None:
+            self.end(f)
+            bad |= f["bad"]
+        o = self.owner(f)
+        if o is not None and o != f["current"]:
+            bad.add("stale")
+        if (f["last_click"] == "started" and not f["failed"] and not f["errored"]
+                and f["started_for"] == f["current"] != "N" and o != f["current"]):
+            bad.add("lost")
+        if f["last_click"] == "dropped" and not f["failed"] and f["current"] != "N" and not self.text(f):
+            bad.add("silent")
+        return bad
+
+    def explore(self, alphabet, longest):
+        """Every sequence of events (up to `longest`) after a.png was uploaded: how many of them
+        show each defect, and a shortest sequence that does."""
+        counts = dict.fromkeys(("sequences", "stale", "flash", "lost", "silent", "done_after_error",
+                                "false_warning", "missing_warning", "error_hidden"), 0)
+        examples = {}
+
+        def walk(w, seq):
+            counts["sequences"] += 1
+            for name in self.verdict(w):
+                counts[name] += 1
+                if len(seq) < len(examples.get(name, seq + "_")):  # the shortest one
+                    examples[name] = seq
+            if len(seq) < longest:
+                for ev in alphabet:
+                    if ev in "EFRD" and w["running"] is None:
+                        continue
+                    nxt = self.copy(w)
+                    self.event(nxt, ev)
+                    walk(nxt, seq + ev)
+
+        walk(self.start(), "")
+        return counts, examples
+
+
 class UploadsAndButtons(Base):
     def test_single_image_saved_in_dedicated_folder(self):
         src = self.path("upload", "photo.png")
@@ -5553,99 +5774,137 @@ class UploadsAndButtons(Base):
                         self.assertIn("Done.", values[id(status)])
                         self.assertTrue(shown[id(download)])
 
+    def upload_tabs(self, version, cached=False):
+        """Single Image and Batch Process on the given Gradio version: (upload, button) of each.
+        cached: each clean of the same uploads gives the result of the first one (fast)."""
+        self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
+        if cached:
+            memo = {}
+            for name in ("clean_single", "clean_batch"):
+                def clean(files, progress=None, _orig=getattr(self.mr, name), _name=name):
+                    items = files if isinstance(files, list) else [files]
+                    # a patched _upload_name (an exception to raise) is never served from the memo
+                    key = (_name, self.mr._upload_name, tuple(getattr(f, "name", f) for f in items))
+                    if key not in memo:
+                        memo[key] = _orig(files)
+                    return memo[key]
+                setattr(self.mr, name, clean)
+        start = len(forge_stubs.COMPONENTS)
+        self.mr.on_ui_tabs()
+        tab = forge_stubs.COMPONENTS[start:]
+        uploads = [c for c in tab if "file_types" in c.kw]
+        buttons = [c for c in tab if c.args == ("Clean metadata",)]
+        self.assertEqual([c.label for c in uploads], ["Image", "Images (drop here or click to choose)"])
+        return list(zip(uploads, buttons))
+
     def test_tab_message_and_download_go_when_another_image_is_uploaded(self):
         # Single Image and Batch Process: after a clean, loading another image (or removing it)
         # left "Done.", the preview and the download of the previous one under the new upload,
         # as if the new image were already cleaned and saved.
         for version in ("3.41.2", "4.40.0"):
-            with self.subTest(gradio=version):
-                self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
-                start = len(forge_stubs.COMPONENTS)
-                self.mr.on_ui_tabs()
-                tab = forge_stubs.COMPONENTS[start:]
-                uploads = [c for c in tab if "file_types" in c.kw]
-                buttons = [c for c in tab if c.args == ("Clean metadata",)]
-                self.assertEqual([c.label for c in uploads], ["Image", "Images (drop here or click to choose)"])
-                for upload, button, shown in zip(uploads, buttons, (3, 2)):
-                    outputs = button.events[0].calls[1]["outputs"]  # what the clean fills in
+            for (upload, button), shown in zip(self.upload_tabs(version), (3, 2)):
+                with self.subTest(gradio=version, upload=upload.label):
+                    chain = button.events[0].calls
+                    outputs = chain[-1]["outputs"]  # what the last step shows
                     self.assertEqual(len(outputs), shown)
+                    self.assertEqual(chain[-1].get("show_progress"), "hidden")
                     cleared = [ev for ev in upload.events if ev.kind == "change"]
                     self.assertEqual(len(cleared), 1, upload.label)
-                    # the change also counts the uploads (see the test of a clean still running)
-                    self.assertEqual(cleared[0].calls[0]["outputs"][1:], outputs)
+                    self.assertEqual(cleared[0].calls[0]["outputs"], outputs)
                     self.assertEqual(cleared[0].calls[0].get("show_progress"), "hidden")
-                    count, message, *hidden = cleared[0].calls[0]["fn"](0)
-                    self.assertEqual((count, message), (1, ""))
+                    message, *hidden = cleared[0].calls[0]["fn"]()
+                    self.assertEqual(message, "")
                     self.assertEqual([h.get("visible") for h in hidden], [False] * (shown - 1))
                     self.assertTrue(all("value" not in h for h in hidden))
-                    # the click still clears first and then cleans
+                    # the click clears first, then cleans, then shows
                     self.assertEqual([ev.kind for ev in button.events], ["click"])
-                    self.assertEqual(len(button.events[0].calls), 3)
-                    self.assertEqual(button.events[0].calls[0]["outputs"][1:], outputs)
-                    self.assertEqual(button.events[0].calls[1]["inputs"], [upload])
+                    self.assertEqual(len(chain), 3)
+                    ticket = chain[0]["outputs"][0]
+                    self.assertEqual(type(ticket).__name__, "State")
+                    self.assertEqual(chain[0]["outputs"][1:], outputs)
+                    # The clean takes the upload alone: a gr.State is read on the server when the
+                    # step starts, which can be after another upload while it waited in the queue.
+                    self.assertEqual(chain[1]["inputs"], [upload])
+                    # It writes the message box alone of what is shown (Gradio draws its progress
+                    # bar there), and its result into the ticket the last step reads.
+                    self.assertEqual(chain[1]["outputs"], [outputs[0], ticket])
+                    self.assertEqual(chain[-1]["inputs"], [ticket, upload])
 
     def test_a_clean_still_running_when_another_image_is_uploaded_leaves_no_result(self):
         # Single Image and Batch Process: the upload's change event emptied the message and hid the
         # download at once, but a clean already running (a long Batch Process) ended later and put
         # "Done. ... Saved to ..." and the old download back below the new upload, not cleaned yet.
-        # The events are played here in that order on the components' values.
-        def run(call, values):  # what the step's function returns, from the current values
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                return call["fn"](*[values.get(id(c), c.kw.get("value", c.args[0] if c.args else None))
-                                    for c in call.get("inputs", [])])
-
-        def play(call, values, shown, got=None):  # the step run, its result shown
-            got = run(call, values) if got is None else got
-            outputs = call["outputs"]
-            for comp, val in zip(outputs, got if len(outputs) > 1 else [got]):
-                if isinstance(val, dict) and val.get("__type__") == "update":
-                    if "visible" in val:
-                        shown[id(comp)] = val["visible"]
-                    if "value" not in val:
-                        continue
-                    val = val["value"]
-                values[id(comp)] = val
-
-        src = self.path("upload", "a.png")
-        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        # Now its result does not appear, and the message asks to click again (nothing when the
+        # upload was removed). The events are played here in that order on the components' values.
+        a = self.path("upload", "a.png")
+        b = self.path("upload", "b.png")
+        gradient().save(a, pnginfo=png_info(parameters=SECRET))
+        noise().save(b, pnginfo=png_info(parameters=SECRET))
         for version in ("3.41.2", "4.40.0"):
-            self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
-            start = len(forge_stubs.COMPONENTS)
-            self.mr.on_ui_tabs()
-            tab = forge_stubs.COMPONENTS[start:]
-            uploads = [c for c in tab if "file_types" in c.kw]
-            buttons = [c for c in tab if c.args == ("Clean metadata",)]
-            for upload, button, value in zip(uploads, buttons, (src, [src])):
-                chain = button.events[0].calls
-                clean = next(i for i, call in enumerate(chain) if call.get("inputs") == [upload])
-                status, *others = chain[clean]["outputs"]
-                change = next(ev for ev in upload.events if ev.kind == "change").calls[0]
-                for uploaded_meanwhile in (False, True):
-                    with self.subTest(gradio=version, upload=upload.label, meanwhile=uploaded_meanwhile):
-                        values, shown = {id(upload): value}, {}
-                        play(change, values, shown)  # the image uploaded before the click
-                        for call in chain[:clean]:
-                            play(call, values, shown)
-                        result = run(chain[clean], values)  # the clean is running...
-                        self.assertIn("Done.", result[0])
-                        if uploaded_meanwhile:  # ...when another image is uploaded
-                            play(change, values, shown)
-                        play(chain[clean], values, shown, result)  # then it ends
-                        for call in chain[clean + 1:]:
-                            play(call, values, shown)
-                        if uploaded_meanwhile:
-                            self.assertEqual(values[id(status)], "")
-                            self.assertEqual([shown.get(id(c)) for c in others], [False] * len(others))
+            for upload, button in self.upload_tabs(version):
+                single = upload.kw.get("file_count") == "single"
+                files = {"A": a, "B": b, "N": None} if single else {"A": [a], "B": [b], "N": None}
+                tab = UploadTabPlayer(self.mr, upload, button, files, version)
+                for meanwhile in ("", "B", "N"):
+                    with self.subTest(gradio=version, upload=upload.label, meanwhile=meanwhile):
+                        world = tab.start()
+                        for event in "C" + meanwhile + "E":
+                            tab.event(world, event)
+                        status = world["values"].get(id(tab.status)) or ""
+                        if not meanwhile:
+                            self.assertIn("Done.", status)
+                            self.assertEqual(tab.owner(world), "A")
+                            continue
+                        self.assertNotIn("Done.", status)
+                        self.assertEqual([world["shown"].get(id(c)) for c in tab.others],
+                                         [False] * len(tab.others))
+                        if meanwhile == "B":
+                            self.assertIn("Not cleaned: the upload changed while the previous clean was "
+                                          "still running. Click «Clean metadata» again.", status)
                         else:
-                            self.assertIn("Done.", values[id(status)])
-                            self.assertEqual([shown.get(id(c)) for c in others], [True] * len(others))
+                            self.assertEqual(status, "")
+                        # a click then cleans what is uploaded now
+                        for event in "CE":
+                            tab.event(world, event)
+                        self.assertEqual(tab.owner(world), None if meanwhile == "N" else "B")
+
+    def test_no_order_of_uploads_and_clicks_shows_the_result_of_another_upload(self):
+        # Single Image and Batch Process, one browser tab: a click while a clean was still running
+        # started no clean (the web UI dropped its cleaning step), but its first step ran and
+        # rewrote what the last step of the running clean compared, so "Done.", the preview and the
+        # download of the previous image stayed under another upload (load A, click, load B, click).
+        # Every order of the events below (up to 5, after A was uploaded) is played on the
+        # components' values, with what the installed frontends of both web UIs do for these steps
+        # (UploadTabPlayer). Nothing may show the result of another upload, at any moment; the
+        # last click's result may not be lost; a dropped click may not end with an empty message;
+        # the "upload changed" message appears when, and only when, the upload is not the cleaned one.
+        a = self.path("upload", "a.png")
+        b = self.path("upload", "b.png")
+        gradient().save(a, pnginfo=png_info(parameters=SECRET))
+        noise().save(b, pnginfo=png_info(parameters=SECRET))
+        for version in ("3.41.2", "4.40.0"):
+            for upload, button in self.upload_tabs(version, cached=True):
+                single = upload.kw.get("file_count") == "single"
+                files = {"A": a, "B": b, "N": None} if single else {"A": [a], "B": [b], "N": None}
+                tab = UploadTabPlayer(self.mr, upload, button, files, version)
+                with self.subTest(gradio=version, upload=upload.label):
+                    counts, examples = tab.explore("ABNCWEFRD", 5)
+                    self.assertGreater(counts.pop("sequences"), 10000)
+                    self.assertEqual(counts, dict.fromkeys(counts, 0), examples)
+                    # X1: a clean that raises with the upload unchanged says so, and nothing else
+                    world = tab.start()
+                    for event in "CR":
+                        tab.event(world, event)
+                    status = world["values"].get(id(tab.status)) or ""
+                    self.assertIn("Error: simulated failure", status)
+                    self.assertNotIn("upload changed", status)
 
     def test_batch_from_directory_clicked_again_while_a_folder_is_being_cleaned(self):
-        # Folder A being cleaned, folder B typed and the button clicked again. Forge Neo (Gradio 4)
-        # drops the cleaning step of a click while the previous one is still running, but its first
-        # step put "Cleaning metadata… please wait." back, and A's summary ("Done. Images found:
-        # ...", no folder named) then read as B's, whose images all kept the prompt. AUTOMATIC1111
-        # (Gradio 3) runs both: the summary left was the one of the run that ended last.
+        # Folder A being cleaned, folder B typed and the button clicked again. In the same browser
+        # tab both Gradio versions drop the cleaning step of a click while the previous one is still
+        # running, but its first step put "Cleaning metadata… please wait." back, and A's summary
+        # ("Done. Images found: ...", no folder named) then read as B's, whose images all kept the
+        # prompt. From another tab (or by another person) both folders were cleaned at once.
         dir_a = os.path.dirname(self.path("photos", "A & '1'", "x"))
         dir_b = os.path.dirname(self.path("photos", "B", "x"))
         for i in range(2):
@@ -5675,7 +5934,7 @@ class UploadsAndButtons(Base):
                     try:
                         self.assertTrue(running.wait(20))
                         first_b = chain[0]["fn"]()           # click 2 (folder B), first step
-                        run_b = self.mr.clean_directory(dir_b, False)  # its cleaning (Gradio 3 runs it)
+                        run_b = self.mr.clean_directory(dir_b, False)  # its cleaning (from another tab)
                     finally:
                         go_on.set()
                         run_a.join(20)
@@ -6186,7 +6445,12 @@ class Settings(Base):
             with self.subTest(gradio=version):
                 self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
                 handlers = self.tab_handlers()
-                self.assertIn(self.mr.clean_single, handlers)  # with its progress bar
+                # clean_single wired once, in a step with its progress bar
+                wired = [fn for fn in handlers
+                         if inspect.getclosurevars(fn).nonlocals.get("clean") is self.mr.clean_single]
+                self.assertEqual(len(wired), 1)
+                self.assertTrue(any(isinstance(p.default, forge_stubs.Progress)
+                                    for p in inspect.signature(wired[0]).parameters.values()))
                 with contextlib.redirect_stderr(io.StringIO()) as err:
                     self.mr._on_after_component(forge_stubs.gradio.Image(elem_id="pnginfo_image"))
                 self.assertEqual(err.getvalue(), "")
