@@ -31,7 +31,9 @@ versioning follows [SemVer](https://semver.org/).
 - The sidecar `.txt` is deleted only when the web UI wrote it for that image: other `.txt`
   files with the same name (e.g. training captions) are no longer deleted. With the setting
   that deletes it turned off, the `.txt` is written as the web UI writes it, which replaces a
-  file with that name (e.g. a caption `image1.txt` next to `image1.png`).
+  file with that name (e.g. a caption `image1.txt` next to `image1.png`); next to a copy made
+  with the gallery's *Save* or *Zip* button too, but the Zip and the list of files to
+  download do not include that `.txt`.
 - Images handed back without a file (gallery previews when saving is off, API images)
   no longer carry the prompt when the checkbox is on.
 - The warning for a file **automatic cleaning could not clean** now reaches the UI on
@@ -46,7 +48,9 @@ versioning follows [SemVer](https://semver.org/).
   turned off, they are listed only in the console (AUTOMATIC1111 also shows the pop-up,
   except when launched with `--no-gradio-queue`, since its pop-ups need the Gradio queue).
 - **Lossless WEBP** files (e.g. Forge's *Lossless WebP* setting) stay lossless, with the
-  same pixels, instead of being re-encoded as lossy WEBP. **JPEG** files keep their original
+  same pixels, instead of being re-encoded as lossy WEBP; an animated WEBP with lossless
+  frames among lossy ones (as `gif2webp -mixed` makes) is rewritten lossless as a whole, so
+  its exact frames stay exact (the file may grow). **JPEG** files keep their original
   quality settings (quantization tables and chroma subsampling), with coding tables made for
   the image and, if they were progressive, still progressive, instead of being re-encoded at
   quality 95 (they grew and lost more detail). A chroma subsampling the encoder cannot write
@@ -147,8 +151,9 @@ versioning follows [SemVer](https://semver.org/).
   BMP files and uncompressed TIFF files (grey, palette, RGBA, CMYK, 16-bit, also
   multi-page): they failed with *Access is denied* and kept their metadata.
 - PNG files with a **large compressed text chunk** (e.g. a big workflow or XMP saved
-  compressed, over 1 MiB once expanded) can be cleaned: they failed with *Decompressed data
-  too large*, although they are the files with the most metadata.
+  compressed) or a **large colour profile** (e.g. a calibrated monitor's ICC profile in a
+  screenshot), over 1 MiB once expanded, can be cleaned: they failed with *Decompressed data
+  too large* and kept their prompt.
 - The extension's own **size limit** against decompression bombs no longer follows a global
   value of the image library (Pillow) that the X/Y/Z plot script resets (grids and upscales
   over about 89 megapixels then failed to clean) and that another extension can raise to 1
@@ -188,11 +193,15 @@ versioning follows [SemVer](https://semver.org/).
   image's own, a GIF comment or application block, the text and metadata tags of each TIFF
   page, data after the end of a PNG, JPEG, WEBP, GIF or BMP) still gets a clean copy; other
   TIFF tags and text hidden inside the compressed image data itself are not looked for.
-- **Batch from Directory** on a folder that contains the dedicated folder (e.g. the images
-  root) skips it also when the path is typed another way (a lowercase drive letter, through
-  a junction or a symlink, and on **macOS**, whose usual volume ignores letter case, another
-  letter case for the images root, the scanned folder or the folder name in Settings): every
-  run cleaned the earlier copies again, doubling them.
+- In the default dedicated-folder mode, **Batch from Directory** on a folder that contains
+  the dedicated folder (e.g. the images root) skips it also when the path is typed another
+  way (a lowercase drive letter, through a junction or a symlink, and on **macOS**, whose
+  usual volume ignores letter case, another letter case for the images root, the scanned
+  folder or the folder name in Settings): every run cleaned the earlier copies again,
+  doubling them. Pointed at the dedicated folder itself (or a folder inside it), it now
+  explains why nothing is cleaned there. In the copy and overwrite modes the dedicated folder
+  (where *Single Image*, *Batch Process* and the PNG Info button always save) is cleaned as
+  any other folder.
 - **Batch from Directory** lists, with a warning, the images in a format it cannot clean
   (AVIF and JXL, which Forge Neo can save with the prompt inside, and HEIF) and the
   **videos** it finds (`.mp4`, `.mkv`: Forge Neo's Wan videos keep the prompt in their
@@ -247,9 +256,7 @@ versioning follows [SemVer](https://semver.org/).
 - **Copy mode**: images whose name ends with the copy suffix, skipped as clean copies, are
   now counted in the summary, and one that still holds metadata a new cleaning would remove
   while its original is not next to it is named (it was never mentioned); a folder holding
-  only such images no longer says "No supported images found". Pointing *Batch from
-  Directory* at the dedicated folder (or a folder inside it) now explains why nothing is
-  cleaned there.
+  only such images no longer says "No supported images found".
 - **Copy mode**: the Image Browser **Delete metadata** button on a clean copy (the Image
   Browser lists it next to its original) says it is already a clean copy: it wrote a copy of
   the copy, `a_clean_clean.png` (and `a_clean_clean_clean.png` when that one was clicked in
@@ -321,9 +328,11 @@ versioning follows [SemVer](https://semver.org/).
   than Safari cannot show one): the preview is left out and the message says why; the
   download is unchanged.
 - **Single Image** and **Batch Process**: the message, the preview and the download of the
-  last clean go as soon as another image is uploaded (or the upload is removed). They stayed
-  below the new upload until the next click, so a new image that was not cleaned yet looked
-  cleaned and saved, and the download offered the file of the previous one.
+  last clean go as soon as another image is uploaded (or the upload is removed), also when
+  that clean is still running (e.g. a long *Batch Process*): its result no longer appears
+  when it ends. They stayed below the new upload until the next click, so a new image that
+  was not cleaned yet looked cleaned and saved, and the download offered the file of the
+  previous one.
 - **Batch Process** and **Batch from Directory** no longer say "Saved to … — also
   downloadable below" (or "Saved in …", "Saved as clean copies …", "Saved overwriting the
   originals") when no image was cleaned, e.g. when every image is damaged: the summary says
@@ -412,7 +421,10 @@ versioning follows [SemVer](https://semver.org/).
   during the copy is named `.metadata-removal-….mp4.tmp` (or `.mkv.tmp`), so the Image Browser
   does not list it. The `.txt` the web UI's *save_txt* option writes next to a video is not
   removed: it still holds the whole infotext, as the text below the checkbox and the
-  description at the top of the source file say.
+  description at the top of the source file say (with *Append an ascending number to the
+  filename* on, the default, it is named without the video's number, for example `-1234.txt`
+  next to `00005-1234.mp4`, and every later video with the same name after its number writes
+  over it).
 - A prompt hidden **inside the pixels** (the *stealth* infotext of NovelAI images, of the
   stealth-pnginfo extension and of some Forge versions) is now reported as metadata still
   present (in the summary, by the Image Browser button and, for automatic cleaning, below

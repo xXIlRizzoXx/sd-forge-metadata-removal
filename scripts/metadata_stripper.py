@@ -25,12 +25,16 @@ What it adds:
      is not written (or kept, if the setting says so); any other .txt file with
      the same name (e.g. a training caption) is never deleted (with the setting
      off the sidecar is written as the web UI would, replacing a file with that
-     name). The videos of Wan models
+     name; next to a Save copy too, but the Zip and the list of files to download do not
+     include that .txt). The videos of Wan models
      (Forge Neo) are rewritten without their metadata by a stream copy with the
      web UI's own ffmpeg (also one written over an older video with the same name, when
      "Append an ascending number to the filename" is off); the .txt the web UI's
      "save_txt" option writes next to a video still holds the whole infotext and is not
-     removed. A file that could not be cleaned is reported below the image gallery
+     removed (with "Append an ascending number to the filename" on, the default, it is named
+     without the video's number, for example -1234.txt next to 00005-1234.mp4, and every
+     later video with the same name after its number writes over it). A file that could not
+     be cleaned is reported below the image gallery
      (and in the console; only there for the X/Y/Z plot's images after the first cell, with the img2img Batch tab also those
      of the later input images, when grids are not saved automatically: their notice
      reaches the result shown through the grid's save).
@@ -47,7 +51,8 @@ What it adds:
          cannot show);
        - Batch Process       → cleans several uploaded images (saved into the dedicated
          folder, also downloadable; an upload it cannot clean is named in the summary);
-         in both, the result of the last clean goes when another image is uploaded;
+         in both, the result of the last clean goes when another image is uploaded (also
+         the result of a clean still running then);
        - Batch from Directory → cleans every image in a folder on disk, also JPEG files
          named .jfif or .jpe and animated PNG files named .apng (with subfolders: also those
          reached through a junction or a symlink, each folder once; a link to a folder above
@@ -96,6 +101,9 @@ three modes (an unknown value counts as the default):
     read, without its original next to it; the Image Browser button makes no copy of a clean
     copy, but one that holds such metadata or cannot be read is copied clean or reported as an error; text
     hidden inside the compressed image data is not looked for, as in the dedicated folder).
+    The dedicated folder (where the uploads are always saved) is not skipped in this mode
+    nor in the overwrite one: Batch from Directory and the Image Browser button treat it as
+    any other folder.
   - "Overwrite the original image": a <name>.txt next to an image that still holds the
     prompt (the web UI's "save_txt" file) is reported, never deleted; the image keeps
     its modification date (and on Windows its Hidden flag), a file symlink has the image
@@ -142,7 +150,8 @@ its depth):
     (quantization tables, subsampling) and its progressive layout, with coding tables made
     for the image (about its size; a subsampling Pillow cannot write, 4:4:0 or 4:1:1, and a
     4:2:2 photo turned upright by its orientation get every colour sample, 4:4:4, and may
-    grow a little); lossy WebP is re-encoded at quality 95 (a JPEG
+    grow a little); lossy WebP is re-encoded at quality 95 (an animated WebP with lossless
+    frames among lossy ones is rewritten lossless as a whole; a JPEG
     or WebP that already holds nothing but the image is not encoded again when it is
     cleaned in place, by the overwrite mode (not on a drive that reports no file ids, e.g.
     some network or cloud drives) or by auto-clean, so cleaning it again adds no loss: text
@@ -525,21 +534,26 @@ def _jpeg_sampling(im: Image.Image) -> int:
 
 
 def _webp_is_lossless(path: str) -> bool:
-    """True if the WebP file holds a lossless (VP8L) image: its first image chunk, also
-    inside the first frame of an animation."""
+    """True if the WebP file holds a lossless (VP8L) image: its image chunk, or for an
+    animation any of its frames (a "mixed" one, lossy and lossless frames, as gif2webp -mixed
+    makes, is rewritten lossless as a whole, so its exact frames stay exact)."""
     try:
         with open(path, "rb") as fh:
             head = fh.read(12)
             if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
                 return False
+            animated = False
             while True:
                 chunk = fh.read(8)
                 if len(chunk) < 8:
                     return False
                 fourcc, size = chunk[:4], int.from_bytes(chunk[4:], "little")
-                if fourcc in (b"VP8L", b"VP8 "):
-                    return fourcc == b"VP8L"
+                if fourcc == b"VP8L":
+                    return True
+                if fourcc == b"VP8 " and not animated:
+                    return False
                 if fourcc == b"ANMF":
+                    animated = True
                     fh.seek(16, 1)  # frame header: the frame's own chunks follow
                     continue
                 fh.seek(size + (size & 1), 1)
@@ -766,11 +780,11 @@ def _png_grey_depth(path: str) -> int:
 
 
 def _text_too_big(kind: bytes, body: bytes, limit: int) -> bool:
-    """True if Pillow refuses to read this zTXt / iTXt chunk: compressed text that inflates
-    beyond limit (Pillow's own test; nothing beyond limit is ever inflated)."""
+    """True if Pillow refuses to read this zTXt / iTXt / iCCP chunk: compressed text (or colour
+    profile) that inflates beyond limit (Pillow's own test; nothing beyond limit is ever inflated)."""
     _key, _sep, rest = body.partition(b"\0")
-    if kind == b"zTXt":
-        data = rest[1:]  # compression method, then the zlib stream
+    if kind != b"iTXt":  # zTXt, iCCP: the compression method, then the zlib stream
+        data = rest[1:]
     else:  # iTXt: compression flag and method, language\0, translated keyword\0, text
         fields = rest[2:].split(b"\0", 2)
         if len(rest) < 2 or not rest[0] or len(fields) < 3:
@@ -787,7 +801,8 @@ def _text_too_big(kind: bytes, body: bytes, limit: int) -> bool:
 def _png_without_huge_text(path: str):
     """The bytes of a PNG without the compressed text chunks Pillow refuses to read (larger
     than PngImagePlugin.MAX_TEXT_CHUNK, 1 MiB, once inflated: e.g. a big workflow graph saved
-    compressed), or None when the file has none. They are metadata, removed anyway; every
+    compressed; also a colour profile, iCCP, as big, e.g. a calibrated monitor's in a
+    screenshot), or None when the file has none. They are metadata, removed anyway; every
     other chunk is kept byte for byte."""
     try:
         from PIL import PngImagePlugin
@@ -805,7 +820,7 @@ def _png_without_huge_text(path: str):
                 # Never more than the file holds: read(n) reserves n bytes first, and a crafted
                 # header can declare 4 GiB.
                 body = min(length, max(0, size - pos - 8))
-                if kind in (b"zTXt", b"iTXt") and _text_too_big(kind, fh.read(body), limit):
+                if kind in (b"zTXt", b"iTXt", b"iCCP") and _text_too_big(kind, fh.read(body), limit):
                     drop.append((pos, pos + 12 + length))
                 elif kind == b"IEND":
                     break
@@ -1894,7 +1909,9 @@ class MetadataRemovalScript(scripts.Script):
                 "--no-prompt-history, which only stops it from writing that file: delete the one "
                 "already there). With a Wan video model (Forge Neo) and the save_txt setting on "
                 "(Write infotext to a text file next to every generated image), the .txt written next "
-                "to the video still holds the prompt: it is not removed.</div>"
+                "to the video still holds the prompt: it is not removed (named without the video's "
+                "number, for example -1234.txt next to 00005-1234.mp4, when an ascending number is added to "
+                "file names, the default).</div>"
             )
         return [enabled]
 
@@ -2950,6 +2967,27 @@ def _ui_fn(fn):
     return fn
 
 
+def _no_result(shown: int):
+    """Single Image / Batch Process: the message emptied, the other shown - 1 outputs (preview,
+    download) hidden."""
+    return ("",) + tuple(gr.update(visible=False) for _ in range(shown - 1))
+
+
+def _upload_changed(count, shown: int):
+    """Single Image / Batch Process: another image uploaded (or the upload removed). Counted (a
+    clean still running compares the count when it ends), and the last result goes."""
+    return ((count or 0) + 1,) + _no_result(shown)
+
+
+def _result_if_current(started, count, shown: int):
+    """Single Image / Batch Process, last step of the button: a clean that was still running when
+    another image was uploaded (or the upload removed) ends with its result about the previous
+    upload, which goes again; otherwise nothing changes."""
+    if started == count:
+        return tuple(gr.update() for _ in range(shown))
+    return _no_result(shown)
+
+
 def on_ui_tabs():
     with gr.Blocks(analytics_enabled=False) as ui_tab:
         gr.HTML(
@@ -2978,17 +3016,27 @@ def on_ui_tabs():
                         single_preview = gr.Image(label="Cleaned image", interactive=False, height="50vh", visible=False)
                         single_download = gr.File(label="Download cleaned image", interactive=False, visible=False)
                 single_status = gr.HTML()
+                single_uploads = gr.State(value=0)  # how many times the upload changed
+                single_started = gr.State(value=0)  # that count when the last clean started
                 single_btn.click(
-                    fn=lambda: ("", gr.update(visible=False), gr.update(visible=False)),
-                    outputs=[single_status, single_preview, single_download],
+                    fn=lambda n: (n,) + _no_result(3),
+                    inputs=[single_uploads],
+                    outputs=[single_started, single_status, single_preview, single_download],
                 ).then(
                     fn=_ui_fn(clean_single),
                     inputs=[single_in],
                     outputs=[single_status, single_preview, single_download],
+                ).then(
+                    fn=lambda started, n: _result_if_current(started, n, 3),
+                    inputs=[single_started, single_uploads],
+                    outputs=[single_status, single_preview, single_download],
+                    show_progress="hidden",
                 )
-                # Another image loaded (or the image removed): the result of the previous one goes.
-                single_in.change(fn=lambda: ("", gr.update(visible=False), gr.update(visible=False)),
-                                 outputs=[single_status, single_preview, single_download], show_progress="hidden")
+                # Another image loaded (or the image removed): the result of the previous one goes,
+                # also when its clean is still running (the last step above hides it again).
+                single_in.change(fn=lambda n: _upload_changed(n, 3), inputs=[single_uploads],
+                                 outputs=[single_uploads, single_status, single_preview, single_download],
+                                 show_progress="hidden")
 
             with gr.TabItem("Batch Process", elem_id="mr_tab_batch"):
                 batch_in = gr.File(
@@ -3000,17 +3048,26 @@ def on_ui_tabs():
                 batch_btn = gr.Button("Clean metadata", variant="primary")
                 batch_status = gr.HTML()
                 batch_download = gr.File(label="Download cleaned images", file_count="multiple", interactive=False, height=320, visible=False)
+                batch_uploads = gr.State(value=0)  # how many times the uploads changed
+                batch_started = gr.State(value=0)  # that count when the last clean started
                 batch_btn.click(
-                    fn=lambda: ("", gr.update(visible=False)),
-                    outputs=[batch_status, batch_download],
+                    fn=lambda n: (n,) + _no_result(2),
+                    inputs=[batch_uploads],
+                    outputs=[batch_started, batch_status, batch_download],
                 ).then(
                     fn=_ui_fn(clean_batch),
                     inputs=[batch_in],
                     outputs=[batch_status, batch_download],
+                ).then(
+                    fn=lambda started, n: _result_if_current(started, n, 2),
+                    inputs=[batch_started, batch_uploads],
+                    outputs=[batch_status, batch_download],
+                    show_progress="hidden",
                 )
-                # Other images loaded (or the images removed): the result of the previous ones goes.
-                batch_in.change(fn=lambda: ("", gr.update(visible=False)), outputs=[batch_status, batch_download],
-                                show_progress="hidden")
+                # Other images loaded (or the images removed): the result of the previous ones goes,
+                # also when their clean is still running (the last step above hides it again).
+                batch_in.change(fn=lambda n: _upload_changed(n, 2), inputs=[batch_uploads],
+                                outputs=[batch_uploads, batch_status, batch_download], show_progress="hidden")
 
             with gr.TabItem("Batch from Directory", elem_id="mr_tab_dir"):
                 dir_in = gr.Textbox(label="Input directory",

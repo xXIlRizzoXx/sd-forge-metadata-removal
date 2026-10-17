@@ -438,6 +438,48 @@ class CoreCleaning(Base):
                         out.seek(i)
                         self.assertEqual(out.convert("RGBA").tobytes(), pixels, f"{dst} frame {i}")
 
+    def test_mixed_webp_animation_keeps_its_lossless_frames(self):
+        # A "mixed" animation (gif2webp -mixed, Pillow allow_mixed: a lossy first frame, lossless
+        # others) was taken for lossy from its first frame alone and every frame was re-encoded
+        # lossy at quality 95: the exact frames changed in every pixel, by up to 112 per channel.
+        def frame_kinds(path):  # the image chunk of each frame
+            data, kinds = raw(path), []
+
+            def walk(pos, end):
+                while pos + 8 <= end:
+                    kind, n = data[pos:pos + 4], struct.unpack("<I", data[pos + 4:pos + 8])[0]
+                    if kind == b"ANMF":
+                        walk(pos + 24, pos + 8 + n)
+                    elif kind in (b"VP8 ", b"VP8L"):
+                        kinds.append(kind)
+                    pos += 8 + n + (n & 1)
+            walk(12, len(data))
+            return kinds
+
+        flat = Image.new("RGB", (64, 48), (10, 200, 30))
+        flat.paste((200, 10, 10), (10, 10, 30, 30))
+        mixed = self.path("in", "mixed.webp")
+        noise(size=(64, 48)).save(mixed, save_all=True, append_images=[flat, flat.transpose(Image.FLIP_LEFT_RIGHT)],
+                                  duration=100, loop=0, allow_mixed=True, quality=80, exif=exif_bytes())
+        self.assertEqual(frame_kinds(mixed), [b"VP8 ", b"VP8L", b"VP8L"])
+        before = pages(mixed, "RGBA")
+        for dst in (self.path("out", "mixed.webp"), mixed):  # a copy, then in place (auto-clean)
+            self.mr.strip_file(mixed, dst)
+            self.assertNoSecret(dst)
+            self.assertEqual(set(frame_kinds(dst)), {b"VP8L"}, dst)
+            self.assertTrue(pages(dst, "RGBA") == before, dst)  # also the lossy frame, as decoded
+        # An animation with lossy frames only stays lossy; a still lossy WebP too.
+        lossy = self.path("in", "lossy.webp")
+        noise(size=(64, 48)).save(lossy, save_all=True, append_images=[noise(size=(64, 48), seed=2)],
+                                  duration=100, loop=0, quality=80, exif=exif_bytes())
+        self.assertEqual(frame_kinds(lossy), [b"VP8 ", b"VP8 "])
+        self.assertFalse(self.mr._webp_is_lossless(lossy))
+        self.mr.strip_file(lossy, self.path("out", "lossy.webp"))
+        self.assertEqual(frame_kinds(self.path("out", "lossy.webp")), [b"VP8 ", b"VP8 "])
+        still = self.path("in", "still.webp")
+        noise().save(still, quality=80)
+        self.assertFalse(self.mr._webp_is_lossless(still))
+
     def test_animated_webp_keeps_its_transparency(self):
         # The WebP encoder crops the first frame of an animation to what differs from its
         # transparent canvas: with an opaque rectangle there, no frame it wrote held transparency
@@ -1428,6 +1470,30 @@ class CoreCleaning(Base):
                 self.assertTrue(raw(src) == before, name)
                 self.assertEqual([k for k, _ in png_chunks(dst) if k in (b"tEXt", b"zTXt", b"iTXt")], [], name)
                 self.assertTrue(pages(dst) == [("RGBA", f.size, f.tobytes()) for f in frames], name)
+
+    def test_png_with_huge_colour_profile_is_cleaned(self):
+        # Pillow inflates a colour profile (iCCP) with the same 1 MiB limit as compressed text
+        # (e.g. a calibrated monitor's big profile, embedded in a screenshot): such a file could
+        # not be cleaned, it kept its prompt and the error read "Decompressed data too large".
+        img = gradient("RGBA")
+        for name, profile in (("big.png", bytes(PngImagePlugin.MAX_TEXT_CHUNK + 1)),
+                              ("small.png", bytes(range(256)) * 4)):  # one Pillow reads
+            src = self.path("in", name)
+            img.save(src, pnginfo=png_info(parameters=SECRET))
+            data = raw(src)  # the profile right after IHDR, as Pillow writes one
+            with open(src, "wb") as fh:
+                fh.write(data[:33] + png_chunk(b"iCCP", b"Display profile\x00\x00" + zlib.compress(profile))
+                         + data[33:])
+            before = raw(src)
+            with self.subTest(name):
+                self.assertEqual(self.mr._png_without_huge_text(src) is None, name == "small.png")
+                for dst in (self.path("out", name), src):  # a copy, then in place
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    self.assertEqual([k for k, _ in png_chunks(dst) if k in (b"tEXt", b"iCCP")], [], dst)
+                    self.assertTrue(pages(dst) == [("RGBA", img.size, img.tobytes())], dst)
+                    if dst != src:
+                        self.assertTrue(raw(src) == before)
 
     def test_png_chunk_longer_than_the_file_is_not_read_into_memory(self):
         # The check for huge text chunks read as many bytes as a chunk header declares: a crafted
@@ -4965,20 +5031,78 @@ class UploadsAndButtons(Base):
                 buttons = [c for c in tab if c.args == ("Clean metadata",)]
                 self.assertEqual([c.label for c in uploads], ["Image", "Images (drop here or click to choose)"])
                 for upload, button, shown in zip(uploads, buttons, (3, 2)):
-                    outputs = button.events[0].calls[-1]["outputs"]  # what the clean fills in
+                    outputs = button.events[0].calls[1]["outputs"]  # what the clean fills in
                     self.assertEqual(len(outputs), shown)
                     cleared = [ev for ev in upload.events if ev.kind == "change"]
                     self.assertEqual(len(cleared), 1, upload.label)
-                    self.assertEqual(cleared[0].calls[0]["outputs"], outputs)
+                    # the change also counts the uploads (see the test of a clean still running)
+                    self.assertEqual(cleared[0].calls[0]["outputs"][1:], outputs)
                     self.assertEqual(cleared[0].calls[0].get("show_progress"), "hidden")
-                    message, *hidden = cleared[0].calls[0]["fn"]()
-                    self.assertEqual(message, "")
+                    count, message, *hidden = cleared[0].calls[0]["fn"](0)
+                    self.assertEqual((count, message), (1, ""))
                     self.assertEqual([h.get("visible") for h in hidden], [False] * (shown - 1))
                     self.assertTrue(all("value" not in h for h in hidden))
                     # the click still clears first and then cleans
                     self.assertEqual([ev.kind for ev in button.events], ["click"])
-                    self.assertEqual(len(button.events[0].calls), 2)
-                    self.assertEqual(button.events[0].calls[-1]["inputs"], [upload])
+                    self.assertEqual(len(button.events[0].calls), 3)
+                    self.assertEqual(button.events[0].calls[0]["outputs"][1:], outputs)
+                    self.assertEqual(button.events[0].calls[1]["inputs"], [upload])
+
+    def test_a_clean_still_running_when_another_image_is_uploaded_leaves_no_result(self):
+        # Single Image and Batch Process: the upload's change event emptied the message and hid the
+        # download at once, but a clean already running (a long Batch Process) ended later and put
+        # "Done. ... Saved to ..." and the old download back below the new upload, not cleaned yet.
+        # The events are played here in that order on the components' values.
+        def run(call, values):  # what the step's function returns, from the current values
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return call["fn"](*[values.get(id(c), c.kw.get("value", c.args[0] if c.args else None))
+                                    for c in call.get("inputs", [])])
+
+        def play(call, values, shown, got=None):  # the step run, its result shown
+            got = run(call, values) if got is None else got
+            outputs = call["outputs"]
+            for comp, val in zip(outputs, got if len(outputs) > 1 else [got]):
+                if isinstance(val, dict) and val.get("__type__") == "update":
+                    if "visible" in val:
+                        shown[id(comp)] = val["visible"]
+                    if "value" not in val:
+                        continue
+                    val = val["value"]
+                values[id(comp)] = val
+
+        src = self.path("upload", "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        for version in ("3.41.2", "4.40.0"):
+            self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
+            start = len(forge_stubs.COMPONENTS)
+            self.mr.on_ui_tabs()
+            tab = forge_stubs.COMPONENTS[start:]
+            uploads = [c for c in tab if "file_types" in c.kw]
+            buttons = [c for c in tab if c.args == ("Clean metadata",)]
+            for upload, button, value in zip(uploads, buttons, (src, [src])):
+                chain = button.events[0].calls
+                clean = next(i for i, call in enumerate(chain) if call.get("inputs") == [upload])
+                status, *others = chain[clean]["outputs"]
+                change = next(ev for ev in upload.events if ev.kind == "change").calls[0]
+                for uploaded_meanwhile in (False, True):
+                    with self.subTest(gradio=version, upload=upload.label, meanwhile=uploaded_meanwhile):
+                        values, shown = {id(upload): value}, {}
+                        play(change, values, shown)  # the image uploaded before the click
+                        for call in chain[:clean]:
+                            play(call, values, shown)
+                        result = run(chain[clean], values)  # the clean is running...
+                        self.assertIn("Done.", result[0])
+                        if uploaded_meanwhile:  # ...when another image is uploaded
+                            play(change, values, shown)
+                        play(chain[clean], values, shown, result)  # then it ends
+                        for call in chain[clean + 1:]:
+                            play(call, values, shown)
+                        if uploaded_meanwhile:
+                            self.assertEqual(values[id(status)], "")
+                            self.assertEqual([shown.get(id(c)) for c in others], [False] * len(others))
+                        else:
+                            self.assertIn("Done.", values[id(status)])
+                            self.assertEqual([shown.get(id(c)) for c in others], [True] * len(others))
 
     def test_batch_process_with_nothing_cleaned_does_not_say_saved(self):
         # Only uploads that cannot be cleaned (a damaged PNG, a text file named .png): the summary
@@ -6062,6 +6186,52 @@ class PublicTexts(Base):
             self.assertTrue(blocks, name)
             self.assertTrue(any(w in b for b in blocks for w in ("not removed", "still holds the prompt",
                                                                  "keeps the prompt")), (name, blocks))
+            # That .txt is named by the file name pattern alone: with "Append an ascending number to
+            # the filename" on (the default) it is -1234.txt next to 00005-1234.mp4 (images.py
+            # save_video), rewritten by every video with the same name after its number, so a user
+            # looking for 00005-1234.txt to delete it did not find it.
+            self.assertTrue(any("without the video's number" in b and "-1234.txt" in b for b in blocks),
+                            (name, blocks))
+
+    def test_sidecar_docs_say_the_zip_leaves_out_the_txt_kept_by_the_setting(self):
+        # With the setting that deletes the sidecar .txt off, a gallery Save/Zip of a generation
+        # made with the checkbox on writes the .txt next to the copy, but the web UI builds the Zip
+        # and its list of files to download from the infotext the extension took away
+        # (ui_common.save_files): the .txt is on disk and missing from both. The README said only
+        # "the .txt is still written as the web UI writes it".
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        setting = readme[readme.index("- Also delete the sidecar `.txt`"):]
+        for name, text in (("README setting", setting[:setting.index("\n\n")]),
+                           ("module docstring item 1", doc[doc.index("1)"):doc.index("2)")]),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
+            blocks = [" ".join(b.split()) for b in text_blocks(text)]
+            self.assertTrue(any("Zip" in b and ".txt" in b and "not include" in b for b in blocks),
+                            (name, blocks))
+
+    def test_docs_say_the_dedicated_folder_is_skipped_only_in_its_own_mode(self):
+        # The dedicated folder (where the uploads are always saved) is skipped, or explained when
+        # pointed at, only in the dedicated-folder mode: in copy mode Batch from Directory makes
+        # upload_clean.png there. The CHANGELOG said under "Copy mode" that pointing it at the
+        # dedicated folder "now explains why nothing is cleaned there", and "skips it" unbounded.
+        gradient().save(self.path("outputs", "Metadata Removal", "upload.png"), pnginfo=png_info(parameters=SECRET))
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        with contextlib.redirect_stdout(io.StringIO()):
+            report = self.mr.clean_directory(self.root, True)
+        self.assertNotIn("dedicated folder", report)
+        self.assertEqual(files_in(self.root), ["Metadata Removal/upload.png", "Metadata Removal/upload_clean.png"])
+        blocks = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))]
+        told = [b for b in blocks if "explains why nothing is cleaned" in b or "skips it" in b]
+        self.assertTrue(told)
+        for b in told:
+            self.assertIn("dedicated-folder mode", b)
+            self.assertFalse(b.startswith("- **Copy mode**"), b)
+            self.assertIn("copy and overwrite modes", b)
+        readme = repo_text("README.md")
+        copy_mode = " ".join(readme[readme.index("- **Save a clean copy in the same folder**"):
+                                    readme.index("- **Overwrite the original image**")].split())
+        self.assertIn("is a folder like any other", copy_mode)
+        doc = " ".join(self.mr.__doc__.split())
+        self.assertIn("The dedicated folder (where the uploads are always saved) is not skipped in this mode", doc)
 
     def test_copy_mode_note_says_which_images_under_the_copy_name_are_still_replaced(self):
         # An image with no metadata under the exact copy name is still taken for a clean copy

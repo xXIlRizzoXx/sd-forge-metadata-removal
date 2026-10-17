@@ -46,7 +46,9 @@ The extension works in **four places**:
      metadata too, by a lossless stream copy with the web UI's own `ffmpeg` (also a video
      written over an older one with the same name, when *Append an ascending number to the
      filename* is off); the `.txt` the web UI's *save_txt* option writes next to a video is
-     not removed.
+     not removed (with *Append an ascending number to the filename* on, the default, it is
+     named without the video's number, for example `-1234.txt` next to `00005-1234.mp4`, and
+     every later video with the same name after its number writes over it).
      If a file cannot be cleaned, a warning appears **below the image gallery** (see
      *Security and robustness* for the few cases where only the console lists it).
 
@@ -58,7 +60,7 @@ The extension works in **four places**:
      another image is uploaded;
    - **Batch Process** → clean several uploaded images and download them (an upload it cannot
      clean, e.g. a HEIC photo from a phone, is named in the summary); the summary and the
-     download go when other images are uploaded;
+     download go when other images are uploaded (also those of a clean still running then);
    - **Batch from Directory** → clean every image in a folder on disk, also JPEG files named
      `.jfif` or `.jpe` (as web browsers on Windows often save them) and animated PNG files named
      `.apng` (with a progress bar; *Include subfolders* option, which also enters subfolders
@@ -136,6 +138,12 @@ modes**:
   hidden inside the compressed image data itself are not looked for: to have such a file
   cleaned, rename it (so that its name does not end with the suffix) or move it out of
   the dedicated folder.
+  In this mode the dedicated folder, where *Single Image*, *Batch Process* and the PNG Info
+  button always save, is a folder like any other (as in the overwrite mode, which rewrites
+  the images there): *Batch from
+  Directory* on a folder that contains it (e.g. the images root) or on that folder itself,
+  and the Image Browser button on an image in it, make clean copies there too
+  (`upload_clean.png` next to `upload.png`).
 - **Overwrite the original image** → rewrites the file directly, no copies. The file keeps
   its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
   Through a file symlink, the image it points to is rewritten and the link stays (a link to a
@@ -230,7 +238,9 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   if it was progressive, still progressive, so it keeps about its size (a chroma subsampling
   the encoder cannot write, 4:4:0 or 4:1:1, and a 4:2:2 photo turned upright by its
   orientation get full colour resolution, 4:4:4, so they may grow a little); lossy WEBP is
-  re-encoded at quality 95. A JPEG or WEBP that already holds nothing but the image is not
+  re-encoded at quality 95 (an animated WEBP with lossless frames among lossy ones, as
+  `gif2webp -mixed` makes, is rewritten lossless as a whole: its exact frames stay exact, the
+  file may grow). A JPEG or WEBP that already holds nothing but the image is not
   re-encoded when it is cleaned in place, so cleaning it again (e.g. the overwrite mode run
   twice on a folder) adds no loss (except on a drive that reports no file ids, e.g. some
   network or cloud drives), and automatic cleaning leaves a JPEG or WEBP the web UI wrote
@@ -326,7 +336,9 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
   the web UI writes for that image (*save_txt*); any other `.txt` with the same name, such
   as a caption in a training dataset, is never deleted. If off, the `.txt` is still written
   as the web UI writes it, which replaces a file with that name (e.g. a caption `image1.txt`
-  next to `image1.png`).
+  next to `image1.png`); for a copy made with the gallery's *Save* or *Zip* button it is
+  written next to the copy, but the Zip and the list of files to download do not include it
+  (the web UI builds them from the infotext the extension removed).
 
 ## Tab position (between Extras and PNG Info)
 
