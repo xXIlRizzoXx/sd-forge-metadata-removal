@@ -986,8 +986,8 @@ class CoreCleaning(Base):
 
     def test_palette_tiff_with_alpha_keeps_its_colours(self):
         # A palette TIFF with an alpha channel (Pillow mode "PA") was rebuilt without its palette:
-        # only the indexes were left (black on Forge Neo, near-black greys on AUTOMATIC1111), and
-        # it was reported as cleaned; in overwrite mode the original was gone.
+        # only the indexes were left (black on Forge Neo, the grey of the palette index on
+        # AUTOMATIC1111), and it was reported as cleaned; in overwrite mode the original was gone.
         def pa(colours, alphas):
             img = Image.new("P", (len(colours), 2))
             img.putpalette([c for rgb in colours for c in rgb])
@@ -6462,6 +6462,38 @@ class PublicTexts(Base):
             blocks = [" ".join(b.split()) for b in blocks]
             self.assertTrue(any("2000 frames" in b and "multi-page TIFF" in b and "summed over" in b
                                 for b in blocks), name)
+        # The 1.0.0 README never mentioned multi-page TIFF files (only the first page was kept);
+        # the note said it promised every page.
+        notes = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))
+                 if b.lstrip().startswith("- Documentation:") and "2000 frames" in b]
+        self.assertEqual(len(notes), 1)
+        self.assertNotRegex(notes[0], r"README said [^.]*multi-page TIFF")
+
+    def test_changelog_says_how_a_palette_tiff_with_alpha_lost_its_colours(self):
+        # Rebuilt without its palette, such a TIFF came out black on Forge Neo (Pillow 12) and, on
+        # AUTOMATIC1111 (Pillow 9.5), each pixel took the grey of its palette index, up to white
+        # for a 256-colour palette: not "black or near-black grey".
+        blocks = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))
+                  if "palette TIFF with an alpha channel" in b]
+        self.assertEqual(len(blocks), 1)
+        self.assertNotIn("near-black", blocks[0])
+        self.assertIn("grey of their palette index", blocks[0])
+        self.assertIn("AUTOMATIC1111", blocks[0])
+        self.assertNotIn("near-black " + "greys", repo_text("tests", "test_metadata_stripper.py"))
+
+    def test_docs_saying_a_file_is_not_decoded_name_the_jpeg_xl_plugin(self):
+        # On Forge Neo the JPEG XL plugin of the image library decodes a file while opening it,
+        # before any size check: a JPEG XL image behind a .png or .jpg name is decoded before it
+        # is refused, and also when it is only checked for metadata. The CHANGELOG said a huge
+        # image is never decoded, the README that the check reads a file without decoding it.
+        changes = [b for b in text_blocks(unreleased(repo_text("CHANGELOG.md"))) if "268 megapixels" in b]
+        readme = [b for b in text_blocks(repo_text("README.md")) if "without decoding the picture" in b]
+        self.assertEqual((len(changes), len(readme)), (1, 1))
+        for name, block in (("CHANGELOG.md (unreleased)", changes[0]), ("README.md", readme[0])):
+            block = " ".join(block.split())
+            self.assertNotIn("never decodes one", block, name)
+            self.assertIn("JPEG XL", block, name)
+            self.assertIn("Forge Neo", block, name)
 
     def test_changelog_does_not_promise_jfif_files_to_the_image_browser(self):
         # The images-browser extension lists only .png, .jpg, .jpeg, .bmp, .gif, .webp, .svg and

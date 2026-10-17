@@ -93,8 +93,9 @@ versioning follows [SemVer](https://semver.org/).
   and reported as cleaned, so in overwrite mode the 16-bit original was lost. 16-bit
   grayscale TIFF pages still keep their depth.
 - A single-page **palette TIFF with an alpha channel** keeps its colours: it was rewritten
-  without its palette, so its pixels turned black or near-black grey, and it was reported
-  as cleaned (in overwrite mode the original was lost). It is now stored as RGBA, with the
+  without its palette, so its colours were lost (its pixels turned black on Forge Neo, and
+  on AUTOMATIC1111 they took the grey of their palette index), and it was reported as
+  cleaned (in overwrite mode the original was lost). It is now stored as RGBA, with the
   same colours and transparency, as is each such page of a multi-page TIFF.
 - A **16-bit animated PNG** (e.g. exported by a video tool) is left as it is and listed as an
   error too: its frames were rewritten with 8 bits per sample (and an alpha channel) and
@@ -158,8 +159,10 @@ versioning follows [SemVer](https://semver.org/).
   value of the image library (Pillow) that the X/Y/Z plot script resets (grids and upscales
   over about 89 megapixels then failed to clean) and that another extension can raise to 1
   gigapixel (a crafted file of a few MB then passed). The extension now always refuses images
-  over about 268 megapixels itself, whatever other extensions set, and never decodes one (also
-  not to look for a prompt hidden in its pixels). Pillow itself still refuses
+  over about 268 megapixels itself, whatever other extensions set, and does not decode one
+  itself (also not to look for a prompt hidden in its pixels); on Forge Neo, a JPEG XL image
+  under another name (e.g. `.png`) is still decoded whole by the JPEG XL plugin of the image
+  library as soon as it is opened, before it can be refused. Pillow itself still refuses
   images over about 179 megapixels unless the web UI or an extension has raised that value.
 - On **Linux/macOS**, cleaned images (also the originals rewritten by automatic cleaning or
   the overwrite mode) keep normal file permissions: they became readable only by their owner,
@@ -398,8 +401,8 @@ versioning follows [SemVer](https://semver.org/).
   limits of animations and multi-page TIFF files: more than 2000 frames or pages, or over
   about 268 million pixels summed over all their frames or pages (e.g. a 1024x1024 GIF of
   more than 256 frames, or a 17-page scan of 4000x4000 pixels), are refused and left as they
-  are. They spoke only of animations "with a huge number of frames", and the README said a
-  multi-page TIFF keeps every page. The refusal now says "frames or pages" instead of
+  are. They spoke only of animations "with a huge number of frames" and did not mention
+  multi-page TIFF files. The refusal now says "frames or pages" instead of
   "Animated image", also for a TIFF.
 
 ### Changed

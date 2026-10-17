@@ -131,7 +131,9 @@ modes**:
   clean copy instead of copying it again (one that still holds such metadata, or that cannot
   be read, gets a clean copy or an error message; the image itself stays intact).
   *The check for metadata a cleaning would remove* (here and for the dedicated folder) reads
-  the file without decoding the picture: text fields, EXIF, XMP, IPTC, C2PA and ICC profiles,
+  the file without decoding the picture (on Forge Neo, a JPEG XL image under another name, e.g.
+  `.png`, is decoded by the image library's JPEG XL plugin as soon as it is opened): text
+  fields, EXIF, XMP, IPTC, C2PA and ICC profiles,
   every PNG chunk and JPEG segment besides the image's own, the comment and application blocks
   of a GIF, the text and metadata tags of each TIFF page (e.g. its description, document or page
   name), and data after the end of a PNG, JPEG, WEBP, GIF or BMP. Other TIFF tags and text
