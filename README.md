@@ -69,8 +69,10 @@ The extension works in **four places**:
      cannot clean (AVIF, JXL, HEIF), videos (only automatic cleaning cleans them) and
      folders it cannot read are listed in the summary;
      every file the summary names (e.g. an image that could not be cleaned or that still holds
-     metadata) is named with its subfolder, and the console lists all of them. It is not
-     available when the web UI is launched with `--hide-ui-dir-config`.
+     metadata) is named with its subfolder, and the console lists all of them. The summary
+     names the folder it cleaned. One folder is cleaned at a time: a click while a folder is
+     still being cleaned starts nothing and says so (click again when its summary appears).
+     It is not available when the web UI is launched with `--hide-ui-dir-config`.
 
    On AUTOMATIC1111 launched with `--no-gradio-queue` the tab works without its progress bar.
 

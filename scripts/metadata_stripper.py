@@ -59,7 +59,9 @@ What it adds:
          the scanned one is listed, not followed). Images in a format it cannot clean
          (AVIF, JXL, HEIF), videos (cleaned by auto-clean only) and folders it cannot read
          are listed in the summary; every file the summary names (e.g. an image that failed or still
-         holds metadata) is named with its subfolder (all of them in the console).
+         holds metadata) is named with its subfolder (all of them in the console). The
+         summary names the folder cleaned; one folder at a time (a click while a folder is
+         still being cleaned starts nothing and says so).
          Disabled when the web UI is launched with --hide-ui-dir-config.
      The tab works with Gradio 3 (AUTOMATIC1111) and Gradio 4 (Forge Neo); on AUTOMATIC1111
      launched with --no-gradio-queue it has no progress bar.
@@ -2573,12 +2575,38 @@ def clean_batch(file_paths, progress=gr.Progress()):
     )
 
 
+# Batch from Directory runs one folder at a time. A click while a folder is still being cleaned
+# starts nothing and says so: Forge Neo's Gradio 4 drops the cleaning step of such a click
+# without a word (its first step still runs), and AUTOMATIC1111's Gradio 3 would run both, the
+# summary left on screen being the one of the run that ends last.
+_DIR_LOCK = threading.Lock()
+_DIR_RUNNING = [""]  # the folder being cleaned ("" while its run is still starting)
+
+
+def _dir_busy():
+    """Batch from Directory: the message for a click while a folder is still being cleaned."""
+    folder = _DIR_RUNNING[0]
+    which = f": <code>{html.escape(folder)}</code>" if folder else ""
+    return _msg(f"Another folder is still being cleaned{which}.<br>This click did not start a new "
+                "cleaning: wait for the summary of that folder, then click again.", "warn")
+
+
 def clean_directory(input_dir, recursive, progress=gr.Progress()):
     """Batch from Directory: clean every image in a folder on disk.
 
     Where the cleaned files go (the dedicated folder, a clean copy in the same folder, or the
-    original overwritten) depends on the Settings.
+    original overwritten) depends on the Settings. One folder at a time (see _DIR_LOCK).
     """
+    if not _DIR_LOCK.acquire(blocking=False):
+        return _dir_busy()
+    try:
+        return _clean_directory(input_dir, recursive, progress)
+    finally:
+        _DIR_RUNNING[0] = ""
+        _DIR_LOCK.release()
+
+
+def _clean_directory(input_dir, recursive, progress):
     # A web UI launched with --hide-ui-dir-config forbids working on the server's folders from
     # the UI (its own batch-from-directory features refuse too). Checked first, so that not even
     # the existence of a folder can be probed.
@@ -2595,6 +2623,7 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
         input_dir = drive + os.sep + rest
     if not os.path.isdir(input_dir):
         return _msg(f"Input directory not found:<br><code>{html.escape(input_dir)}</code>", "err")
+    _DIR_RUNNING[0] = os.path.abspath(input_dir)  # named to a click made meanwhile (_dir_busy)
 
     mode, suffix = _output_settings()
 
@@ -2946,8 +2975,10 @@ def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(),
         where = f"in <code>{html.escape(_extension_dir())}</code>{struct}"
     else:
         where = f"as clean copies (suffix <code>{html.escape(suffix)}</code>) in the same folders"
+    # The folder is named: the summary of a run can appear after the folder box was changed.
+    folder = f"Folder: <code>{html.escape(os.path.abspath(top))}</code><br>" if top else ""
     head = (
-        f"<b>Done.</b><br>"
+        f"<b>Done.</b><br>{folder}"
         f"Images found: {total} — cleaned: {ok} — errors: {len(errors)}.<br>"
         + (f"Saved {where}." if ok else "Nothing was saved.")
     )
@@ -3101,7 +3132,9 @@ def on_ui_tabs():
                     # Immediate feedback + visible box: this gives Gradio's progress bar
                     # somewhere to draw (on an empty HTML it isn't visible and it looks
                     # like "nothing happens").
-                    fn=lambda: _msg("⏳ Cleaning metadata… please wait.", "info"),
+                    # (A click while a folder is still being cleaned starts nothing: said here.)
+                    fn=lambda: (_dir_busy() if _DIR_LOCK.locked()
+                                else _msg("⏳ Cleaning metadata… please wait.", "info")),
                     outputs=[dir_status],
                 ).then(
                     fn=_ui_fn(clean_directory),

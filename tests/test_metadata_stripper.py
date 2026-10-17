@@ -5191,6 +5191,81 @@ class UploadsAndButtons(Base):
                             self.assertIn("Done.", values[id(status)])
                             self.assertEqual([shown.get(id(c)) for c in others], [True] * len(others))
 
+    def test_batch_from_directory_clicked_again_while_a_folder_is_being_cleaned(self):
+        # Folder A being cleaned, folder B typed and the button clicked again. Forge Neo (Gradio 4)
+        # drops the cleaning step of a click while the previous one is still running, but its first
+        # step put "Cleaning metadata… please wait." back, and A's summary ("Done. Images found:
+        # ...", no folder named) then read as B's, whose images all kept the prompt. AUTOMATIC1111
+        # (Gradio 3) runs both: the summary left was the one of the run that ended last.
+        dir_a = os.path.dirname(self.path("photos", "A & '1'", "x"))
+        dir_b = os.path.dirname(self.path("photos", "B", "x"))
+        for i in range(2):
+            gradient().save(os.path.join(dir_a, f"a{i}.png"), pnginfo=png_info(parameters=SECRET))
+            gradient().save(os.path.join(dir_b, f"b{i}.png"), pnginfo=png_info(parameters=SECRET))
+        for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER):
+            with self.subTest(mode=mode):
+                self.opts.mr_output_mode = mode
+                start = len(forge_stubs.COMPONENTS)
+                self.mr.on_ui_tabs()
+                tab = forge_stubs.COMPONENTS[start:]
+                chain = [c for c in tab if c.args == ("Clean metadata",)][2].events[0].calls
+                self.assertIs(chain[1]["fn"], self.mr.clean_directory)
+                self.assertIn("Cleaning metadata", chain[0]["fn"]())  # nothing running yet
+
+                running, go_on = threading.Event(), threading.Event()
+
+                def paused(*_args, **_kw):  # run A stops at its first image until released
+                    running.set()
+                    self.assertTrue(go_on.wait(20))
+
+                got = {}
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    run_a = threading.Thread(target=lambda: got.setdefault(
+                        "a", self.mr.clean_directory(dir_a, False, progress=paused)))
+                    run_a.start()
+                    try:
+                        self.assertTrue(running.wait(20))
+                        first_b = chain[0]["fn"]()           # click 2 (folder B), first step
+                        run_b = self.mr.clean_directory(dir_b, False)  # its cleaning (Gradio 3 runs it)
+                    finally:
+                        go_on.set()
+                        run_a.join(20)
+                    self.assertFalse(run_a.is_alive())
+                    for message in (first_b, run_b):
+                        self.assertNotIn("Cleaning metadata", message)
+                        self.assertNotIn("Done.", message)
+                        self.assertIn("still being cleaned", message)
+                        self.assertIn(html.escape(dir_a), message)
+                        self.assertIn("did not start", message)
+                    for name in ("b0.png", "b1.png"):  # B not cleaned, and not said to be
+                        self.assertIn(SECRET_B, raw(os.path.join(dir_b, name)))
+                    # A's summary names A (escaped), never B
+                    self.assertIn("Done.", got["a"])
+                    self.assertIn(f"Folder: <code>{html.escape(dir_a)}</code>", got["a"])
+                    self.assertNotIn(dir_a, got["a"])
+                    self.assertNotIn(dir_b, got["a"])
+                    # once A is done, a click cleans B and its summary names B
+                    self.assertIn("Cleaning metadata", chain[0]["fn"]())
+                    report_b = self.mr.clean_directory(dir_b, False)
+                self.assertIn("cleaned: 2 — errors: 0", report_b)
+                self.assertIn(f"Folder: <code>{html.escape(dir_b)}</code>", report_b)
+                if mode == self.mr.MODE_OVERWRITE:
+                    for name in ("b0.png", "b1.png"):
+                        self.assertNoSecret(os.path.join(dir_b, name))
+                    for name in ("a0.png", "a1.png"):
+                        self.assertNoSecret(os.path.join(dir_a, name))
+                    for name in ("b0.png", "b1.png"):  # back with the prompt, for the next mode
+                        gradient().save(os.path.join(dir_b, name), pnginfo=png_info(parameters=SECRET))
+                        gradient().save(os.path.join(dir_a, name.replace("b", "a")),
+                                        pnginfo=png_info(parameters=SECRET))
+        # a run that fails unexpectedly does not leave the button refusing every later click
+        with mock.patch.object(self.mr, "_collect_folder_files", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.mr.clean_directory(dir_b, False)
+        self.assertIn("Cleaning metadata", chain[0]["fn"]())
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn("Done.", self.mr.clean_directory(dir_b, False))
+
     def test_batch_process_with_nothing_cleaned_does_not_say_saved(self):
         # Only uploads that cannot be cleaned (a damaged PNG, a text file named .png): the summary
         # said "Saved to <folder> — also downloadable below." with nothing saved and no download.

@@ -238,6 +238,15 @@ versioning follows [SemVer](https://semver.org/).
   the console lists every one of them: the summary named the first 20 by file name alone (the
   same name repeats in every date folder) and the console gave at most a count, so the files
   that keep their prompt could not be found. *Batch Process* failures are logged too.
+- **Batch from Directory** clicked again while a folder is still being cleaned (e.g. another
+  folder typed meanwhile) now says that this click did not start a new cleaning, naming the
+  folder still being cleaned, and the summary names the folder it cleaned. On Forge Neo such a
+  click showed "Cleaning metadata… please wait." again but cleaned nothing, and the summary of
+  the first folder ("Done. Images found: … — cleaned: …", with no folder named) then read as
+  the summary of the second one, whose images all kept the prompt. On AUTOMATIC1111 both
+  folders were cleaned at the same time and the summary left on screen was the one of the run
+  that ended last. One folder is now cleaned at a time (also when several people use the same
+  web UI): click again when its summary appears.
 - **Overwrite mode** (*Batch from Directory* and the Image Browser button): a `.txt` file
   next to an image that still holds the prompt (written by the web UI's *save_txt* option) is
   now listed with a warning; the summary said the job was done while the prompt stayed in
