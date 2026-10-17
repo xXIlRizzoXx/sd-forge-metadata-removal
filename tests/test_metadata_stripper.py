@@ -189,6 +189,59 @@ def pages(path, mode=None):
         im.close()
 
 
+def gif_file(size, frames, comment=b""):
+    """The bytes of an animated GIF written by hand: Pillow's own writer (both versions) cannot
+    write a frame with nothing visible after the first one right. frames: (palette indices of
+    the whole canvas, palette as RGB values, duration in ms); index 0 is see-through, every
+    frame is cleared to the background (disposal 2)."""
+    w, h = size
+    out = bytearray(b"GIF89a" + struct.pack("<HHBBB", w, h, 0, 0, 0))
+    out += b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+    if comment:
+        out += b"\x21\xfe" + bytes([len(comment)]) + comment + b"\x00"
+    for pixels, palette, duration in frames:
+        out += b"\x21\xf9\x04" + struct.pack("<BHB", (2 << 2) | 1, duration // 10, 0) + b"\x00"
+        out += b"\x2c" + struct.pack("<HHHHB", 0, 0, w, h, 0x87) + bytes(palette).ljust(768, b"\0")
+        # LZW with 9-bit codes only: a clear code every 254 pixels keeps the table from growing.
+        codes = [c for k, v in enumerate(pixels) for c in ((256, v) if k % 254 == 0 else (v,))] + [257]
+        bits = sum(c << (9 * i) for i, c in enumerate(codes))
+        data = bits.to_bytes((9 * len(codes) + 7) // 8, "little")
+        out += b"\x08" + b"".join(bytes([len(data[i:i + 255])]) + data[i:i + 255] for i in range(0, len(data), 255))
+        out += b"\x00"
+    return bytes(out + b"\x3b")
+
+
+def gif_layout(data):
+    """Read the blocks of a GIF file as a strict decoder (e.g. a web browser) does: the canvas
+    size and the (left, top, width, height) of every frame, or an AssertionError naming where
+    the file is broken (a block that is not one, data that ends before the end of the file)."""
+    w, h = struct.unpack("<HH", data[6:10])
+
+    def table(flags):
+        return 3 << ((flags & 7) + 1) if flags & 0x80 else 0
+
+    def sub_blocks(pos):
+        while data[pos]:
+            pos += 1 + data[pos]
+        return pos + 1
+
+    pos, frames = 13 + table(data[10]), []
+    try:
+        while data[pos] != 0x3B:
+            if data[pos] == 0x2C:
+                frames.append(struct.unpack("<HHHH", data[pos + 1:pos + 9]))
+                pos = sub_blocks(pos + 10 + table(data[pos + 9]) + 1)
+            elif data[pos] == 0x21:
+                pos = sub_blocks(pos + 2)
+            else:
+                raise AssertionError(f"not a GIF block at byte {pos} (0x{data[pos]:02x}), after {len(frames)} frame(s)")
+    except IndexError:
+        raise AssertionError(f"the GIF data ends early, after {len(frames)} frame(s)") from None
+    if pos != len(data) - 1:
+        raise AssertionError(f"the GIF ends at byte {pos}, {len(data) - pos - 1} more byte(s) after it")
+    return (w, h), frames
+
+
 def cp1252_console():
     """stdout as a console that is not UTF-8 (e.g. the web UI's output redirected to a file on Windows)."""
     return contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="cp1252"))
@@ -437,6 +490,21 @@ class CoreCleaning(Base):
                     for i, pixels in enumerate(before):
                         out.seek(i)
                         self.assertEqual(out.convert("RGBA").tobytes(), pixels, f"{dst} frame {i}")
+        # A still image saved with "exact" (e.g. a texture or a mask): the colours under its
+        # fully see-through pixels are kept too (save_all above ignores "exact", so its sources
+        # hold none). Without it the rewrite set them to other values.
+        img = Image.new("RGBA", (64, 64))
+        img.putdata([(x * 4, y * 4, (x * y) % 256, 0 if (x + y) % 3 else 255) for y in range(64) for x in range(64)])
+        src = self.path("in", "exact.webp")
+        img.save(src, lossless=True, exact=True, exif=exif_bytes())
+        with Image.open(src) as im:
+            self.assertEqual(im.convert("RGBA").tobytes(), img.tobytes())  # the source keeps them
+        for dst in (self.path("out", "exact.webp"), src):
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            self.assertTrue(b"VP8L" in raw(dst), f"{dst} is not lossless")
+            with Image.open(dst) as out:
+                self.assertEqual(out.convert("RGBA").tobytes(), img.tobytes(), f"{dst}: colours under see-through pixels changed")
 
     def test_mixed_webp_animation_keeps_its_lossless_frames(self):
         # A "mixed" animation (gif2webp -mixed, Pillow allow_mixed: a lossy first frame, lossless
@@ -799,6 +867,79 @@ class CoreCleaning(Base):
                         shown = Image.new("RGBA", fb.size)
                         shown.paste(fb, (0, 0), fb.getchannel("A"))
                         self.assertTrue(seen.tobytes() == shown.tobytes(), f"{tag} frame {i}: colours changed")
+
+    def test_transparent_gif_animation_with_blank_frames_is_written_whole(self):
+        # A blinking sticker: every second frame has nothing visible. For the writer of Pillow
+        # 9.5 (AUTOMATIC1111), which compares colours only, such a frame must get a see-through
+        # colour of its own: with the one of the other frames it found the frame equal to its
+        # background and wrote a broken file (frame boxes outside the canvas, data ending early).
+        # Pillow still reads that file; a strict decoder (e.g. a web browser) does not.
+        from PIL import ImageDraw
+
+        def sticker(x):
+            f = Image.new("RGBA", (48, 40), (0, 0, 0, 0))
+            ImageDraw.Draw(f).ellipse((x, 4, x + 30, 34), fill=(250, 200, 30, 255), outline=(0, 0, 0, 255), width=3)
+            return f
+
+        blank = Image.new("RGBA", (48, 40), (0, 0, 0, 0))
+        palette_frames, _ = self.mr._gif_keyed_frames([sticker(4), blank, sticker(14), blank])
+        keys = [tuple(p.getpalette()[:3]) for p in palette_frames]  # entry 0 is the see-through one
+        self.assertEqual([p.info.get("transparency") for p in palette_frames], [0, 0, 0, 0])
+        self.assertEqual(keys[0], keys[2])
+        self.assertEqual(keys[1], keys[3])
+        self.assertNotEqual(keys[1], keys[0], "a blank frame has the see-through colour of the others")
+        for p in palette_frames[::2]:  # neither colour is the colour of a visible pixel
+            visible = {tuple(p.getpalette()[3 * i:3 * i + 3]) for i in set(p.getdata()) if i}
+            self.assertFalse(visible & {keys[0], keys[1]}, visible)
+
+        # The same animation as a file, through strip_file: this host's writer and, on Pillow 12,
+        # also the colour-only branch.
+        def indices(x):
+            f = Image.new("P", (48, 40), 0)
+            ImageDraw.Draw(f).ellipse((x, 4, x + 30, 34), fill=2, outline=1, width=3)
+            return list(f.getdata())
+
+        palette = [0, 0, 0, 0, 0, 0, 250, 200, 30]
+        src = self.path("gif", "blink.gif")
+        with open(src, "wb") as fh:
+            fh.write(gif_file((48, 40), [(indices(4), palette, 200), ([0] * 48 * 40, palette, 300),
+                                         (indices(14), palette, 200), ([0] * 48 * 40, palette, 300)], SECRET_B))
+        self.assertEqual(gif_layout(raw(src)), ((48, 40), [(0, 0, 48, 40)] * 4))  # the source is right
+        before = pages(src, "RGBA")
+        with Image.open(src) as im:
+            durations = []
+            for i in range(im.n_frames):
+                im.seek(i)
+                durations.append(im.info.get("duration"))
+        self.assertEqual(len(before), 4)
+        self.assertEqual(durations, [200, 300, 200, 300])
+        writers = [None] + ([False] if self.mr._gif_writer_sees_alpha() else [])
+        for sees_alpha in writers:
+            dst = self.path("out", f"blink_{sees_alpha}.gif")
+            with contextlib.nullcontext() if sees_alpha is None else \
+                    mock.patch.object(self.mr, "_gif_writer_sees_alpha", return_value=sees_alpha):
+                self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            canvas, boxes = gif_layout(raw(dst))  # every block readable up to the end of the file
+            self.assertEqual(canvas, (48, 40))
+            self.assertEqual(len(boxes), 4, boxes)
+            for left, top, w, h in boxes:
+                self.assertTrue(w > 0 and h > 0 and left + w <= 48 and top + h <= 40, boxes)
+            with Image.open(dst) as im:
+                got = []
+                for i in range(im.n_frames):
+                    im.seek(i)
+                    got.append(im.info.get("duration"))
+            self.assertEqual(got, durations, sees_alpha)
+            after = pages(dst, "RGBA")
+            self.assertEqual(len(after), 4)
+            for i, ((_, _, a), (_, _, b)) in enumerate(zip(before, after)):
+                fa, fb = Image.frombytes("RGBA", (48, 40), a), Image.frombytes("RGBA", (48, 40), b)
+                self.assertTrue(fa.getchannel("A").tobytes() == fb.getchannel("A").tobytes(), f"frame {i}")
+                seen, shown = Image.new("RGBA", fa.size), Image.new("RGBA", fb.size)
+                seen.paste(fa, (0, 0), fa.getchannel("A"))
+                shown.paste(fb, (0, 0), fb.getchannel("A"))
+                self.assertTrue(seen.tobytes() == shown.tobytes(), f"frame {i}: colours changed")
 
     def test_apng_text_removed_frames_kept(self):
         src = self.path("in", "anim.png")
@@ -2573,6 +2714,32 @@ class AutoClean(Base):
         self.assertNotIn("-f", calls[0][0])
         self.assertTrue(calls[0][0][-1].endswith(".webm"), calls[0][0][-1])
 
+    def test_videos_of_the_job_are_found_with_the_web_uis_default_output_folders(self):
+        # Forge Neo leaves outdir_samples empty by default: its videos are then saved in
+        # «Output directory for videos» (outdir_videos), where the videos of a job must be looked
+        # for. Only the last one of a Batch count of 2 is handed back (video_path).
+        out_root = os.path.join(self.tmp, "output")
+        videos_dir = os.path.join(out_root, "videos")
+        os.makedirs(videos_dir)
+        self.opts.outdir_samples = ""
+        self.opts.outdir_txt2img_samples = os.path.join(out_root, "txt2img-images")
+        self.opts.outdir_videos = videos_dir
+        self.assertEqual(self.mr._video_folder(), videos_dir)
+        p, script = self.make_p(True)
+        videos = []
+        for name in ("00001-1.mp4", "00002-1.mp4"):
+            videos.append(os.path.join(videos_dir, name))
+            with open(videos[-1], "wb") as fh:
+                fh.write(b"video-" + SECRET_B + b"-frames")
+        calls = []
+        with self.fake_ffmpeg(calls):
+            script.postprocess(p, types.SimpleNamespace(images=[], comments="", video_path=videos[-1]), True)
+        for video in videos:
+            self.assertEqual(raw(video), b"video--frames", video)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(p._mr_failed, [])
+        self.assertEqual(sorted(os.listdir(videos_dir)), ["00001-1.mp4", "00002-1.mp4"])
+
     def test_videos_written_over_older_ones_of_the_same_name_are_cleaned(self):
         # With "Append an ascending number to the filename" off, the web UI names a video after
         # the file name pattern alone (the seed by default) and ffmpeg writes over a video with
@@ -3026,6 +3193,40 @@ class BatchFromDirectory(Base):
         self.assertNoSecret(os.path.join(out, "b.jpg"))
         self.assertNoSecret(os.path.join(out, "sub", "c.png"))
         self.assertEqual(raw(os.path.join(folder, "a.png")), before)
+
+    def test_dedicated_folder_with_the_web_uis_default_output_folders(self):
+        # Both web UIs leave «Output directory for images» (outdir_samples) empty by default: the
+        # images root is then the folder that holds txt2img-images, img2img-images and
+        # extras-images, and the dedicated folder goes next to them, not inside one of them.
+        out_root = os.path.join(self.tmp, "output")
+        subs = {"outdir_txt2img_samples": "txt2img-images", "outdir_img2img_samples": "img2img-images",
+                "outdir_extras_samples": "extras-images"}
+        for sub in subs.values():
+            os.makedirs(os.path.join(out_root, sub))
+        expected = os.path.join(os.path.realpath(out_root), "Metadata Removal")
+        self.opts.outdir_samples = ""
+        for key in subs:  # any one of them alone, then all three as the web UI has them
+            with self.subTest(only=key):
+                for other in subs:
+                    setattr(self.opts, other, os.path.join(out_root, subs[other]) if other == key else "")
+                self.assertEqual(self.mr._extension_dir(), expected)
+        for key, sub in subs.items():
+            setattr(self.opts, key, os.path.join(out_root, sub))
+        self.assertEqual(self.mr._extension_dir(), expected)
+        folder = self.make_folder()
+        report = self.mr.clean_directory(folder, True)
+        self.assertIn("cleaned: 3", report)
+        self.assertIn(f"Saved in <code>{html.escape(expected)}</code>", report)
+        self.assertNoSecret(os.path.join(expected, "a.png"))
+        self.assertNoSecret(os.path.join(expected, "sub", "c.png"))
+        image = os.path.join(out_root, "txt2img-images", "00001-123.png")  # the Image Browser button
+        gradient().save(image, pnginfo=png_info(parameters=SECRET))
+        _, status = self.mr.ib_delete_metadata(image)
+        self.assertIn(f"Cleaned copy saved in <code>{html.escape(expected)}</code>", status)
+        self.assertNoSecret(os.path.join(expected, "00001-123.png"))
+        self.assertEqual(sorted(os.listdir(out_root)), ["Metadata Removal", "extras-images", "img2img-images",
+                                                        "txt2img-images"])
+        self.assertEqual(os.listdir(self.root), [])
 
     def test_nothing_cleaned_does_not_say_saved(self):
         # A folder whose only image cannot be cleaned: the summary said "Saved in <dedicated
@@ -4734,8 +4935,9 @@ class UploadsAndButtons(Base):
             self.assertTrue(raw(src) == before, mode)
 
     def test_messages_show_file_names_escaped(self):
-        # The messages are HTML: a file or folder name is shown escaped in every list and line
-        # that names one (on Linux and macOS a name can also hold < and >, here only &).
+        # The messages are HTML: a file or folder name is shown escaped (on Linux and macOS a name
+        # can also hold < and >, here only &). Here the errors and the lists of Batch from
+        # Directory; the folders and the Image Browser button in the next test.
         def check(message, where):
             self.assertIn("a&amp;b", message, where)
             self.assertNotIn("a&b", message, where)
@@ -4746,6 +4948,21 @@ class UploadsAndButtons(Base):
         check(self.mr.clean_single(bad)[0], "Single Image error")
         check(self.mr.clean_directory(os.path.dirname(bad), False), "Batch from Directory errors")
         check(self.mr.clean_directory(self.path("gone", "a&b"), False), "Input directory not found")
+        locked = os.path.dirname(self.path("locked", "a&b", "x.png"))
+        denied = PermissionError(13, "Access is denied", locked)
+        with mock.patch.object(os, "listdir", side_effect=denied):
+            report = self.mr.clean_directory(locked, False)
+        self.assertIn("Cannot read the directory", report)
+        check(report, "Cannot read the directory")
+        # Files in a format that is not cleaned: listed by Batch from Directory and Batch
+        # Process, and named by the Image Browser button.
+        other = self.path("formats", "x.a&b")
+        for name in ("a&b.mp4", "x.a&b"):
+            with open(self.path("formats", name), "wb") as fh:
+                fh.write(b"not an image")
+        check(self.mr.clean_directory(os.path.dirname(other), False), "Batch from Directory: not cleaned")
+        check(self.mr.clean_batch([other])[0], "Batch Process: not cleaned")
+        check(self.mr.ib_delete_metadata(other)[1], "Image Browser: not a supported image format")
         check(self.mr.pnginfo_clean(gradient(), "a&b.png")[1], "PNG Info")
         src = self.path("dirty", "a&b.png")
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
@@ -4771,6 +4988,116 @@ class UploadsAndButtons(Base):
         report = self.mr.clean_directory(os.path.dirname(link), False)
         self.assertIn("hard link", report)
         check(report, "hard links")
+
+    def test_messages_show_folder_names_and_image_browser_names_escaped(self):
+        # The dedicated folder (named «a&b» in Settings) in every message that names it, the
+        # other lists of Batch from Directory, and every answer of the Image Browser button.
+        def check(message, where):
+            self.assertIn("a&amp;b", message, where)
+            self.assertNotIn("a&b", message, where)
+
+        self.opts.mr_folder_name = "a&b"
+        ext_dir = self.mr._extension_dir()
+        self.assertEqual(os.path.basename(ext_dir), "a&b")
+        upload = self.path("uploads", "x.png")
+        gradient().save(upload, pnginfo=png_info(parameters=SECRET))
+        check(self.mr.clean_single(upload)[0], "Single Image: Saved to")
+        check(self.mr.clean_batch([upload])[0], "Batch Process: Saved to")
+        check(self.mr.pnginfo_clean(gradient(), "x.png")[1], "PNG Info: Saved to")
+        denied = PermissionError(13, "Permission denied", os.path.join(ext_dir, "x.png"))
+        with mock.patch.object(self.mr, "_place_clean", side_effect=denied):
+            check(self.mr.pnginfo_clean(gradient(), "x.png")[1], "PNG Info error")
+        lib = os.path.dirname(self.path("lib", "a&b.png"))
+        gradient().save(os.path.join(lib, "a&b.png"), pnginfo=png_info(parameters=SECRET))
+        check(self.mr.clean_directory(lib, False), "Batch from Directory: Saved in")
+        check(self.mr.clean_directory(ext_dir, False), "folder inside the dedicated folder")
+        os.remove(os.path.join(lib, "a&b.png"))
+        report = self.mr.clean_directory(self.root, True)  # only the dedicated folder in it
+        self.assertIn("inside it is skipped", report)
+        check(report, "dedicated folder skipped")
+        # A subfolder that cannot be listed.
+        gradient().save(os.path.join(lib, "c.png"), pnginfo=png_info(parameters=SECRET))
+        walk = os.walk
+
+        def denied_walk(top, **kw):
+            found = walk(top, **kw)
+            yield next(found)
+            kw["onerror"](PermissionError(13, "Access is denied", os.path.join(top, "a&b")))
+            yield from found
+
+        with mock.patch.object(os, "walk", denied_walk):
+            report = self.mr.clean_directory(lib, True)
+        self.assertIn("could not be scanned", report)
+        check(report, "folder that could not be scanned")
+        os.makedirs(os.path.join(lib, "a&b"))  # one whose link cannot be resolved: the error names it
+        canon = self.mr._canon
+
+        def failing_canon(path):
+            if os.path.dirname(path) == lib:
+                raise OSError(22, "Invalid argument", path)
+            return canon(path)
+
+        with mock.patch.object(self.mr, "_canon", failing_canon):
+            report = self.mr.clean_directory(lib, True)
+        self.assertIn("Invalid argument", report)
+        check(report, "folder that could not be resolved")
+        os.rmdir(os.path.join(lib, "a&b"))
+        # The Image Browser button, dedicated-folder mode: a copy, then the copy itself.
+        image = os.path.join(lib, "a&b.png")  # another picture than the a&b.png cleaned above
+        noise(seed=3).save(image, pnginfo=png_info(parameters=SECRET))
+        _, status = self.mr.ib_delete_metadata(image)
+        self.assertIn("Cleaned copy saved in", status)
+        check(status, "Image Browser: saved in ... as")
+        _, status = self.mr.ib_delete_metadata(image)
+        self.assertIn("Identical clean copy already in", status)
+        check(status, "Image Browser: identical copy already in")
+        _, status = self.mr.ib_delete_metadata(os.path.join(ext_dir, "a&b.png"))
+        self.assertIn("is already in the dedicated folder", status)
+        check(status, "Image Browser: already in the dedicated folder")
+        # Copy mode: a copy; the user's own picture under the copy name; a copy-named file that
+        # still holds metadata, with no original next to it (Batch from Directory lists it).
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        _, status = self.mr.ib_delete_metadata(image)
+        self.assertIn("Clean copy saved as", status)
+        check(status, "Image Browser: Clean copy saved as")
+        other = os.path.dirname(self.path("other", "a&b.png"))
+        gradient().save(os.path.join(other, "a&b.png"), pnginfo=png_info(parameters=SECRET))
+        noise().save(os.path.join(other, "a&b_clean.png"), pnginfo=png_info(parameters="their own"))
+        _, status = self.mr.ib_delete_metadata(os.path.join(other, "a&b.png"))
+        self.assertIn("was not copied", status)
+        check(status, "Image Browser: was not copied")
+        os.remove(os.path.join(other, "a&b.png"))
+        report = self.mr.clean_directory(other, False)
+        self.assertIn("named like clean copies", report)
+        check(report, "copy-named files with metadata")
+        # A copy suffix with & in Settings: every line that names it.
+        self.opts.mr_copy_suffix = "_a&b"
+        pairs = os.path.dirname(self.path("pairs", "x.png"))
+        gradient().save(os.path.join(pairs, "x.png"), pnginfo=png_info(parameters=SECRET))
+        check(self.mr.clean_directory(pairs, False), "Batch from Directory: Saved as clean copies")
+        report = self.mr.clean_directory(pairs, False)
+        self.assertIn("Skipped as clean copies", report)
+        check(report, "Batch from Directory: Skipped as clean copies")
+        _, status = self.mr.ib_delete_metadata(os.path.join(pairs, "x_a&b.png"))
+        self.assertIn("is already a clean copy", status)
+        check(status, "Image Browser: already a clean copy")
+        alone = os.path.dirname(self.path("alone", "y_a&b.png"))
+        gradient().save(os.path.join(alone, "y_a&b.png"), pnginfo=png_info(parameters=SECRET))
+        report = self.mr.clean_directory(alone, False)
+        self.assertIn("No images to clean here", report)
+        check(report, "Batch from Directory: only copy-named files")
+        self.opts.mr_copy_suffix = "_clean"
+        # Overwrite mode, and an error.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        _, status = self.mr.ib_delete_metadata(image)
+        self.assertIn("original overwritten", status)
+        check(status, "Image Browser: Metadata removed from")
+        gradient().save(image, pnginfo=png_info(parameters=SECRET))
+        with mock.patch.object(self.mr, "strip_file", side_effect=OSError("file locked")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            _, status = self.mr.ib_delete_metadata(image)
+        self.assertIn("Error while cleaning", status)
+        check(status, "Image Browser error")
 
     def test_image_browser_button_makes_no_copy_of_a_clean_copy(self):
         # Copy mode: the Image Browser lists the clean copy next to its original, and the button
