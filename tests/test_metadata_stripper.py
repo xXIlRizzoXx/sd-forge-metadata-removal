@@ -3816,6 +3816,27 @@ class BatchFromDirectory(Base):
                 shutil.rmtree(folder)
         self.assertEqual(sorted(os.listdir(self.root)), ["params.txt"])
 
+    def test_folder_name_length_off_windows_is_counted_without_an_error(self):
+        # Linux and macOS count the name in UTF-8 bytes. A lone surrogate in it (half an emoji
+        # pasted, a value sent through the API) raised UnicodeEncodeError there, out of every tool
+        # that saves into the dedicated folder, instead of a folder or the temporary fallback.
+        temp = self.system_temp()
+
+        def kept(name):
+            self.opts.mr_folder_name = name
+            with mock.patch.object(os, "name", "posix"):
+                return os.path.basename(self.mr._extension_dir())
+
+        for name in ("x" * 256, "中" * 86):  # 256 and 258 bytes
+            self.assertEqual(kept(name), "Metadata Removal")
+        for name in ("x" * 255, "中" * 85, "abc\ud83d", "abc\udc80"):
+            self.assertEqual(kept(name), name)
+        self.opts.mr_folder_name = "abc\ud83d"
+        with mock.patch.object(os, "name", "posix"):
+            out = self.mr._ensure_output_dir()
+        self.assertTrue(os.path.isdir(out))
+        self.assertIn(os.path.dirname(out), (self.root, temp))
+
     # The dedicated folder lies inside the images root: scanning the root must skip it.
     def rerun_through(self, typed):
         """Two recursive runs on the images root typed as `typed`: the second report."""
@@ -3874,6 +3895,57 @@ class BatchFromDirectory(Base):
         second = self.rerun_through(link)
         self.assertIn("Images found: 1 —", second)
         self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal", "Metadata Removal")))
+
+    @unittest.skipUnless(os.name == "nt", "the long-path prefix exists on Windows only")
+    def test_dedicated_folder_skipped_when_the_root_is_typed_with_the_long_path_prefix(self):
+        # \\?\D:\...\outputs: its resolved path kept the prefix, the dedicated folder's had none,
+        # and every run cleaned the earlier copies again, one "Metadata Removal" level deeper
+        # (1, 2, 3, ... images found).
+        real = os.path.realpath(self.root)
+        for prefix in ("\\\\?\\", "\\\\.\\"):
+            with self.subTest(prefix=prefix):
+                shutil.rmtree(os.path.join(self.root, "Metadata Removal"), True)
+                typed = prefix + real
+                reports = [self.rerun_through(typed), self.mr.clean_directory(typed, True)]
+                for report in reports:
+                    self.assertIn("Images found: 1 —", report)
+                self.assertEqual(files_in(os.path.join(self.root, "Metadata Removal")), ["txt2img-images/a.png"])
+                # A folder inside the dedicated one, typed so, is still refused.
+                inside = self.mr.clean_directory(prefix + os.path.join(real, "Metadata Removal"), True)
+                self.assertIn("inside the dedicated folder", inside)
+        # A network share typed so (no share is reached here: the path is not resolved).
+        with mock.patch.object(os.path, "realpath", lambda path, *a, **k: path):
+            self.assertEqual(self.mr._canon("\\\\?\\UNC\\server\\share\\Images"), "\\\\server\\share\\images")
+
+    def test_summary_names_the_folder_and_structure_the_run_used(self):
+        # The summary read the Settings again when the run ended: the dedicated folder renamed (or
+        # the subfolder structure turned off) during a long run named a folder that did not exist,
+        # while every copy was saved in the folder read at the start, with its subfolders.
+        album = os.path.dirname(self.path("album", "d1", "x"))
+        for i in range(3):
+            gradient().save(os.path.join(album, f"{i}.png"), pnginfo=png_info(parameters=SECRET))
+        real_strip, calls = self.mr.strip_file, []
+
+        def strip_then_change_settings(*args, **kwargs):
+            calls.append(args[0])
+            if len(calls) == 1:  # Settings applied while the run goes on
+                self.opts.mr_folder_name = "Other Name"
+                self.opts.mr_preserve_structure = False
+            return real_strip(*args, **kwargs)
+
+        out = os.path.join(self.root, "Metadata Removal")
+        with mock.patch.object(self.mr, "strip_file", strip_then_change_settings):
+            report = self.mr.clean_directory(os.path.dirname(album), True)
+        self.assertEqual(files_in(out), ["d1/0.png", "d1/1.png", "d1/2.png"])
+        self.assertIn(f"Saved in <code>{html.escape(out)}</code> (subfolder structure preserved).", report)
+        self.assertNotIn("Other Name", report)
+        # The Image Browser button names the folder it saved in, too.
+        self.opts.mr_folder_name, self.opts.mr_preserve_structure = "Metadata Removal", True
+        calls.clear()
+        with mock.patch.object(self.mr, "strip_file", strip_then_change_settings):
+            _, status = self.mr.ib_delete_metadata(os.path.join(album, "0.png"))
+        self.assertIn(f"Cleaned copy saved in <code>{html.escape(out)}</code> as <code>0.png</code>", status)
+        self.assertNoSecret(os.path.join(out, "0.png"))
 
     # Re-running Batch from Directory must not pile up identical copies.
     def test_dedicated_folder_rerun_keeps_one_copy_of_each_image(self):
@@ -5094,15 +5166,63 @@ class UploadsAndButtons(Base):
         self.assertEqual(chain[2]["fn"](src, None), {"__type__": "update"})
 
     def test_pnginfo_message_and_download_go_when_another_image_is_loaded(self):
-        image = forge_stubs.gradio.Image(elem_id="pnginfo_image")
-        self.mr._on_after_component(image)
-        click = next(c for c in forge_stubs.COMPONENTS if c.elem_id == "metadata_removal_pnginfo_btn").events[0]
-        download, status_html = click.calls[0]["outputs"]
-        cleared = [ev for ev in image.events if ev.kind == "change"]
-        self.assertEqual(len(cleared), 1)
-        self.assertEqual(cleared[0].calls[0]["outputs"], [download, status_html])
-        hidden, message = cleared[0].calls[0]["fn"]()
-        self.assertEqual((hidden.get("visible"), message), (False, ""))
+        # Also when the clean is still running: the change event hid the message and the download
+        # at once, but a clean of a large image (seconds) ended later and put "Done. Saved ... as
+        # cleaned_3.png" and its download back under the image loaded meanwhile, not cleaned yet
+        # (on AUTOMATIC1111 nothing in the name says which image it is). The events are played
+        # here in that order on the components' values.
+        def run(call, values):  # what the step's function returns, from the current values
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return call["fn"](*[values.get(id(c), c.kw.get("value")) for c in call.get("inputs", [])])
+
+        def play(call, values, shown, got=None):  # the step run, its result shown
+            got = run(call, values) if got is None else got
+            for comp, val in zip(call["outputs"], got):
+                if isinstance(val, dict) and val.get("__type__") == "update":
+                    if "visible" in val:
+                        shown[id(comp)] = val["visible"]
+                    if "value" not in val:
+                        continue
+                    val = val["value"]
+                values[id(comp)] = val
+
+        for version, js_name in (("3.41.2", "_js"), ("4.40.0", "js")):
+            self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
+            image = forge_stubs.gradio.Image(elem_id="pnginfo_image")
+            self.mr._on_after_component(image)
+            chain = next(c for c in forge_stubs.COMPONENTS if c.elem_id == "metadata_removal_pnginfo_btn").events[0].calls
+            clean = next(i for i, call in enumerate(chain) if image in call.get("inputs", []))
+            # The page's script that reads the upload's name hands every input of that step on.
+            js = chain[0][js_name]
+            params = re.match(r"\s*\(([^)]*)\)\s*=>", js).group(1).split(",")
+            self.assertEqual(clean, 0)
+            self.assertEqual(len(params), len(chain[0]["inputs"]))
+            returns = re.findall(r"return \[([^\]]*)\]", js)
+            self.assertEqual([len(r.split(",")) for r in returns], [len(chain[0]["inputs"])] * len(returns))
+            download = next(c for c in chain[clean]["outputs"] if type(c).__name__ == "File")
+            status = next(c for c in chain[clean]["outputs"] if type(c).__name__ == "HTML")
+            changes = [ev for ev in image.events if ev.kind == "change"]
+            self.assertEqual(len(changes), 1)
+            change = changes[0].calls[0]
+            self.assertEqual(change.get("show_progress"), "hidden")
+            for loaded_meanwhile in (False, True):
+                with self.subTest(gradio=version, meanwhile=loaded_meanwhile):
+                    values, shown = {id(image): gradient()}, {}
+                    play(change, values, shown)  # the image loaded before the click
+                    self.assertEqual((values[id(status)], shown[id(download)]), ("", False))
+                    result = run(chain[clean], values)  # the clean is running...
+                    self.assertIn("Done.", result[[id(c) for c in chain[clean]["outputs"]].index(id(status))])
+                    if loaded_meanwhile:  # ...when another image is loaded
+                        values[id(image)] = noise()
+                        play(change, values, shown)
+                    play(chain[clean], values, shown, result)  # then it ends
+                    for call in chain[clean + 1:]:
+                        play(call, values, shown)
+                    if loaded_meanwhile:
+                        self.assertEqual((values[id(status)], shown[id(download)]), ("", False))
+                    else:
+                        self.assertIn("Done.", values[id(status)])
+                        self.assertTrue(shown[id(download)])
 
     def test_tab_message_and_download_go_when_another_image_is_uploaded(self):
         # Single Image and Batch Process: after a clean, loading another image (or removing it)
@@ -6486,6 +6606,12 @@ class PublicTexts(Base):
         for part in ("a 16-bit colour TIFF and a 16-bit animated PNG are left as they are and listed as an error",
                      "The colour profile (ICC) is removed too"):
             self.assertIn(part, text)
+        # On AUTOMATIC1111 an animated PNG it cannot write as an animation (a fade, a frame of
+        # 65.5 s or more) is left as it is and listed as an error too: the list named only the
+        # two 16-bit cases.
+        listed = text[text.index("PNG, lossless WEBP and TIFF are rewritten losslessly"):text.index("JPEG keeps")]
+        for part in ("AUTOMATIC1111", "a fade", "65.5 seconds"):
+            self.assertIn(part, listed)
         # the error those files get (test_16bit_apng_is_left_as_it_is) uses the same words
         self.assertTrue(self.mr._APNG_DEEP_ERROR.startswith("16-bit animated PNG"))
 
@@ -6559,6 +6685,46 @@ class PublicTexts(Base):
                            ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
             blocks = [" ".join(b.split()) for b in text_blocks(text) if "print resolution" in b]
             self.assertTrue(any("dpi" in b and "pHYs" in b and "TIFF" in b for b in blocks), name)
+
+    def test_docs_say_what_else_the_cleaning_removes_and_that_overwrite_loses_it(self):
+        # Only the image is written again: the layers of a Photoshop TIFF, the second image of an
+        # MPF JPEG (the gain map of an Ultra HDR photo) and the video of a Motion Photo are gone,
+        # for good in overwrite mode, while the docs spoke only of metadata.
+        from PIL import TiffImagePlugin
+        ifd = TiffImagePlugin.ImageFileDirectory_v2()
+        ifd[37724] = b"Adobe Photoshop Document Data Block\x00" + b"8BIMLr16" + bytes(400)
+        ifd.tagtype[37724] = 7  # UNDEFINED
+        layered = self.path("lost", "layered.tif")
+        gradient().save(layered, "TIFF", tiffinfo=ifd)
+        hdr = self.path("lost", "hdr.jpg")
+        gradient().save(hdr, "MPO", save_all=True, append_images=[noise()])
+        motion = self.path("lost", "PXL_motion.jpg")
+        gradient().save(motion, "JPEG", exif=exif_bytes())
+        with open(motion, "ab") as fh:
+            fh.write(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + bytes(300))
+        with Image.open(layered) as im:
+            self.assertIn(37724, im.tag_v2)
+        with Image.open(hdr) as im:
+            self.assertEqual(im.n_frames, 2)
+        for path in (layered, hdr, motion):
+            self.assertIsNot(self.mr.strip_file(path, path), False)  # overwrite: the file itself
+        with Image.open(layered) as im:
+            self.assertNotIn(37724, im.tag_v2)
+        with Image.open(hdr) as im:
+            self.assertEqual(getattr(im, "n_frames", 1), 1)
+        self.assertNotIn(b"ftypmp42", raw(motion))
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        for name, text in (("README What is removed", readme[readme.index("## What is removed"):
+                                                             readme.index("## What is kept")]),
+                           ("module docstring", doc[doc.index("What is removed ("):doc.index("What is kept")]),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
+            blocks = [" ".join(b.split()) for b in text_blocks(text) if "Motion Photo" in b]
+            self.assertTrue(any(all(w in b for w in ("layers", "Photoshop", "MPF", "Ultra HDR", "overwrite"))
+                                for b in blocks), name)
+        # The overwrite mode itself says it, where a user chooses it.
+        for name, text in (("README", readme), ("module docstring", doc)):
+            blocks = [" ".join(b.split()) for b in text_blocks(text) if "Overwrite the original image" in b]
+            self.assertTrue(any("Motion Photo" in b and "lost for good" in b for b in blocks), name)
 
     def test_docs_name_the_total_pixel_limit_of_animations_and_pages(self):
         # Animations and multi-page TIFF files are refused over about 268 megapixels summed over

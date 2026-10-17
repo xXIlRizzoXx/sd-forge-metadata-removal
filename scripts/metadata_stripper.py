@@ -78,7 +78,8 @@ What it adds:
      image loses its depth), under the name the web UI gave the upload (see below) with the
      .png extension (cleaned.png when the web UI does not pass the name, as for an upload on
      AUTOMATIC1111), into the dedicated folder, and offers it for download. Single Image
-     keeps the format, every frame, the transparency and the bit depth.
+     keeps the format, every frame, the transparency and the bit depth. The message and the
+     download go when another image is loaded (also the result of a clean still running then).
 
 Where are cleaned images saved? For ON-DISK operations (Batch from Directory and the
 Image Browser button) a single setting in Settings → Metadata Removal chooses one of
@@ -106,11 +107,14 @@ three modes (an unknown value counts as the default):
     The dedicated folder (where the uploads are always saved) is not skipped in this mode
     nor in the overwrite one: Batch from Directory and the Image Browser button treat it as
     any other folder.
-  - "Overwrite the original image": a <name>.txt next to an image that still holds the
-    prompt (the web UI's "save_txt" file) is reported, never deleted; the image keeps
-    its modification date (and on Windows its Hidden flag), a file symlink has the image
-    it points to rewritten (a file in a format not written here, e.g. an AVIF, is
-    reported as an error and left as it is), and an image with other names (hard
+  - "Overwrite the original image": what the cleaning removes besides the text (the colour
+    profile, the dpi, the layers of a Photoshop TIFF, the second image of a JPEG, the video
+    of a Motion Photo: see the list of what is removed, below) is lost for good. A
+    <name>.txt next to an image that still holds the prompt (the web UI's "save_txt" file)
+    is reported, never deleted; the image keeps its modification date (and on Windows its
+    Hidden flag), a file symlink has the image it points to rewritten (a file in a format
+    not written here, e.g. an AVIF, is reported as an error and left as it is), and an
+    image with other names (hard
     links) is reported (by Batch from Directory with its subfolder, all of them in the
     console): those names still lead to the old file. The Image Browser's
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones.
@@ -136,6 +140,11 @@ the pixels, see below):
   - The print resolution (dpi) of a rewritten image : a PNG's pHYs chunk, a JPEG's density
           and a TIFF's resolution tags are not written again (a BMP gets the usual 96 dpi):
           a 300 dpi scan comes out without its stated resolution; in overwrite mode it is lost.
+  - What a file holds next to its image : only the image is written again. The layers of a
+          TIFF saved with them by Photoshop (tag 37724) are dropped, the flattened image stays;
+          a JPEG with a second image (MPF: the HDR gain map of an Ultra HDR phone photo, the
+          second view of a 3D photo) keeps its main image only; the video of a Motion Photo
+          (after the end of the JPEG) is removed. In overwrite mode they are lost.
   - Videos (auto-clean) : the container metadata (the prompt is its "description").
   Not removed: a prompt hidden inside the pixels (the "stealth" infotext of NovelAI
   images, the stealth-pnginfo extension, some Forge versions: the lowest bit of the
@@ -1593,8 +1602,13 @@ def _extension_dir():
     # Longer than a folder name can be (255 UTF-16 units on Windows, 255 bytes elsewhere), e.g. a
     # prompt pasted into the box by mistake, or the name of a FILE already in the images root
     # («params.txt»): no folder can be created under it either.
-    units = (len(name.encode("utf-16-le", "surrogatepass")) // 2 if os.name == "nt"
-             else len(name.encode("utf-8", "surrogateescape")))
+    if os.name == "nt":
+        units = len(name.encode("utf-16-le", "surrogatepass")) // 2
+    else:
+        try:  # an undecodable byte of a name read from the disk counts as that one byte
+            units = len(name.encode("utf-8", "surrogateescape"))
+        except UnicodeError:  # a lone surrogate (half an emoji pasted, the API): 3 bytes, no error
+            units = len(name.encode("utf-8", "surrogatepass"))
     if units > 255 or os.path.isfile(os.path.join(_images_root(), name)):
         name = TAB_TITLE
     # A single segment: always a folder right inside the images root. A link the user put there
@@ -2230,7 +2244,15 @@ def _canon(path: str) -> str:
     """The resolved, case-normalized form of a folder path: the same folder typed another way
     (other letter case on Windows, through a junction, a symlink or a mapped drive) gives the
     same value. On macOS the letter case stays as typed: see _in_folder."""
-    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    path = os.path.realpath(os.path.abspath(path))
+    if os.name == "nt":
+        # Typed with the long-path prefix (\\?\D:\..., \\?\UNC\server\share\...), the resolved
+        # path keeps it: dropped, as in the path of the same folder typed without it.
+        if path[:8].upper() in ("\\\\?\\UNC\\", "\\\\.\\UNC\\"):
+            path = "\\\\" + path[8:]
+        elif path[:4] in ("\\\\?\\", "\\\\.\\") and path[5:6] == ":":
+            path = path[4:]
+    return os.path.normcase(path)
 
 
 def _is_within(canon_path: str, canon_folder: str) -> bool:
@@ -2773,7 +2795,8 @@ def _clean_directory(input_dir, recursive, progress):
     _log(f"Batch from Directory: done — {ok}/{n} cleaned{again}, {len(errors)} error(s).")
 
     return _dir_report(ok, errors, residual, mode, suffix, len(files), reused, skipped, unreadable, input_dir,
-                       sidecars=sidecars, copies=len(copies), dirty=dirty, linked=linked, damaged=damaged)
+                       sidecars=sidecars, copies=len(copies), dirty=dirty, linked=linked, damaged=damaged,
+                       ext_dir=ext_dir, preserve=preserve)
 
 
 def pnginfo_clean(pil_image, fname=""):
@@ -2967,12 +2990,15 @@ def _batch_report(ok, errors, residual, total, out_dir, skipped=()):
 
 
 def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(), unreadable=(), top="",
-                sidecars=(), copies=0, dirty=(), linked=(), damaged=()):
+                sidecars=(), copies=0, dirty=(), linked=(), damaged=(), ext_dir=None, preserve=None):
     if mode == MODE_OVERWRITE:
         where = "overwriting the originals"
     elif mode == MODE_FOLDER:
-        struct = " (subfolder structure preserved)" if getattr(shared.opts, "mr_preserve_structure", True) else ""
-        where = f"in <code>{html.escape(_extension_dir())}</code>{struct}"
+        # The folder and structure the run used (read when it started: Settings can change meanwhile).
+        if preserve is None:
+            preserve = getattr(shared.opts, "mr_preserve_structure", True)
+        struct = " (subfolder structure preserved)" if preserve else ""
+        where = f"in <code>{html.escape(ext_dir or _extension_dir())}</code>{struct}"
     else:
         where = f"as clean copies (suffix <code>{html.escape(suffix)}</code>) in the same folders"
     # The folder is named: the summary of a run can appear after the folder box was changed.
@@ -3016,21 +3042,22 @@ def _ui_fn(fn):
 
 
 def _no_result(shown: int):
-    """Single Image / Batch Process: the message emptied, the other shown - 1 outputs (preview,
-    download) hidden."""
+    """Single Image / Batch Process / the PNG Info button: the message emptied, the other
+    shown - 1 outputs (preview, download) hidden."""
     return ("",) + tuple(gr.update(visible=False) for _ in range(shown - 1))
 
 
 def _upload_changed(count, shown: int):
-    """Single Image / Batch Process: another image uploaded (or the upload removed). Counted (a
-    clean still running compares the count when it ends), and the last result goes."""
+    """Single Image / Batch Process / the PNG Info button: another image uploaded (or the upload
+    removed). Counted (a clean still running compares the count when it ends), and the last
+    result goes."""
     return ((count or 0) + 1,) + _no_result(shown)
 
 
 def _result_if_current(started, count, shown: int):
-    """Single Image / Batch Process, last step of the button: a clean that was still running when
-    another image was uploaded (or the upload removed) ends with its result about the previous
-    upload, which goes again; otherwise nothing changes."""
+    """Single Image / Batch Process / the PNG Info button, last step of the button: a clean that
+    was still running when another image was uploaded (or the upload removed) ends with its
+    result about the previous upload, which goes again; otherwise nothing changes."""
     if started == count:
         return tuple(gr.update() for _ in range(shown))
     return _no_result(shown)
@@ -3043,7 +3070,9 @@ def on_ui_tabs():
             "«PNG Info» (prompt, parameters, EXIF, XMP, …) from your images, except a prompt "
             "hidden in the pixels themselves (a stealth infotext), which is only reported. "
             "PNG, lossless WEBP and TIFF are rewritten losslessly (a 16-bit colour TIFF and a "
-            "16-bit animated PNG are left as they are and listed as an error); JPEG keeps its "
+            "16-bit animated PNG are left as they are and listed as an error, and so is, on "
+            "AUTOMATIC1111, an animated PNG that cannot be written back as an animation, e.g. a "
+            "fade or a frame shown for 65.5 seconds or more); JPEG keeps its "
             "original quality; lossy WEBP is re-encoded at high quality (95). The colour profile "
             "(ICC) is removed too, so a photo with a wide-gamut profile may look duller.</p>"
         )
@@ -3218,7 +3247,7 @@ def ib_delete_metadata(img_file_name):
             sidecar = [txt] if txt else []
         elif mode == MODE_FOLDER:
             saved = "Identical clean copy already" if reused else "Cleaned copy saved"
-            note = (f"{saved} in <code>{html.escape(_extension_dir())}</code> "
+            note = (f"{saved} in <code>{html.escape(ext_dir)}</code> "
                     f"as <code>{html.escape(os.path.basename(dst))}</code>.")
         else:
             note = f"Clean copy saved as <code>{html.escape(os.path.basename(dst))}</code>."
@@ -3280,7 +3309,7 @@ def _on_after_component(component, **kwargs):
             # loses it). We recover it from the frontend by reading the URL of the image
             # shown in the PNG Info tab (Gradio keeps the name in the file path, without the
             # characters it drops from an upload's name, see _upload_name).
-            grab_name_js = r"""(img, fname) => {
+            grab_name_js = r"""(img, fname, n) => {
               try {
                 const root = document.querySelector('#pnginfo_image');
                 let name = '';
@@ -3294,14 +3323,26 @@ def _on_after_component(component, **kwargs):
                     }
                   }
                 }
-                return [img, name];
-              } catch (e) { return [img, '']; }
+                return [img, name, n];
+              } catch (e) { return [img, '', n]; }
             }"""
-            mr_btn.click(fn=pnginfo_clean, inputs=[component, mr_fname],
-                         outputs=[mr_download, mr_status], **{_JS_ARG: grab_name_js})
-            # Another image loaded (or the image removed): the result of the previous one goes.
-            component.change(fn=lambda: (gr.update(visible=False), ""), outputs=[mr_download, mr_status],
-                             show_progress="hidden")
+            mr_loads = gr.State(value=0)  # how many times the image changed
+            mr_started = gr.State(value=0)  # that count when the last clean started
+            mr_btn.click(
+                fn=lambda img, fname, n: tuple(pnginfo_clean(img, fname)) + (n,),
+                inputs=[component, mr_fname, mr_loads],
+                outputs=[mr_download, mr_status, mr_started],
+                **{_JS_ARG: grab_name_js},
+            ).then(
+                fn=lambda started, n: _result_if_current(started, n, 2),
+                inputs=[mr_started, mr_loads],
+                outputs=[mr_status, mr_download],
+                show_progress="hidden",
+            )
+            # Another image loaded (or the image removed): the result of the previous one goes,
+            # also when its clean is still running (the last step above hides it again).
+            component.change(fn=lambda n: _upload_changed(n, 2), inputs=[mr_loads],
+                             outputs=[mr_loads, mr_status, mr_download], show_progress="hidden")
             return
 
         if eid.endswith(_DEL_SUFFIX):

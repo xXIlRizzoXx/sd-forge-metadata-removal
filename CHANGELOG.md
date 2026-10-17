@@ -143,7 +143,8 @@ versioning follows [SemVer](https://semver.org/).
   changes where its colours do not (e.g. a fade, or an outline that disappears): the image
   library there (Pillow 9.5) compares frames by their colours only, so such a fade came out as
   one still frame, and a change of transparency next to a change of colour was lost, under a
-  report saying the file was cleaned.
+  report saying the file was cleaned. The text at the top of the tab names these AUTOMATIC1111
+  cases next to the 16-bit files that are left as they are.
 - An **animated WEBP** whose first frame is an opaque rectangle on a transparent background
   (e.g. a banner or a clip with transparent margins) keeps its transparency: the WebP encoder
   wrote it without its alpha flag, so the web UI and other programs showed the transparent
@@ -198,13 +199,13 @@ versioning follows [SemVer](https://semver.org/).
   TIFF tags and text hidden inside the compressed image data itself are not looked for.
 - In the default dedicated-folder mode, **Batch from Directory** on a folder that contains
   the dedicated folder (e.g. the images root) skips it also when the path is typed another
-  way (a lowercase drive letter, through a junction or a symlink, and on **macOS**, whose
-  usual volume ignores letter case, another letter case for the images root, the scanned
-  folder or the folder name in Settings): every run cleaned the earlier copies again,
-  doubling them. Pointed at the dedicated folder itself (or a folder inside it), it now
-  explains why nothing is cleaned there. In the copy and overwrite modes the dedicated folder
-  (where *Single Image*, *Batch Process* and the PNG Info button always save) is cleaned as
-  any other folder.
+  way (a lowercase drive letter, through a junction or a symlink, with the Windows long-path
+  prefix `\\?\`, and on **macOS**, whose usual volume ignores letter case, another letter
+  case for the images root, the scanned folder or the folder name in Settings): every run
+  cleaned the earlier copies again. Pointed at the dedicated folder itself (or a folder
+  inside it), it now explains why nothing is cleaned there. In the copy and overwrite modes
+  the dedicated folder (where *Single Image*, *Batch Process* and the PNG Info button always
+  save) is cleaned as any other folder.
 - **Batch from Directory** lists, with a warning, the images in a format it cannot clean
   (AVIF and JXL, which Forge Neo can save with the prompt inside, and HEIF) and the
   **videos** it finds (`.mp4`, `.mkv`: Forge Neo's Wan videos keep the prompt in their
@@ -247,6 +248,11 @@ versioning follows [SemVer](https://semver.org/).
   folders were cleaned at the same time and the summary left on screen was the one of the run
   that ended last. One folder is now cleaned at a time (also when several people use the same
   web UI): click again when its summary appears.
+- **Batch from Directory** in the dedicated-folder mode: the summary names the folder the
+  run saved in and whether it kept the subfolder structure, as read when the run started. The
+  folder name changed in Settings (or *Recreate the source subfolder structure* turned off)
+  during a long run made the summary name the new folder, where nothing had been saved, and
+  the Image Browser button did the same for a click made meanwhile.
 - **Overwrite mode** (*Batch from Directory* and the Image Browser button): a `.txt` file
   next to an image that still holds the prompt (written by the web UI's *save_txt* option) is
   now listed with a warning; the summary said the job was done while the prompt stayed in
@@ -310,7 +316,8 @@ versioning follows [SemVer](https://semver.org/).
   cleaning (see console)." named none and stayed under every image selected afterwards, so
   they read as the result of an image that had not been cleaned. A result that arrives after
   another image was selected no longer replaces that image's *Generation Info*. The **PNG
-  Info** button's message and download go when another image is loaded.
+  Info** button's message and download go when another image is loaded, also while the
+  previous one is still being cleaned.
 - **AUTOMATIC1111** (Gradio 3): the **Metadata Removal** tab was missing (an error at startup)
   and the PNG Info **Remove metadata** button did nothing; both work now, also when
   AUTOMATIC1111 is launched with `--no-gradio-queue` (the tab then has no progress bar).
@@ -406,6 +413,13 @@ versioning follows [SemVer](https://semver.org/).
   the usual 96 dpi. The pixels do not change, but a 300 dpi scan comes out without its stated
   resolution (a photo editor shows e.g. 72 dpi, a word processor may place it at another
   size); in overwrite mode the value is lost. They did not mention it.
+- Documentation: the README and the description at the top of the source file now say that
+  only the image itself is written again, so the cleaning also removes what a file holds next
+  to it: the **layers** of a TIFF saved with them by Photoshop (the flattened image stays),
+  the second image of a JPEG (**MPF**, e.g. the HDR gain map of an *Ultra HDR* phone photo,
+  which then shows in SDR on an HDR screen, or the second view of a 3D photo) and the video of
+  a **Motion Photo**; in overwrite mode they are lost for good, as the description of that
+  mode now says too. They spoke only of metadata.
 - Documentation: the README and the description at the top of the source file now give the
   limits of animations and multi-page TIFF files: more than 2000 frames or pages, or over
   about 268 million pixels summed over all their frames or pages (e.g. a 1024x1024 GIF of

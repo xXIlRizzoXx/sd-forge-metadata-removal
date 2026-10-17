@@ -94,7 +94,7 @@ The extension works in **four places**:
    named `cleaned.png` (`cleaned_1.png`, …), because that web UI does not pass the upload's
    name. Use *Single Image* to keep the original format, every frame of an animation, the
    transparency and the bit depth. The message and the download go when another image is
-   loaded.
+   loaded, also when that happens while the previous one is still being cleaned.
 
 ## Where cleaned images are saved (a single setting)
 
@@ -111,11 +111,12 @@ modes**:
   automatically to wherever each user saves images (Stability Matrix *junctions* are
   resolved too). When *Batch from Directory* scans a folder that contains it (e.g. the
   images root), the dedicated folder itself is skipped, however the path is written
-  (letter case, junction or symlink). Pointed at the dedicated folder itself (or a folder
-  inside it), *Batch from Directory* cleans nothing and says so: use the overwrite mode to
-  clean the files there in place. The Image Browser button on an image already in the
-  dedicated folder (e.g. shown in its *Others* tab) says so instead of copying it again (one
-  that still holds metadata a cleaning would remove, e.g. put there by hand, gets a clean copy;
+  (letter case, junction or symlink, the Windows long-path prefix `\\?\`). Pointed at the
+  dedicated folder itself (or a folder inside it), *Batch from Directory* cleans nothing and
+  says so: use the overwrite mode to clean the files there in place. The Image Browser
+  button on an image already in the dedicated folder (e.g. shown in its *Others* tab) says
+  so instead of copying it again (one that still holds metadata a cleaning would remove,
+  e.g. put there by hand, gets a clean copy;
   see the note on this check below).
 - **Save a clean copy in the same folder** → creates a clean copy in the same folder as
   the original, with a suffix in the name (default `_clean`); the original stays intact.
@@ -148,7 +149,10 @@ modes**:
   Directory* on a folder that contains it (e.g. the images root) or on that folder itself,
   and the Image Browser button on an image in it, make clean copies there too
   (`upload_clean.png` next to `upload.png`).
-- **Overwrite the original image** → rewrites the file directly, no copies. The file keeps
+- **Overwrite the original image** → rewrites the file directly, no copies. What the cleaning
+  removes besides the text (the colour profile, the print resolution, the layers of a
+  Photoshop TIFF, the second image of a JPEG such as an Ultra HDR gain map, the video of a
+  Motion Photo: see *What is removed*) is then lost for good. The file keeps
   its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
   Through a file symlink, the image it points to is rewritten and the link stays (a link to a
   file in a format the extension does not write, e.g. an AVIF, is reported as an error and
@@ -217,6 +221,14 @@ below):
   resolution (a photo editor shows e.g. 72 dpi, a word processor may place it at another
   size); in overwrite mode the value is lost. A JPEG left as it is (see *What is kept*)
   keeps it.
+- **What a file holds next to its image**: only the image itself is written again. The
+  **layers** of a TIFF saved with them by Photoshop (or by another editor that stores them
+  the same way) are dropped and the flattened image stays; a JPEG that holds a second image
+  (**MPF**, e.g. the HDR gain map of an *Ultra HDR* phone photo, the second view of a 3D
+  photo, a large preview) keeps only its main image, so an Ultra HDR photo shows in SDR (less
+  bright) on an HDR screen; the short video of a **Motion Photo** (stored after the end of the
+  JPEG) is removed. They can hold text too. In overwrite mode they are lost: to keep them,
+  use the dedicated-folder or copy mode, which leave the original as it is.
 - **Videos** (automatic cleaning, Wan models on Forge Neo): the container metadata (the
   prompt is stored as its `description`).
 
