@@ -256,7 +256,9 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   exception is a 16-bit colour PNG, which is kept bit for bit: its orientation tag is removed
   too, but its pixels are not turned, so it displays as it is stored.
 - **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop (a GIF
-  that plays once still plays once, an APNG's still image for viewers without animation
+  that plays once still plays once, a GIF with transparency keeps its see-through and its
+  opaque pixels apart also on AUTOMATIC1111, e.g. a black outline on a see-through
+  background or blinking text, an APNG's still image for viewers without animation
   support stays out of the animation, and APNG frames, also those drawn over the frame
   before or that clear their area when they end, look as they do in a browser; on
   AUTOMATIC1111 an animation whose transparency changes where its colours do not, e.g. a

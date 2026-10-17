@@ -110,6 +110,13 @@ versioning follows [SemVer](https://semver.org/).
   grow when it is cleaned, many times over (more than ten times): above all one with
   transparency, and on AUTOMATIC1111 also one without transparency that stores only the
   pixels that change between frames (e.g. made with a recent Pillow).
+- **Animated GIF** files with transparency keep every opaque pixel and every frame on
+  AUTOMATIC1111: the image library there (Pillow 9.5) took an opaque pixel of the colour the
+  see-through ones have for an unchanged one, so a sticker on a see-through background lost
+  the black outline at the edges of its frames from the second frame on, blinking text of
+  that colour became one still frame, and in some files the see-through areas of the frames
+  after an opaque first frame became opaque, under a report saying the file was cleaned (in
+  overwrite mode for good).
 - **APNG** files whose still image is meant only for viewers without animation support
   keep it out of the animation (it became a visible first frame on every loop).
 - **APNG** frames look as they do in a browser (on AUTOMATIC1111 an APNG whose transparency

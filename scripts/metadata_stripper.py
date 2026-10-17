@@ -163,7 +163,9 @@ its depth):
     it is applied to the pixels (not in a 16-bit colour PNG, kept bit for bit: it
     displays as it is stored).
   - Every frame of an animation (with its timings and loop; APNG frames as a browser draws
-    them, on a canvas that starts clear) and every page of a multi-page TIFF, each page
+    them, on a canvas that starts clear; in a GIF with transparency, also on AUTOMATIC1111,
+    opaque pixels of the colour its see-through ones have, e.g. a black outline) and every
+    page of a multi-page TIFF, each page
     upright (the PNG Info button: an 8-bit PNG of the first frame, on AUTOMATIC1111 without
     transparency, see 4). An animated PNG or WebP that
     cannot be written as an animation (e.g. on AUTOMATIC1111 an APNG frame of 65.5 s or
@@ -431,6 +433,76 @@ def _apng_alpha_lost(frames, first: int) -> bool:
         if alpha.getbbox():
             return True
     return False
+
+
+_gif_alpha_writer = []  # the probe's result, once it has run
+
+
+def _gif_writer_sees_alpha() -> bool:
+    """True if Pillow's GIF writer compares frames with their alpha (Pillow 12). Pillow 9.5
+    compares the colours of frames whose palettes differ: a see-through pixel and an opaque one
+    of the same colour (e.g. black) count as unchanged, so an opaque outline at the edge of a
+    frame is left out of it and a frame that changes only in transparency is merged into the one
+    before. Probed once, by writing two frames that differ only in alpha (a failed probe is not kept)."""
+    if _gif_alpha_writer:
+        return _gif_alpha_writer[0]
+    try:
+        buf = io.BytesIO()
+        Image.new("RGBA", (1, 1), (0, 0, 0, 255)).save(
+            buf, format="GIF", save_all=True, append_images=[Image.new("RGBA", (1, 1), (0, 0, 0, 0))])
+        buf.seek(0)
+        with Image.open(buf) as im:
+            _gif_alpha_writer.append(getattr(im, "n_frames", 1) == 2)
+    except Exception:
+        return False  # the frames are then given in palette form
+    return _gif_alpha_writer[0]
+
+
+def _gif_keyed_frames(frames):
+    """Palette copies of the RGBA frames of a GIF with transparency, for a writer that compares
+    colours only.
+
+    Each frame is reduced to a palette as that writer does itself, but its see-through entry
+    comes first and gets a colour no visible pixel of the animation has: the writer then tells
+    a see-through pixel from an opaque one. A frame with nothing visible after the first gets a
+    second such colour, or the writer would find it equal to its background and write a broken
+    file. Returns the palette frames and whether the writer may shrink their palettes (not when
+    the first frame has no see-through pixel: the entry the writer clears frames to would go).
+    """
+    adaptive = getattr(Image, "Palette", Image).ADAPTIVE
+    work, used = [], set()
+    for j, f in enumerate(frames):
+        seen = f.getchannel("A").point(lambda a: 255 if a else 0)
+        g = Image.new("RGBA", f.size)
+        g.paste(f, (0, 0), seen)  # every see-through pixel becomes (0, 0, 0, 0): one entry
+        p = g.convert("P", palette=adaptive)
+        pal, hist = p.getpalette("RGBA"), p.histogram()
+        live = [i for i in range(len(pal) // 4) if hist[i]]
+        clear = [i for i in live if not pal[4 * i + 3]]
+        if j == 0 and not clear and len(live) > 255:  # room for the entry frames are cleared to
+            p = g.convert("P", palette=adaptive, colors=255)
+            pal, hist = p.getpalette("RGBA"), p.histogram()
+            live = [i for i in range(len(pal) // 4) if hist[i]]
+        used.update(tuple(pal[4 * i:4 * i + 3]) for i in live if pal[4 * i + 3])
+        work.append((p, pal, live, clear))
+    free = ((i >> 16, (i >> 8) & 255, i & 255) for i in range(len(used) + 2))
+    key, blank_key = [c for c in free if c not in used][:2]
+    out, shrink = [], True
+    for j, (p, pal, live, clear) in enumerate(work):
+        added = j == 0 and not clear  # an unused see-through entry at 0, the one frames are cleared to
+        order = clear[:1] + [i for i in live if i not in clear[:1]]
+        if added:
+            order = [min(set(range(256)) - set(live))] + live
+            shrink = False
+        p = p.remap_palette(order)
+        colour = blank_key if clear and len(order) == 1 and j > 0 else key
+        rgb = []
+        for n, i in enumerate(order):
+            rgb += colour if not pal[4 * i + 3] or (added and n == 0) else tuple(pal[4 * i:4 * i + 3])
+        p.putpalette(rgb)
+        p.info = {"transparency": 0} if clear or j == 0 else {}
+        out.append(p)
+    return out, shrink
 
 
 # Formats that support multiple frames (for animated images)
@@ -1062,6 +1134,18 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                     frames[i] = f.convert("RGB")
             anim_kwargs = dict(save_kwargs)
             anim_kwargs.update(save_all=True, append_images=frames[1:], duration=durations)
+            first_frame = frames[0]
+            if out_format == "GIF" and not gif_opaque and len(frames) > 1 and not _gif_writer_sees_alpha():
+                # Pillow 9.5 (e.g. on AUTOMATIC1111) would drop opaque pixels of the colour it
+                # gives see-through ones (a black outline) and merge a frame that changes only in
+                # transparency (blinking black text) into the one before.
+                try:
+                    keyed, shrink = _gif_keyed_frames(frames)
+                except Exception:  # e.g. a Pillow older than 9.1 (no RGBA palettes): written as before
+                    keyed = None
+                if keyed:
+                    first_frame = keyed[0]
+                    anim_kwargs.update(append_images=keyed[1:], optimize=shrink)
             if loop is not None:  # left out, not None: Pillow 9.5 cannot write loop=None
                 anim_kwargs["loop"] = loop
             if out_format == "GIF":
@@ -1079,7 +1163,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 # error of the writer, the original stays untouched.
                 raise ValueError(_APNG_ALPHA_ERROR)
             try:
-                frames[0].save(tmp, format=out_format, **anim_kwargs)
+                first_frame.save(tmp, format=out_format, **anim_kwargs)
             except Exception:
                 # Robust fallback for a GIF only: if the GIF encoder still fails, save a single
                 # CLEAN frame (what matters is removing the metadata). An APNG or WebP (e.g. an

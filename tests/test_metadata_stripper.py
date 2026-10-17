@@ -670,6 +670,92 @@ class CoreCleaning(Base):
             if not kwargs:
                 self.assertLess(os.path.getsize(dst), 2 * os.path.getsize(src), name)
 
+    def test_transparent_gif_animation_keeps_pixels_of_its_see_through_colour(self):
+        # Pillow 9.5 (AUTOMATIC1111) compares GIF frames whose palettes differ by their colours
+        # only: an opaque pixel of the colour see-through ones have counted as unchanged. A
+        # sticker lost the black outline at the edges of its frames from the second frame on,
+        # blinking text of the see-through colour became one still frame, and the see-through
+        # areas of the frames after an opaque first frame became opaque, all reported as cleaned
+        # (for good in overwrite mode). Pillow 12.3 (Forge Neo) writes the first two right.
+        from PIL import ImageDraw
+
+        buf = io.BytesIO()  # the writer of this host, probed as the extension must probe it
+        Image.new("RGBA", (1, 1), (0, 0, 0, 255)).save(
+            buf, format="GIF", save_all=True, append_images=[Image.new("RGBA", (1, 1), (0, 0, 0, 0))])
+        buf.seek(0)
+        with Image.open(buf) as probe:
+            self.assertEqual(self.mr._gif_writer_sees_alpha(), probe.n_frames == 2)
+
+        def frame(paint, key=(0, 0, 0)):
+            # One palette for every frame of a source, and no blank frame after the first: both
+            # writers then compare indices and write the source right. 0 is see-through (black
+            # or white), 1 opaque black, 2 opaque white, the rest shades.
+            f = Image.new("P", (40, 30), 0)
+            f.putpalette(list(key) + [0, 0, 0, 255, 255, 255]
+                         + [v for i in range(3, 256) for v in (255 - i // 2, i, (i * 5) % 256)])
+            paint(ImageDraw.Draw(f))
+            return f
+
+        def sticker(k):
+            def paint(d):
+                x = 2 + 4 * k
+                for r in range(12, 0, -1):  # a disc in shades that change from frame to frame
+                    d.ellipse((x + 13 - r, 15 - r, x + 13 + r, 15 + r), fill=2 + 9 * r + 3 * k)
+                d.ellipse((x, 2, x + 26, 28), outline=1, width=2)  # the black outline
+            return frame(paint)
+
+        def dot(d):
+            d.point((0, 0), fill=1)
+
+        def text(d):
+            dot(d)
+            d.rectangle((4, 8, 35, 21), outline=2, width=3)  # blinking white text
+            d.line((10, 14, 30, 14), fill=2, width=2)
+
+        white = (255, 255, 255)
+        cases = {  # name: frames, all with a see-through background
+            "sticker": [sticker(k) for k in range(4)],
+            "blink": [frame(text, white), frame(dot, white), frame(text, white), frame(dot, white)],
+            "blank first": [frame(lambda d: None), sticker(1), sticker(3)],
+            "opaque first": [frame(lambda d: d.rectangle((0, 0, 39, 29), fill=1)), sticker(1), sticker(2)],
+        }
+
+        def read(path):
+            with Image.open(path) as im:
+                out = []
+                for i in range(im.n_frames):
+                    im.seek(i)
+                    out.append((im.convert("RGBA").tobytes(), im.info.get("duration")))
+                return out
+
+        writers = [None] + ([False] if self.mr._gif_writer_sees_alpha() else [])
+        for sees_alpha in writers:  # this host's writer; on Pillow 12 also the colour-only branch
+            for name, frames in cases.items():
+                if name == "opaque first" and self.mr._gif_writer_sees_alpha() and sees_alpha is None:
+                    continue  # Pillow 12.3's own writer also makes the later see-through areas opaque
+                tag = f"{name} (colour-only writer forced)" if sees_alpha is False else name
+                src = self.path("gif", name.replace(" ", "_") + ".gif")
+                frames[0].save(src, save_all=True, append_images=frames[1:], duration=200, loop=0,
+                               transparency=0, disposal=2, optimize=False, comment=SECRET_B)
+                before = read(src)
+                self.assertEqual(len(before), len(frames), name)  # the source itself is right
+                for dst in (self.path("out", os.path.basename(src)), src):  # a copy, then in place
+                    with contextlib.nullcontext() if sees_alpha is None else \
+                            mock.patch.object(self.mr, "_gif_writer_sees_alpha", return_value=sees_alpha):
+                        self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    after = read(dst)
+                    self.assertEqual([d for _, d in after], [d for _, d in before], f"{tag}: frames merged")
+                    for i, ((a, _), (b, _)) in enumerate(zip(before, after)):
+                        fa, fb = Image.frombytes("RGBA", (40, 30), a), Image.frombytes("RGBA", (40, 30), b)
+                        self.assertTrue(fa.getchannel("A").tobytes() == fb.getchannel("A").tobytes(),
+                                        f"{tag} frame {i}: pixels lost or gained")
+                        seen = Image.new("RGBA", fa.size)
+                        seen.paste(fa, (0, 0), fa.getchannel("A"))
+                        shown = Image.new("RGBA", fb.size)
+                        shown.paste(fb, (0, 0), fb.getchannel("A"))
+                        self.assertTrue(seen.tobytes() == shown.tobytes(), f"{tag} frame {i}: colours changed")
+
     def test_apng_text_removed_frames_kept(self):
         src = self.path("in", "anim.png")
         frames = [gradient("RGBA"), gradient("RGBA").transpose(Image.FLIP_LEFT_RIGHT)]
