@@ -4659,6 +4659,45 @@ class UploadsAndButtons(Base):
             self.assertIn("Error while cleaning <code>a&amp;b.png</code>", status, mode)
             self.assertTrue(raw(src) == before, mode)
 
+    def test_messages_show_file_names_escaped(self):
+        # The messages are HTML: a file or folder name is shown escaped in every list and line
+        # that names one (on Linux and macOS a name can also hold < and >, here only &).
+        def check(message, where):
+            self.assertIn("a&amp;b", message, where)
+            self.assertNotIn("a&b", message, where)
+
+        bad = self.path("broken", "a&b.png")
+        with open(bad, "wb") as fh:
+            fh.write(b"not an image")
+        check(self.mr.clean_single(bad)[0], "Single Image error")
+        check(self.mr.clean_directory(os.path.dirname(bad), False), "Batch from Directory errors")
+        check(self.mr.clean_directory(self.path("gone", "a&b"), False), "Input directory not found")
+        check(self.mr.pnginfo_clean(gradient(), "a&b.png")[1], "PNG Info")
+        src = self.path("dirty", "a&b.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        with mock.patch.object(self.mr, "_residual_metadata", return_value=["tEXt:parameters"]):
+            check(self.mr.clean_directory(os.path.dirname(src), False), "metadata still detected")
+        # A clean copy in copy mode, selected in the Image Browser.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        copy = self.path("copies", "a&b_clean.png")
+        gradient().save(copy)
+        check(self.mr.ib_delete_metadata(copy)[1], "already a clean copy")
+        # Overwrite mode: a .txt with the prompt next to the image, and another name of the image.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        with open(self.path("dirty", "a&b.txt"), "w", encoding="utf8") as fh:
+            fh.write(f"{SECRET}\nSteps: 20, Sampler: Euler a, Seed: 1\n")
+        check(self.mr.clean_directory(os.path.dirname(src), False), "txt with the prompt")
+        original = self.path("library", "a&b.png")
+        gradient().save(original, pnginfo=png_info(parameters=SECRET))
+        link = self.path("favorites", "a&b.png")
+        try:
+            os.link(original, link)
+        except (AttributeError, NotImplementedError, OSError):
+            return  # no hard links on this system
+        report = self.mr.clean_directory(os.path.dirname(link), False)
+        self.assertIn("hard link", report)
+        check(report, "hard links")
+
     def test_image_browser_button_makes_no_copy_of_a_clean_copy(self):
         # Copy mode: the Image Browser lists the clean copy next to its original, and the button
         # on it wrote a copy of the copy, a_clean_clean.png (and a_clean_clean_clean.png from that
@@ -5575,6 +5614,18 @@ class Settings(Base):
         self.assertTrue(self.opts.mr_preserve_structure)
         self.assertEqual(self.opts.mr_copy_suffix, "_clean")
         self.assertTrue(self.opts.mr_remove_sidecar_txt)
+
+    def test_auto_clean_checkbox_is_off_by_default(self):
+        # Owner decision: auto-clean is OFF by default (README, module docstring). Turned on by
+        # mistake, every user's generated images would lose their prompt without being asked.
+        for is_img2img in (False, True):
+            with self.subTest(img2img=is_img2img):
+                start = len(forge_stubs.COMPONENTS)
+                ret = self.mr.MetadataRemovalScript().ui(is_img2img)
+                box = next(c for c in forge_stubs.COMPONENTS[start:]
+                           if c.label == "Strip metadata from saved images")
+                self.assertEqual(ret, [box])  # the checkbox that process() receives
+                self.assertIs(box.value, False)
 
     def test_mode_strings_stay_stable(self):
         # These strings are stored in the users' config.json: changing them breaks saved settings.
