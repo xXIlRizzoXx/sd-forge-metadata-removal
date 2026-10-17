@@ -3783,6 +3783,39 @@ class BatchFromDirectory(Base):
             self.opts.mr_folder_name = name
             self.assertEqual(os.path.basename(self.mr._extension_dir()), name)
 
+    def test_folder_name_too_long_or_taken_by_a_file_falls_back_to_the_default(self):
+        # A name longer than a folder name can be (e.g. a prompt pasted into the box by mistake),
+        # or the name of a file already in the images root ("params.txt"), made every Batch from
+        # Directory file and Image Browser click fail, and sent every upload to a temporary folder.
+        temp = self.system_temp()
+        with open(os.path.join(self.root, "params.txt"), "w", encoding="utf8") as fh:
+            fh.write("Steps: 20")
+        for name in ("x" * 256, "a prompt, " * 30, "😀" * 128, "params.txt"):
+            with self.subTest(name=name[:12]):
+                self.opts.mr_folder_name = name
+                self.assertEqual(os.path.basename(self.mr._extension_dir()), "Metadata Removal")
+        for name in ("x" * 255, "😀" * 63, "params"):  # a name that fits stays as it is
+            self.opts.mr_folder_name = name
+            self.assertEqual(os.path.basename(self.mr._extension_dir()), name)
+        out = os.path.join(self.root, "Metadata Removal")
+        for name in ("x" * 300, "params.txt"):
+            with self.subTest(name=name[:12]):
+                self.opts.mr_folder_name = name
+                upload = self.path("upload", "photo.png")
+                gradient().save(upload, pnginfo=png_info(parameters=SECRET))
+                _, _, download = self.mr.clean_single(upload)
+                self.assertEqual(download.get("value"), os.path.join(out, "photo.png"))
+                folder = self.make_folder()
+                self.assertIn("cleaned: 3 — errors: 0", self.mr.clean_directory(folder, True))
+                _, status = self.mr.ib_delete_metadata(os.path.join(folder, "a.png"))
+                self.assertIn("Done.", status)
+                self.assertNoSecret(os.path.join(out, "a.png"))
+                self.assertEqual(os.listdir(temp), [])
+                shutil.rmtree(out)
+                shutil.rmtree(os.path.dirname(upload))
+                shutil.rmtree(folder)
+        self.assertEqual(sorted(os.listdir(self.root)), ["params.txt"])
+
     # The dedicated folder lies inside the images root: scanning the root must skip it.
     def rerun_through(self, typed):
         """Two recursive runs on the images root typed as `typed`: the second report."""
@@ -4466,6 +4499,21 @@ class UploadsAndButtons(Base):
         dst = download.get("value")
         self.assertEqual(os.path.basename(dst), "00061-332599617.png")
         self.assertNoSecret(dst)
+
+    def test_pnginfo_button_keeps_a_cut_name_after_its_last_dot(self):
+        # Forge Neo cuts a long upload name to 200 bytes from its end, extension included: for a
+        # prompt with a weight ("1.2 red flowers") everything after that dot was taken for an
+        # extension and lost, so most of the name went and many uploads shared one short name.
+        cut = "00012-3456789-一个女孩1.2 红色的花朵在阳光下" + "红色" * 40
+        named = {"a 1.2 b": "a 1.2 b.png", "a 1.2": "a 1.2.png", cut: cut + ".png",
+                 "photo.jpg": "photo.png", "photo.JPEG": "photo.png", "photo.avif": "photo.png",
+                 "photo.heic": "photo.png", "photo.jxl": "photo.png", "icon.ico": "icon.png",
+                 "shot.pn": "shot.png", "anim.gi": "anim.png", ".png": "cleaned.png"}
+        for typed, expected in named.items():
+            with self.subTest(name=typed[:20]):
+                download, _ = self.mr.pnginfo_clean(gradient(), typed)
+                self.assertEqual(os.path.basename(download.get("value")), expected)
+                os.remove(download.get("value"))
 
     def test_pnginfo_button_saves_a_still_png_as_documented(self):
         # The docs said it worked "like Single Image", keeping every frame of an animation: the

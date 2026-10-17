@@ -119,6 +119,8 @@ letters, digits, ".", "_", "-" and spaces in it (the copy of "photo (2).png" is
 gives "cleaned.png", "cleaned.jpg", ...). An upload whose name the web UI cut to 200 bytes
 (a long one loses its .png or .jpg) is cleaned by the format read from the file (only the
 formats cleaned here are tried: a file in another one is refused without being decoded).
+The PNG Info button replaces only an image extension with ".png": such a cut name is kept
+whole, also after a dot inside it (e.g. the "1.2" of a prompt weight).
 
 What is removed (everything the "PNG Info" tab could read, except a prompt hidden in
 the pixels, see below):
@@ -1569,7 +1571,9 @@ def _extension_dir():
     letters (e.g. «C:») and «..» are neutralized, so a wrong value in Settings
     cannot write outside the images root. On Windows a name it cannot create (a
     character such as «:» or «?», a device name such as «NUL») falls back to the
-    default too, and trailing dots and spaces are dropped as Windows does.
+    default too, and trailing dots and spaces are dropped as Windows does. On every
+    system so does a name longer than 255 characters or the name of a file already
+    in the images root.
     """
     raw = getattr(shared.opts, "mr_folder_name", TAB_TITLE)
     if not isinstance(raw, str):
@@ -1583,6 +1587,13 @@ def _extension_dir():
                 or name.split(".")[0].strip().upper() in _WIN_DEVICE_NAMES):
             name = ""
     if not name or name in (".", "..") or os.path.splitdrive(name)[0]:
+        name = TAB_TITLE
+    # Longer than a folder name can be (255 UTF-16 units on Windows, 255 bytes elsewhere), e.g. a
+    # prompt pasted into the box by mistake, or the name of a FILE already in the images root
+    # («params.txt»): no folder can be created under it either.
+    units = (len(name.encode("utf-16-le", "surrogatepass")) // 2 if os.name == "nt"
+             else len(name.encode("utf-8", "surrogateescape")))
+    if units > 255 or os.path.isfile(os.path.join(_images_root(), name)):
         name = TAB_TITLE
     # A single segment: always a folder right inside the images root. A link the user put there
     # under that name (e.g. the folder moved to another disk) is followed, whatever the name.
@@ -2752,7 +2763,13 @@ def pnginfo_clean(pil_image, fname=""):
         cand = os.path.basename((fname or "").strip())
         if not cand:
             cand = os.path.basename(getattr(pil_image, "filename", "") or "").strip()
-        name = os.path.splitext(cand)[0]
+        name, ext = os.path.splitext(cand)
+        # Only an image extension (or the start of one, cut with the name to 200 bytes) is dropped:
+        # a cut name ends anywhere, e.g. after the dot of a prompt weight («girl 1.2 red flowers»).
+        ext = ext.lower()
+        known = SUPPORTED_EXTS | {".avif", ".heic", ".heif", ".jxl"}
+        if ext and not (ext in Image.registered_extensions() or any(e.startswith(ext) for e in known)):
+            name = cand
         if name.startswith(".") and not os.path.splitext(cand)[1]:
             name = ""  # nothing is left before the extension
         name = name or "cleaned"

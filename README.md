@@ -175,7 +175,9 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > Only the *«save a clean copy in the same folder»* mode uses the textual suffix (default `_clean`).
 > The **PNG Info** button also saves with the name the web UI gave the upload, always with
 > the `.png` extension (e.g. `photo.jpg` → `photo.png`; `cleaned.png` if the web UI does not
-> provide the name, as for an upload on AUTOMATIC1111).
+> provide the name, as for an upload on AUTOMATIC1111). Only an image extension is replaced:
+> a long name the web UI cut short (see the note below) keeps everything up to the cut, also
+> after a dot inside it (e.g. the `1.2` of a prompt weight).
 
 > Note: automatic cleaning after generation (point 1) always cleans the freshly created
 > file **in place**, regardless of this setting.
@@ -325,6 +327,8 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
   in `config.json` edited by hand, or set through the API) counts as the default. On
   Windows, a name Windows cannot create (with a character such as `:` or `?`, or a device
   name such as `NUL`) falls back to the default, and trailing dots and spaces are dropped.
+  On every system, so does a name longer than 255 characters (e.g. a prompt pasted into the
+  box by mistake) or the name of a file already in the images root (e.g. `params.txt`).
 - **Recreate the source subfolder structure** (default **on**): in dedicated-folder mode,
   *Batch from Directory* recreates inside «Metadata Removal» the same folder structure as
   the source (e.g. `2026-05-28/keep/photo.png`). If off, all cleaned images go "flat" into

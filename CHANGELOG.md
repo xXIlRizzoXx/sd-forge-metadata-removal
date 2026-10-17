@@ -269,7 +269,9 @@ versioning follows [SemVer](https://semver.org/).
 - A **copy suffix** with a path separator or another character file names cannot hold (e.g.
   `\..\x`, `/x`, `:x`) now falls back to `_clean`: the copies were written into another
   folder, even outside the images root, all onto the same file.
-- A **dedicated folder name** Windows cannot create (e.g. `AI:clean`, `clean?`, `NUL`) now
+- A **dedicated folder name** Windows cannot create (e.g. `AI:clean`, `clean?`, `NUL`), or that
+  no system can create (longer than 255 characters, e.g. a prompt pasted into the box by
+  mistake, or the name of a file already in the images root, e.g. `params.txt`), now
   falls back to `Metadata Removal`, and a space left before a trailing `/` is dropped: every
   *Batch from Directory* file and Image Browser click failed, and each upload went to a new
   temporary folder outside the images root. When the dedicated folder really cannot be
@@ -324,6 +326,11 @@ versioning follows [SemVer](https://semver.org/).
   which arrives as `.png`) as `cleaned.png` (`cleaned.jpg`, …): *Single Image* refused it as
   "Unsupported image format.", *Batch Process* left it out, and the PNG Info button saved it
   as `.png.png`, a hidden file on Linux and macOS.
+- The **PNG Info** button on Forge Neo keeps the whole name of an upload the web UI cut to 200
+  bytes: everything after its last dot was taken for an extension and dropped, so with a
+  prompt weight in the name (`00012-1234-girl 1.2 red flowers …`) the copy was named
+  `00012-1234-girl 1.png`, and many different uploads ended up under one short name with
+  `_1`, `_2`. Only an image extension (`.jpg`, `.webp`, `.avif`, …) is replaced by `.png` now.
 - **Single Image** no longer shows a broken preview of a cleaned **TIFF** (web browsers other
   than Safari cannot show one): the preview is left out and the message says why; the
   download is unchanged.
