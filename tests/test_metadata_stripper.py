@@ -717,7 +717,7 @@ class CoreCleaning(Base):
         # only: an opaque pixel of the colour see-through ones have counted as unchanged. A
         # sticker lost the black outline at the edges of its frames from the second frame on,
         # blinking text of the see-through colour became one still frame, and the see-through
-        # areas of the frames after an opaque first frame became opaque, all reported as cleaned
+        # areas of the frames after an opaque first frame read as opaque, all reported as cleaned
         # (for good in overwrite mode). Pillow 12.3 (Forge Neo) writes the first two right.
         from PIL import ImageDraw
 
@@ -773,15 +773,17 @@ class CoreCleaning(Base):
         writers = [None] + ([False] if self.mr._gif_writer_sees_alpha() else [])
         for sees_alpha in writers:  # this host's writer; on Pillow 12 also the colour-only branch
             for name, frames in cases.items():
-                if name == "opaque first" and self.mr._gif_writer_sees_alpha() and sees_alpha is None:
-                    continue  # Pillow 12.3's own writer also makes the later see-through areas opaque
                 tag = f"{name} (colour-only writer forced)" if sees_alpha is False else name
                 src = self.path("gif", name.replace(" ", "_") + ".gif")
                 frames[0].save(src, save_all=True, append_images=frames[1:], duration=200, loop=0,
                                transparency=0, disposal=2, optimize=False, comment=SECRET_B)
                 before = read(src)
                 self.assertEqual(len(before), len(frames), name)  # the source itself is right
-                for dst in (self.path("out", os.path.basename(src)), src):  # a copy, then in place
+                # A copy, in place, then the clean file cleaned again: Pillow 12.3's own writer
+                # gave an opaque first frame no see-through entry, so Pillow (and any viewer that
+                # clears to the background colour) read the later see-through areas as opaque,
+                # and a second cleaning (e.g. overwrite mode again) made them opaque for good.
+                for dst in (self.path("out", os.path.basename(src)), src, src):
                     with contextlib.nullcontext() if sees_alpha is None else \
                             mock.patch.object(self.mr, "_gif_writer_sees_alpha", return_value=sees_alpha):
                         self.mr.strip_file(src, dst)

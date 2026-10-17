@@ -118,10 +118,13 @@ versioning follows [SemVer](https://semver.org/).
 - **Animated GIF** files with transparency keep every opaque pixel and every frame on
   AUTOMATIC1111: the image library there (Pillow 9.5) took an opaque pixel of the colour the
   see-through ones have for an unchanged one, so a sticker on a see-through background lost
-  the black outline at the edges of its frames from the second frame on, blinking text of
-  that colour became one still frame, and in some files the see-through areas of the frames
-  after an opaque first frame became opaque, under a report saying the file was cleaned (in
-  overwrite mode for good).
+  the black outline at the edges of its frames from the second frame on and blinking text of
+  that colour became one still frame, under a report saying the file was cleaned (in
+  overwrite mode for good). On both web UIs, an animated GIF whose first frame is fully
+  opaque and whose later frames have see-through areas was written so that viewers which
+  clear a frame to the background colour (e.g. tools built on Pillow, not web browsers)
+  showed those areas as opaque, and cleaning the clean file again (e.g. in overwrite mode)
+  made them opaque for good: they now stay see-through in every viewer.
 - **APNG** files whose still image is meant only for viewers without animation support
   keep it out of the animation (it became a visible first frame on every loop).
 - **APNG** frames look as they do in a browser (on AUTOMATIC1111 an APNG whose transparency

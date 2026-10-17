@@ -186,7 +186,8 @@ its depth):
     displays as it is stored).
   - Every frame of an animation (with its timings and loop; APNG frames as a browser draws
     them, on a canvas that starts clear; in a GIF with transparency, also on AUTOMATIC1111,
-    opaque pixels of the colour its see-through ones have, e.g. a black outline) and every
+    opaque pixels of the colour its see-through ones have, e.g. a black outline, and the
+    see-through areas of the frames after a fully opaque first frame) and every
     page of a multi-page TIFF, each page
     upright (the PNG Info button: an 8-bit PNG of the first frame, on AUTOMATIC1111 without
     transparency, see 4). An animated PNG or WebP that
@@ -1163,10 +1164,14 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             anim_kwargs = dict(save_kwargs)
             anim_kwargs.update(save_all=True, append_images=frames[1:], duration=durations)
             first_frame = frames[0]
-            if out_format == "GIF" and not gif_opaque and len(frames) > 1 and not _gif_writer_sees_alpha():
+            if out_format == "GIF" and not gif_opaque and len(frames) > 1 and (
+                    not _gif_writer_sees_alpha() or frames[0].getchannel("A").getextrema()[0] == 255):
                 # Pillow 9.5 (e.g. on AUTOMATIC1111) would drop opaque pixels of the colour it
                 # gives see-through ones (a black outline) and merge a frame that changes only in
-                # transparency (blinking black text) into the one before.
+                # transparency (blinking black text) into the one before. Pillow 12 would give an
+                # opaque first frame no see-through entry: a viewer that clears a frame to the
+                # background colour (Pillow itself, so also a second cleaning) shows the
+                # see-through areas of the later frames as opaque.
                 try:
                     keyed, shrink = _gif_keyed_frames(frames)
                 except Exception:  # e.g. a Pillow older than 9.1 (no RGBA palettes): written as before

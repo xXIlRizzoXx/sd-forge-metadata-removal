@@ -286,9 +286,10 @@ image loses its bit depth (see point 4). Everything below holds for the other to
 - **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop (a GIF
   that plays once still plays once, a GIF with transparency keeps its see-through and its
   opaque pixels apart also on AUTOMATIC1111, e.g. a black outline on a see-through
-  background or blinking text, an APNG's still image for viewers without animation
-  support stays out of the animation, and APNG frames, also those drawn over the frame
-  before or that clear their area when they end, look as they do in a browser; on
+  background, blinking text or see-through frames after a fully opaque first frame, an
+  APNG's still image for viewers without animation support stays out of the animation, and
+  APNG frames, also those drawn over the frame before or that clear their area when they
+  end, look as they do in a browser; on
   AUTOMATIC1111 an animation whose transparency changes where its colours do not, e.g. a
   fade, is listed as an error and left as it is, because the image library there would lose
   that change when writing it as an APNG);
