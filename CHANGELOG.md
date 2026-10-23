@@ -361,7 +361,10 @@ versioning follows [SemVer](https://semver.org/).
   and if another image was uploaded meanwhile, the result of that clean does not appear when
   it ends: a message asks to click *Clean metadata* again. They stayed below the new upload
   until the next click, so a new image that was not cleaned yet looked cleaned and saved,
-  and the download offered the file of the previous one.
+  and the download offered the file of the previous one. Known limitation: after the progress
+  bar ends, the web UI still needs a moment to prepare the download, with an empty message
+  box (a few seconds for a few hundred images); an upload made in that moment can still get
+  the summary and the download of the previous clean below it.
 - **Batch Process** and **Batch from Directory** no longer say "Saved to … — also
   downloadable below" (or "Saved in …", "Saved as clean copies …", "Saved overwriting the
   originals") when no image was cleaned, e.g. when every image is damaged: the summary says
