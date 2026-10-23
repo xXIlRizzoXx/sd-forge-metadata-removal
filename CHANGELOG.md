@@ -22,7 +22,10 @@ versioning follows [SemVer](https://semver.org/).
   automatically, the default).
 - **Automatic cleaning**: the **JPG copy of large images** (*Save copies of large images
   as JPG*, on by default) no longer keeps the prompt in its EXIF: the web UI is now told
-  to write no infotext at all when the checkbox is on.
+  to write no infotext at all when the checkbox is on. The JPG copy of a large img2img input
+  image saved by *Save a copy of the init image before img2img* no longer keeps that image's
+  own comment either (a JPEG or GIF comment, which may hold a prompt and which PNG Info reads
+  as one).
 - **Automatic cleaning** of **AVIF/JXL** outputs: they are saved without the prompt; a
   file in a format the extension cannot rewrite that may still hold metadata is now
   reported instead of skipped silently.
@@ -235,7 +238,11 @@ versioning follows [SemVer](https://semver.org/).
   refused like `F:\`. It named the web UI's current folder on that drive, so typed with the
   web UI's own drive it scanned (and in overwrite mode rewrote) the whole install folder and
   its linked output folders. A drive letter without a backslash (`F:photos`) is now read from
-  the drive root.
+  the drive root. The root of a network share typed with the Windows long-path prefix (e.g.
+  `\\?\UNC\server\share\`) is refused too: on AUTOMATIC1111 (Python 3.10) the whole share was
+  scanned. A folder whose real path cannot be resolved (e.g. typed as
+  `\\?\GLOBALROOT\Device\...` on Forge Neo) gives "Cannot read the directory" instead of a
+  generic error.
 - **Batch from Directory** names with its subfolder each image that could not be cleaned or
   that still holds metadata, and each file of its other warnings (the `.txt` files with the
   prompt, the images in a format it cannot clean, the copies that still hold metadata), and
@@ -244,8 +251,12 @@ versioning follows [SemVer](https://semver.org/).
   that keep their prompt could not be found. *Batch Process* failures are logged too.
 - **Batch from Directory** clicked again while a folder is still being cleaned (e.g. another
   folder typed meanwhile) now says that this click did not start a new cleaning, naming the
-  folder still being cleaned, and the summary names the folder it cleaned. Such a click, on
-  Forge Neo and on AUTOMATIC1111 alike, showed "Cleaning metadata… please wait." again but
+  folder still being cleaned, also as a pop-up (the box below the button stays faded under the
+  progress bar of that run until its summary appears; AUTOMATIC1111 shows pop-ups only with
+  its Gradio queue, not when launched with `--no-gradio-queue`), and every final message of a
+  run (also "No supported images found in this directory.", "No images to clean here: …", a
+  refused drive root, a folder that cannot be read) names the folder it is about. Such a
+  click, on Forge Neo and on AUTOMATIC1111 alike, showed "Cleaning metadata… please wait." again but
   cleaned nothing, and the summary of the first folder ("Done. Images found: … — cleaned: …",
   with no folder named) then read as the summary of the second one, whose images all kept the
   prompt. One folder is now cleaned at a time (also from another browser tab, or when several
@@ -317,9 +328,14 @@ versioning follows [SemVer](https://semver.org/).
   when another image is selected: "Metadata removed (original overwritten)." and "Error while
   cleaning (see console)." named none and stayed under every image selected afterwards, so
   they read as the result of an image that had not been cleaned. A result that arrives after
-  another image was selected no longer replaces that image's *Generation Info*. The **PNG
-  Info** button's message and download go when another image is loaded, also while the
-  previous one is still being cleaned.
+  another image was selected no longer replaces that image's *Generation Info*. One image is
+  cleaned at a time: a click while another image is still being cleaned (e.g. a large PNG)
+  now says that the selected image was NOT cleaned, naming the one still being cleaned, also
+  as a pop-up (AUTOMATIC1111 shows pop-ups only with its Gradio queue, not when launched with
+  `--no-gradio-queue`). Such a click showed "Cleaning metadata…" but cleaned nothing, and the
+  earlier image's "Done." then stood under the one selected meanwhile, which kept its prompt.
+  The **PNG Info** button's message and download go when another image is loaded, also while
+  the previous one is still being cleaned.
 - **AUTOMATIC1111** (Gradio 3): the **Metadata Removal** tab was missing (an error at startup)
   and the PNG Info **Remove metadata** button did nothing; both work now, also when
   AUTOMATIC1111 is launched with `--no-gradio-queue` (the tab then has no progress bar).

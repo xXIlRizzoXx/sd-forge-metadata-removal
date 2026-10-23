@@ -76,12 +76,16 @@ The extension works in **four places**:
      cannot clean (AVIF, JXL, HEIF), videos (only automatic cleaning cleans them) and
      folders it cannot read are listed in the summary;
      every file the summary names (e.g. an image that could not be cleaned or that still holds
-     metadata) is named with its subfolder, and the console lists all of them. The summary
-     names the folder it cleaned. One folder is cleaned at a time: a click while a folder is
-     still being cleaned starts nothing and says so (click again when its summary appears).
+     metadata) is named with its subfolder, and the console lists all of them. The summary,
+     and every other final message of a run (e.g. "No supported images found"), names the
+     folder it is about. One folder is cleaned at a time: a click while a folder is still being
+     cleaned starts nothing and says so, also as a pop-up (click again when its summary
+     appears).
      It is not available when the web UI is launched with `--hide-ui-dir-config`.
 
-   On AUTOMATIC1111 launched with `--no-gradio-queue` the tab works without its progress bar.
+   On AUTOMATIC1111 launched with `--no-gradio-queue` the tab works without its progress bar,
+   and the pop-ups (of the tab and of the Image Browser button) are not shown: the message
+   below the button says the same.
 
 3. **"Delete metadata" button in the Image Browser**
    Next to the *Delete* button of the
@@ -90,7 +94,9 @@ The extension works in **four places**:
    *Generation Info* box is emptied only when the selected file itself was overwritten clean.
    The message below the button names the image it refers to and goes when you select
    another one; an image in a format it cannot clean (e.g. AVIF) is left as it is, and the
-   message says so.
+   message says so. One image is cleaned at a time: a click while another image is still
+   being cleaned (e.g. a large PNG) starts nothing and says that the selected image was NOT
+   cleaned, also as a pop-up (click again when the message of the other image appears).
 
 4. **"Remove metadata" button in the PNG Info tab**
    Below the *Source* image: cleans the uploaded image and offers it as a **clean
@@ -418,7 +424,8 @@ publication) and includes several protections:
 - **Paths**: the dedicated folder name is reduced to a simple name, so a wrong value in
   Settings cannot write outside the images root, and a copy suffix that is not a plain name
   part is not used, so a copy is never written into another folder; with *Include
-  subfolders* on, cleaning from a drive root (e.g. `C:\`, also typed as just `C:`) is refused
+  subfolders* on, cleaning from a drive root (e.g. `C:\`, also typed as just `C:`, or the
+  root of a network share, also typed as `\\?\UNC\server\share\`) is refused
   **in all modes**, also through a link, and a link to a whole drive inside the folder, or
   to a folder above the scanned one, is not followed. When the web UI is launched with
   `--hide-ui-dir-config`, *Batch from Directory* is disabled, like the web UI's own

@@ -2627,6 +2627,25 @@ class AutoClean(Base):
             self.assertNoSecret(path)
             self.assertFalse(os.path.exists(self.out("init-images", f"hash{n}.txt")), n)
 
+    def test_jpg_copy_of_a_large_input_image_drops_its_comment(self):
+        # save_init_img with export_for_4chan: Pillow's JPEG writer copies the input image's own
+        # comment (a JPEG COM marker, a GIF comment) into the JPG copy, which image_saved never sees.
+        self.opts.export_for_4chan, self.opts.target_side_length = True, 16
+        for n, enabled in enumerate((True, False)):
+            self.start_job(ts=self.TS[:-1] + str(n))
+            self.make_p(enabled)
+            image = gradient()
+            image.info["comment"] = (SECRET + "\nSteps: 20").encode()
+            path = self.out("init-images", f"big{n}.png")
+            ForgeSave(self.mr)(image, path, None, info=None, existing=image.info)
+            copy = self.out("init-images", f"big{n}.jpg")
+            if enabled:
+                self.assertNoSecret(path)
+                self.assertNoSecret(copy)
+            else:
+                self.assertIn(SECRET_B, raw(copy))
+            self.end_job()
+
     # ---- images handed back in memory (gallery previews of unsaved images, API base64)
     def returned_images(self):
         images = [gradient(), gradient(), gradient()]
@@ -3917,6 +3936,32 @@ class BatchFromDirectory(Base):
                         self.assertIn("Refusing", self.mr.clean_directory(typed, True))
         self.assertEqual(raw(card), before)
         self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal")))
+
+    @unittest.skipUnless(os.name == "nt", "UNC paths exist on Windows only")
+    def test_network_share_root_with_the_long_path_prefix_is_refused(self):
+        # Python 3.10 (AUTOMATIC1111) keeps "\\?\UNC" as the drive of "\\?\UNC\server\share\", so
+        # neither its abspath nor its realpath looked like a root, and the whole share was scanned.
+        share = "\\\\?\\UNC\\localhost\\" + os.path.splitdrive(os.path.abspath(self.tmp))[0][:1] + "$"
+        if not os.path.isdir(share + "\\"):
+            self.skipTest("the drive's administrative share is not reachable here")
+        scan = mock.patch.object(self.mr, "_collect_folder_files", side_effect=AssertionError("share scanned"))
+        with scan:
+            for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER):
+                self.opts.mr_output_mode = mode
+                for typed in (share + "\\", share):
+                    with self.subTest(mode=mode, typed=typed):
+                        self.assertIn("Refusing", self.mr.clean_directory(typed, True))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal")))
+
+    def test_folder_whose_real_path_cannot_be_resolved_gives_a_message(self):
+        # e.g. "\\?\GLOBALROOT\Device\HarddiskVolume3\" on Python 3.13: os.path.realpath raises
+        # OSError(9), which reached Gradio as a generic error instead of a message.
+        folder = self.path("photos", "a.png")
+        gradient().save(folder, pnginfo=png_info(parameters=SECRET))
+        with mock.patch.object(self.mr.os.path, "realpath", side_effect=OSError(9, "The handle is invalid")):
+            report = self.mr.clean_directory(os.path.dirname(folder), True)
+        self.assertIn("Cannot read the directory", report)
+        self.assertIn(SECRET_B, raw(folder))
 
     def test_folder_name_cannot_escape_images_root(self):
         self.opts.mr_folder_name = os.path.join("..", "..", "escaped")
@@ -5725,6 +5770,63 @@ class UploadsAndButtons(Base):
         self.assertEqual(chain[2]["fn"](src, result), "")
         self.assertEqual(chain[2]["fn"](src, None), {"__type__": "update"})
 
+    def test_image_browser_click_while_another_image_is_being_cleaned(self):
+        # Image A being cleaned (a large PNG: seconds), image B selected and the button clicked
+        # again: both Gradio versions drop the cleaning step of that click without a word, its first
+        # step showed "Cleaning metadata…", and A's "Done." then stood under B, which kept the prompt.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        src_a, src_b = self.path("lib", "a&a.png"), self.path("lib", "b&b.png")
+        for src in (src_a, src_b):
+            gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        button, status_html, info, name = self.image_browser_tab()
+        chain = button.events[0].calls
+        self.assertEqual(chain[0]["inputs"], [name])
+        self.assertIn("Cleaning metadata", chain[0]["fn"](src_a))  # nothing running yet
+        self.assertEqual(forge_stubs.WARNINGS, [])
+        running, go_on, got = threading.Event(), threading.Event(), {}
+        real = self.mr.ib_delete_metadata
+
+        def paused(path):  # the clean of A stops until released
+            if path == src_a:
+                running.set()
+                self.assertTrue(go_on.wait(20))
+            return real(path)
+
+        with mock.patch.object(self.mr, "ib_delete_metadata", paused), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            run_a = threading.Thread(target=lambda: got.setdefault("a", chain[1]["fn"](src_a)))
+            run_a.start()
+            try:
+                self.assertTrue(running.wait(20))
+                first_b = chain[0]["fn"](src_b)  # click on B, first step
+                result_b, status_b = chain[1]["fn"](src_b)  # its cleaning (another tab / Image Browser tab)
+            finally:
+                go_on.set()
+                run_a.join(20)
+            self.assertFalse(run_a.is_alive())
+            for message in (first_b, status_b):
+                self.assertNotIn("Cleaning metadata", message)
+                self.assertNotIn("Done.", message)
+                self.assertIn("<code>b&amp;b.png</code> was NOT cleaned", message)
+                self.assertIn("<code>a&amp;a.png</code>", message)
+                self.assertIn("click again", message)
+            self.assertEqual(len(forge_stubs.WARNINGS), 1)  # a pop-up for the faded first step
+            self.assertIn("b&amp;b.png was NOT cleaned", forge_stubs.WARNINGS[0])
+            self.assertIn("a&amp;a.png", forge_stubs.WARNINGS[0])
+            self.assertEqual(chain[2]["fn"](src_b, result_b), {"__type__": "update"})
+            self.assertIn(SECRET_B, raw(src_b))  # B not cleaned, and not said to be
+            self.assertIn("Done.", got["a"][1])
+            self.assertNoSecret(src_a)
+            # once A is done, a click cleans B
+            self.assertIn("Cleaning metadata", chain[0]["fn"](src_b))
+            self.assertIn("Done.", chain[1]["fn"](src_b)[1])
+        self.assertNoSecret(src_b)
+        # a clean that fails unexpectedly does not leave the button refusing every later click
+        with mock.patch.object(self.mr, "ib_delete_metadata", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                chain[1]["fn"](src_b)
+        self.assertIn("Cleaning metadata", chain[0]["fn"](src_b))
+
     def test_pnginfo_message_and_download_go_when_another_image_is_loaded(self):
         # Also when the clean is still running: the change event hid the message and the download
         # at once, but a clean of a large image (seconds) ended later and put "Done. Saved ... as
@@ -6022,6 +6124,74 @@ class UploadsAndButtons(Base):
         self.assertIn("Cleaning metadata", chain[0]["fn"]())
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertIn("Done.", self.mr.clean_directory(dir_b, False))
+
+    def test_click_while_a_folder_is_being_cleaned_is_said_in_a_pop_up(self):
+        # The box of that click is still "pending" for the run going on (faded, under its progress
+        # bar) until that run's summary replaces it: the message there could not be read.
+        folder = os.path.dirname(self.path("photos", "A & 'x'", "x"))
+        for version in ("3.41.2", "4.40.0"):
+            with self.subTest(gradio=version):
+                self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
+                start = len(forge_stubs.COMPONENTS)
+                self.mr.on_ui_tabs()
+                tab = forge_stubs.COMPONENTS[start:]
+                chain = [c for c in tab if c.args == ("Clean metadata",)][2].events[0].calls
+                self.assertIn("Cleaning metadata", chain[0]["fn"]())
+                self.assertEqual(forge_stubs.WARNINGS, [])  # nothing running: no pop-up
+                self.assertTrue(self.mr._DIR_LOCK.acquire(blocking=False))
+                try:
+                    self.mr._DIR_RUNNING[0] = folder
+                    shown = chain[0]["fn"]()
+                finally:
+                    self.mr._DIR_RUNNING[0] = ""
+                    self.mr._DIR_LOCK.release()
+                self.assertIn("still being cleaned", shown)  # also in the box (no pop-up without a queue)
+                self.assertEqual(len(forge_stubs.WARNINGS), 1)
+                toast = forge_stubs.WARNINGS[0]
+                for part in ("still being cleaned", "did not start", "click again"):
+                    self.assertIn(part, toast)
+                # Gradio 4 shows a pop-up's text as HTML, Gradio 3 as plain text
+                self.assertIn(html.escape(folder) if version.startswith("4") else folder, toast)
+                self.assertNotIn("<", toast)
+
+    def test_every_final_message_of_batch_from_directory_names_its_folder(self):
+        # A long run with nothing to clean (thousands of copy-named files to check, a large scan
+        # with no supported image) ends after a click on another folder too: "No supported images
+        # found in this directory." with folder B in the box read as B's, whose images kept the prompt.
+        def named(report, folder):
+            self.assertIn(f"Folder: <code>{html.escape(os.path.abspath(folder))}</code>", report)
+
+        text_only = os.path.dirname(self.path("notes & 'x'", "readme.txt"))
+        with open(os.path.join(text_only, "readme.txt"), "w", encoding="utf8") as fh:
+            fh.write("not an image")
+        report = self.mr.clean_directory(text_only, True)
+        self.assertIn("No supported images found", report)
+        named(report, text_only)
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        copies = os.path.dirname(self.path("copies & co", "p_clean.png"))
+        gradient().save(os.path.join(copies, "p_clean.png"))
+        report = self.mr.clean_directory(copies, False)
+        self.assertIn("No images to clean here", report)
+        named(report, copies)
+        self.opts.mr_output_mode = self.mr.MODE_FOLDER
+        inside = os.path.join(self.mr._extension_dir(), "day & night")
+        os.makedirs(inside)
+        report = self.mr.clean_directory(inside, False)
+        self.assertIn("inside the dedicated folder", report)
+        named(report, inside)
+        with mock.patch.object(self.mr, "_collect_folder_files", side_effect=PermissionError(13, "denied")):
+            report = self.mr.clean_directory(copies, False)
+        self.assertIn("Cannot read the directory", report)
+        named(report, copies)
+        with mock.patch.object(self.mr.os.path, "realpath", side_effect=OSError(9, "The handle is invalid")):
+            report = self.mr.clean_directory(copies, True)
+        self.assertIn("Cannot read the directory", report)
+        named(report, copies)
+        root = os.path.abspath(os.sep)
+        with mock.patch.object(self.mr, "_collect_folder_files", side_effect=AssertionError("drive scanned")):
+            report = self.mr.clean_directory(root, True)
+        self.assertIn("Refusing", report)
+        named(report, root)
 
     def test_batch_process_with_nothing_cleaned_does_not_say_saved(self):
         # Only uploads that cannot be cleaned (a damaged PNG, a text file named .png): the summary
@@ -7252,7 +7422,8 @@ class PublicTexts(Base):
         # 65.5 s or more) is left as it is and listed as an error too: the list named only the
         # two 16-bit cases.
         listed = text[text.index("PNG, lossless WEBP and TIFF are rewritten losslessly"):text.index("JPEG keeps")]
-        for part in ("AUTOMATIC1111", "a fade", "65.5 seconds"):
+        # Only a fade of the transparency alone: an opaque fade is cleaned with all its frames.
+        for part in ("AUTOMATIC1111", "a fade", "65.5 seconds", "transparency", "where its colours do not"):
             self.assertIn(part, listed)
         # the error those files get (test_16bit_apng_is_left_as_it_is) uses the same words
         self.assertTrue(self.mr._APNG_DEEP_ERROR.startswith("16-bit animated PNG"))

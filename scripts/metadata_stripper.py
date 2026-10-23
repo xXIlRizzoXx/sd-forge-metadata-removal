@@ -62,17 +62,20 @@ What it adds:
          (AVIF, JXL, HEIF), videos (cleaned by auto-clean only) and folders it cannot read
          are listed in the summary; every file the summary names (e.g. an image that failed or still
          holds metadata) is named with its subfolder (all of them in the console). The
-         summary names the folder cleaned; one folder at a time (a click while a folder is
-         still being cleaned starts nothing and says so).
+         summary and every other final message name the folder; one folder at a time (a
+         click while a folder is still being cleaned starts nothing and says so, also as a
+         pop-up).
          Disabled when the web UI is launched with --hide-ui-dir-config.
      The tab works with Gradio 3 (AUTOMATIC1111) and Gradio 4 (Forge Neo); on AUTOMATIC1111
-     launched with --no-gradio-queue it has no progress bar.
+     launched with --no-gradio-queue it has no progress bar (and no pop-ups).
 
   3) A "Delete metadata" button inside the Image Browser extension
      (AlUlkesh/stable-diffusion-webui-images-browser), next to "Delete":
      it cleans the currently selected image (one in a format it cannot clean, e.g. AVIF,
      is left as it is and the message says so). The message names the image and goes
-     when another image is selected.
+     when another image is selected. One image at a time: a click while another image is
+     still being cleaned starts nothing and says the selected image was NOT cleaned (also
+     as a pop-up).
 
   4) A "Remove metadata" button in the PNG Info tab, below the source image: it saves
      an 8-bit PNG of the first frame of the uploaded image as the web UI decoded it (the
@@ -2158,6 +2161,11 @@ def _on_before_image_saved(params):
         _MR_UPSCALES[ts].add(info)
     params._mr_info = params.pnginfo or {}  # the original infotext
     params.pnginfo = {}
+    own = getattr(params.image, "info", None)
+    if isinstance(own, dict):
+        # Pillow's JPEG writer copies the image's own comment (e.g. of an img2img input image
+        # saved by "Save a copy of the init image") into the JPG copy of large images.
+        own.pop("comment", None)
     # A file already at the target must be replaced by this save, or it is left alone: with
     # the "number suffix" replace action the webui writes "<name>-N" (the first free N)
     # without updating params.filename (AUTOMATIC1111 not even image.already_saved_as).
@@ -2621,6 +2629,30 @@ def _dir_busy():
                 "cleaning: wait for the summary of that folder, then click again.", "warn")
 
 
+def _toast(text, *names):
+    """Show text, its {} filled in with names, also as a pop-up where the web UI shows one:
+    the box of a click made while an earlier one still runs stays faded (Gradio's loading state
+    of that run) until the earlier result replaces it. Gradio 4 shows the text of a pop-up as
+    HTML, Gradio 3 as plain text."""
+    try:
+        esc = html.escape if _GRADIO_MAJOR >= 4 else str
+        gr.Warning(text.format(*(esc(n) for n in names)))
+    except Exception:
+        pass
+
+
+def _dir_start():
+    """Batch from Directory, first step of a click: "please wait", or, while a folder is still
+    being cleaned, that this click starts nothing (also as a pop-up, see _toast)."""
+    if not _DIR_LOCK.locked():
+        return _msg("⏳ Cleaning metadata… please wait.", "info")
+    folder = _DIR_RUNNING[0]
+    _toast("Another folder is still being cleaned" + (": {}" if folder else "") + ". This click did not "
+           "start a new cleaning: wait for the summary of that folder, then click again.",
+           *([folder] if folder else []))
+    return _dir_busy()
+
+
 def clean_directory(input_dir, recursive, progress=gr.Progress()):
     """Batch from Directory: clean every image in a folder on disk.
 
@@ -2661,11 +2693,17 @@ def _clean_directory(input_dir, recursive, progress):
     # overwrite would rewrite every image on the system; dedicated-folder/copy would
     # scan the whole drive creating a flood of copies. Also when a link leads there.
     if bool(recursive):
-        norm = os.path.abspath(input_dir)
-        real = os.path.realpath(norm)
-        if os.path.dirname(norm) == norm or os.path.dirname(real) == real:  # a drive root (C:\, D:\, /)
+        try:
+            norm = os.path.abspath(input_dir)
+            # _canon also without the long-path prefix: Python 3.10 sees no root in \\?\UNC\server\share\
+            forms = (norm, os.path.realpath(norm), _canon(input_dir))
+        except (OSError, ValueError) as e:  # e.g. realpath of \\?\GLOBALROOT\... on Python 3.13
             return _msg(
-                "Refusing to scan a whole drive root with subfolders. Choose a more "
+                _folder_line(input_dir) + "Cannot read the directory (permissions or unavailable path):"
+                f"<br><code>{html.escape(str(e))}</code>", "err")
+        if any(os.path.dirname(f) == f for f in forms):  # a drive root (C:\, D:\, \\server\share, /)
+            return _msg(
+                _folder_line(input_dir) + "Refusing to scan a whole drive root with subfolders. Choose a more "
                 "specific folder, or turn off «Include subfolders».", "err")
 
     skip_suffix = suffix if mode == MODE_COPY else None
@@ -2679,11 +2717,11 @@ def _clean_directory(input_dir, recursive, progress):
         skip_c = _canon(skip_dir) if skip_dir else None
     except (OSError, ValueError, UnicodeError) as e:
         return _msg(
-            "Cannot read the directory (permissions or unavailable path):"
+            _folder_line(input_dir) + "Cannot read the directory (permissions or unavailable path):"
             f"<br><code>{html.escape(str(e))}</code>", "err")
     if skip_c and _in_folder(input_c, skip_c, _dir_id(skip_dir)):
         return _msg(
-            f"This folder is inside the dedicated folder <code>{html.escape(skip_dir)}</code>, where the "
+            _folder_line(input_dir) + f"This folder is inside the dedicated folder <code>{html.escape(skip_dir)}</code>, where the "
             "clean copies are saved: its images are not cleaned again (that would only add more copies). "
             "To clean the images of this folder in place, choose «Overwrite the original image» in "
             "Settings → Metadata Removal.", "warn")
@@ -2716,7 +2754,7 @@ def _clean_directory(input_dir, recursive, progress):
                     and _in_folder(skip_c, input_c, _dir_id(input_dir))):
                 head += (f" The dedicated folder <code>{html.escape(skip_dir)}</code> inside it is skipped: "
                          "it holds the clean copies.")
-        return _msg(head + _copies_block(dirty, suffix, input_dir, damaged)
+        return _msg(_folder_line(input_dir) + head + _copies_block(dirty, suffix, input_dir, damaged)
                     + _skipped_block(skipped, input_dir)
                     + _unreadable_block(unreadable, input_dir), "warn")
 
@@ -2997,6 +3035,12 @@ def _batch_report(ok, errors, residual, total, out_dir, skipped=()):
                 + _errors_block(errors), kind)
 
 
+def _folder_line(folder):
+    """Batch from Directory: the line that names the folder of a run, at the top of its final
+    message (a run can end after the folder box was changed and the button clicked again)."""
+    return f"Folder: <code>{html.escape(os.path.abspath(folder))}</code><br>"
+
+
 def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(), unreadable=(), top="",
                 sidecars=(), copies=0, dirty=(), linked=(), damaged=(), ext_dir=None, preserve=None):
     if mode == MODE_OVERWRITE:
@@ -3009,8 +3053,7 @@ def _dir_report(ok, errors, residual, mode, suffix, total, reused=0, skipped=(),
         where = f"in <code>{html.escape(ext_dir or _extension_dir())}</code>{struct}"
     else:
         where = f"as clean copies (suffix <code>{html.escape(suffix)}</code>) in the same folders"
-    # The folder is named: the summary of a run can appear after the folder box was changed.
-    folder = f"Folder: <code>{html.escape(os.path.abspath(top))}</code><br>" if top else ""
+    folder = _folder_line(top) if top else ""
     head = (
         f"<b>Done.</b><br>{folder}"
         f"Images found: {total} — cleaned: {ok} — errors: {len(errors)}.<br>"
@@ -3135,7 +3178,8 @@ def on_ui_tabs():
             "PNG, lossless WEBP and TIFF are rewritten losslessly (a 16-bit colour TIFF and a "
             "16-bit animated PNG are left as they are and listed as an error, and so is, on "
             "AUTOMATIC1111, an animated PNG that cannot be written back as an animation, e.g. a "
-            "fade or a frame shown for 65.5 seconds or more); JPEG keeps its "
+            "fade of its transparency (its see-through parts change where its colours do not) or a "
+            "frame shown for 65.5 seconds or more); JPEG keeps its "
             "original quality; lossy WEBP is re-encoded at high quality (95). The colour profile "
             "(ICC) is removed too, so a photo with a wide-gamut profile may look duller.</p>"
         )
@@ -3221,8 +3265,7 @@ def on_ui_tabs():
                     # somewhere to draw (on an empty HTML it isn't visible and it looks
                     # like "nothing happens").
                     # (A click while a folder is still being cleaned starts nothing: said here.)
-                    fn=lambda: (_dir_busy() if _DIR_LOCK.locked()
-                                else _msg("⏳ Cleaning metadata… please wait.", "info")),
+                    fn=_dir_start,
                     outputs=[dir_status],
                 ).then(
                     fn=_ui_fn(clean_directory),
@@ -3325,10 +3368,47 @@ def ib_delete_metadata(img_file_name):
         return gr.update(), _msg(f"Error while cleaning{what} (see console).", "err")
 
 
+# The Image Browser button cleans one image at a time. A click while an image is still being
+# cleaned starts nothing and says so: in the same browser tab both Gradio versions drop the
+# cleaning step of such a click without a word (its first step still runs), and the message of
+# the earlier image then stood under the one selected meanwhile, which kept its prompt.
+_IB_LOCK = threading.Lock()
+_IB_RUNNING = [""]  # the file name of the image being cleaned
+
+
+def _ib_busy(img_file_name, toast=False):
+    """Image Browser button: the message for a click while another image is still being cleaned
+    (also as a pop-up with toast, see _toast)."""
+    name = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
+    other = _IB_RUNNING[0]
+    if toast:
+        _toast(("{} was" if name else "This image was") + " NOT cleaned: another image"
+               + (" ({})" if other else "") + " is still being cleaned. Wait for its message, then "
+               "click again.", *[n for n in (name, other) if n])
+    what = f"<code>{html.escape(name)}</code> was" if name else "This image was"
+    which = f" (<code>{html.escape(other)}</code>)" if other else ""
+    return _msg(f"{what} NOT cleaned: another image{which} is still being cleaned.<br>Wait for its "
+                "message, then click again.", "warn")
+
+
+def _ib_start(img_file_name):
+    """Image Browser button, first step: "in progress", or that this click starts nothing."""
+    if not _IB_LOCK.locked():
+        return _msg("⏳ Cleaning metadata…", "info")
+    return _ib_busy(img_file_name, toast=True)
+
+
 def _ib_clean(img_file_name):
     """Image Browser button, cleaning step: the message, and the new «Generation Info» together
-    with the file it belongs to (kept for the last step)."""
-    box, msg = ib_delete_metadata(img_file_name)
+    with the file it belongs to (kept for the last step). One image at a time (see _IB_LOCK)."""
+    if not _IB_LOCK.acquire(blocking=False):
+        return None, _ib_busy(img_file_name)
+    try:
+        _IB_RUNNING[0] = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
+        box, msg = ib_delete_metadata(img_file_name)
+    finally:
+        _IB_RUNNING[0] = ""
+        _IB_LOCK.release()
     return [img_file_name, box], msg
 
 
@@ -3428,8 +3508,10 @@ def _on_after_component(component, **kwargs):
                 result = gr.State(None)  # [cleaned file, its new «Generation Info»] of the last click
                 entry["button"].click(
                     # Immediate "in progress" feedback: the box becomes visible and Gradio
-                    # draws the loading animation on it while it works.
-                    fn=lambda: _msg("⏳ Cleaning metadata…", "info"),
+                    # draws the loading animation on it while it works. (A click while an
+                    # image is still being cleaned starts nothing: said here.)
+                    fn=_ib_start,
+                    inputs=[component],
                     outputs=[entry["status"]],
                 ).then(
                     fn=_ib_clean,
