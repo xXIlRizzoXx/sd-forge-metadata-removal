@@ -3767,7 +3767,9 @@ class BatchFromDirectory(Base):
             self.assertIn("cleaned: 0 — errors: 1", self.mr.clean_directory(folder, False))
             self.assertIn("Error", self.mr.ib_delete_metadata(src)[1])
             self.assertIn("Error", self.mr.clean_single(src)[0])
-            self.assertIn("cleaned: 0 — errors: 1", self.mr.clean_batch([src])[0])
+            with contextlib.redirect_stdout(io.StringIO()) as console:  # its summary names only "a.png"
+                self.assertIn("cleaned: 0 — errors: 1", self.mr.clean_batch([src])[0])
+            self.assertIn("[Metadata Removal] Batch Process: ERROR on a.png", console.getvalue())
             self.opts.mr_output_mode = self.mr.MODE_COPY
             self.assertIn("cleaned: 0 — errors: 1", self.mr.clean_directory(folder, False))
             self.assertIn("Error", self.mr.ib_delete_metadata(src)[1])
@@ -7421,6 +7423,47 @@ class PublicTexts(Base):
             blocks = [" ".join(b.split()) for b in text_blocks(text) if "colour profile" in b]
             self.assertTrue(blocks, name)
             self.assertTrue(any("ICC" in b and "gAMA" in b and "Display P3" in b for b in blocks), name)
+
+    def test_docs_say_an_hdr_png_loses_its_hdr(self):
+        # The cICP, mDCV and cLLI chunks of an HDR PNG (e.g. a frame taken from an HDR video) are
+        # not written again either, so it shows as an ordinary SDR image: the docs named only the
+        # ICC profile and the gAMA, cHRM and sRGB chunks, with colours "usually duller".
+        hdr = (png_chunk(b"cICP", bytes((9, 16, 0, 1))) + png_chunk(b"mDCV", bytes(24))
+               + png_chunk(b"cLLI", bytes(8)))
+        rows = png16_rows(6, 3, 6, 0, random.Random(7))
+        deep = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 6, 3, 16, 2, 0, 0, 0))
+                + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+        buf = io.BytesIO()
+        noise().save(buf, format="PNG")
+        for name, data in (("hdr8.png", buf.getvalue()), ("hdr16.png", deep)):  # Pillow's writer, _save_png16
+            src, dst = self.path("hdr", name), self.path("hdr", "out-" + name)
+            with open(src, "wb") as fh:
+                fh.write(data[:33] + hdr + data[33:])  # after IHDR
+            self.assertEqual([k for k, _ in png_chunks(src)][1:4], [b"cICP", b"mDCV", b"cLLI"], name)
+            self.mr.strip_file(src, dst)
+            self.assertEqual([k for k, _ in png_chunks(dst)], [b"IHDR", b"IDAT", b"IEND"], name)
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        for name, text in (("README What is removed", readme[readme.index("## What is removed"):
+                                                             readme.index("## What is kept")]),
+                           ("module docstring", doc[doc.index("What is removed"):doc.index("What is kept")]),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
+            blocks = [" ".join(b.split()) for b in text_blocks(text) if "colour profile" in b]
+            self.assertTrue(any(all(w in b for w in ("cICP", "mDCV", "cLLI", "HDR", "SDR")) for b in blocks),
+                            name)
+
+    def test_docs_say_the_web_ui_keeps_the_uploaded_originals(self):
+        # Gradio stores every uploaded file, metadata included, in its own temporary upload folder
+        # and neither host ever empties it: a user who cleaned an upload and deleted the original
+        # still has its prompt on this PC. The docs spoke only of "temporary copies".
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        for name, text, start in (("README", readme, "work on *uploaded* files"),
+                                  ("module docstring", doc, "work on uploads"),
+                                  ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")),
+                                   "GRADIO_TEMP_DIR")):
+            blocks = [" ".join(b.replace("\n>", "\n").split()) for b in text_blocks(text) if start in b]
+            self.assertTrue(blocks, name)
+            self.assertTrue(any(all(w in b for w in ("GRADIO_TEMP_DIR", "metadata included", "restart"))
+                                for b in blocks), name)
 
     def test_tab_intro_names_the_files_left_as_they_are_and_the_colour_profile(self):
         # The text at the top of the tab, the first one a user reads, named only the 16-bit colour

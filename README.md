@@ -207,8 +207,12 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > Single Image, Batch Process and the PNG Info button work on *uploaded* files (temporary
 > copies): they save the clean version into the **dedicated folder** and also offer it as
 > a **downloadable copy** (they cannot overwrite files on your disk, because they don't
-> know their origin). The web UI removes from the name of an uploaded file every character
-> that is not a letter, a digit, `.`, `_`, `-` or a space, so the clean copy of
+> know their origin). The web UI keeps each uploaded file, metadata included, in its own
+> temporary upload folder (`GRADIO_TEMP_DIR`, by default the `gradio` folder inside the
+> system TEMP folder) and does not remove it, not even after a restart; on Forge Neo this
+> also holds for the image given to PNG Info. Delete the content of that folder if the
+> originals must not stay on this PC. The web UI removes from the name of an uploaded file
+> every character that is not a letter, a digit, `.`, `_`, `-` or a space, so the clean copy of
 > `photo (2).png` is `photo 2.png` and that of `a, (b).png` is `a b.png` (a name with nothing
 > left before the extension, e.g. one made only of emoji, gives `cleaned.png`,
 > `cleaned.jpg`, …). It also cuts that name to 200 bytes, so a long one (e.g. with a prompt
@@ -229,7 +233,11 @@ below):
   its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change, but a photo
   with a wide-gamut profile (e.g. Display P3 or Adobe RGB, from a phone, a camera or a photo
   editor) can look different in colour (usually duller) in programs that use colour profiles,
-  such as web browsers and photo editors; in overwrite mode the profile is lost.
+  such as web browsers and photo editors; in overwrite mode the profile is lost. The `cICP`,
+  `mDCV` and `cLLI` chunks of an **HDR PNG** (e.g. a frame taken from an HDR video) are
+  removed too: in a program that reads them it then shows as an ordinary SDR image, with very
+  different brightness and colours; in overwrite mode they are lost (to keep them, clean into
+  the dedicated folder or into a copy).
 - **The print resolution** (dpi) of a rewritten image: a PNG's `pHYs` chunk, the density of
   a JPEG and the resolution tags of a TIFF are not written again, and a BMP gets the usual
   96 dpi. The pixels do not change, but a 300 dpi scan comes out without its stated

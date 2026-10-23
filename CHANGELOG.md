@@ -427,12 +427,20 @@ versioning follows [SemVer](https://semver.org/).
   the extension does not touch it: launching the web UI with `--no-prompt-history` stops it
   from writing that file, but does not delete a `params.txt` already there, which keeps the
   last prompt until it is deleted by hand.
+- Documentation: the README and the description at the top of the source file now say that
+  the web UI keeps each file uploaded to *Single Image* or *Batch Process* (on Forge Neo also
+  the image given to PNG Info), metadata included, in its own temporary upload folder
+  (`GRADIO_TEMP_DIR`, by default the `gradio` folder inside the system TEMP folder) and does
+  not remove it, not even after a restart: its content has to be deleted by hand if the
+  originals must not stay on the PC.
 - Documentation: the README, the description at the top of the source file and the text at
   the top of the tab now say that the **colour profile** is removed too: the ICC profile of
   PNG, JPEG, WEBP and TIFF files and, for a PNG, its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change,
   but a photo with a wide-gamut profile (e.g. Display P3 or Adobe RGB, from a phone, a camera
   or a photo editor) can look different in colour in programs that use colour profiles (web
-  browsers, photo editors); in overwrite mode the profile is lost.
+  browsers, photo editors); in overwrite mode the profile is lost. The `cICP`, `mDCV` and
+  `cLLI` chunks of an HDR PNG are removed too, so in a program that reads them it shows as an
+  ordinary SDR image, with very different brightness and colours.
 - Documentation: the README and the description at the top of the source file now say that
   the **print resolution** (dpi) of a rewritten image is not kept: a PNG's `pHYs` chunk, the
   density of a JPEG and the resolution tags of a TIFF are not written again, and a BMP gets

@@ -125,7 +125,11 @@ three modes (an unknown value counts as the default):
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones
     (the text of its removed database rows is overwritten in the file).
 Single Image, Batch Process and the PNG Info button work on uploads: they always save
-into the dedicated folder, under the name the web UI gave the upload. The web UI keeps only
+into the dedicated folder, under the name the web UI gave the upload. The web UI keeps each
+uploaded file, metadata included, in its temporary upload folder (GRADIO_TEMP_DIR, by
+default the "gradio" folder inside the system TEMP folder) and does not remove it, not even
+after a restart (on Forge Neo also the image given to PNG Info): delete the content of that
+folder if the originals must not stay on this PC. The web UI keeps only
 letters, digits, ".", "_", "-" and spaces in it (the copy of "photo (2).png" is
 "photo 2.png"; a name with nothing left before the extension, e.g. one made only of emoji,
 gives "cleaned.png", "cleaned.jpg", ...). An upload whose name the web UI cut to 200 bytes
@@ -143,6 +147,8 @@ the pixels, see below):
           gAMA, cHRM and sRGB chunks. The pixel values stay, but a photo with a wide-gamut
           profile (e.g. Display P3, Adobe RGB) can look different in colour in colour-managed
           programs (web browsers, photo editors); in overwrite mode the profile is lost.
+          The cICP, mDCV and cLLI chunks of an HDR PNG go too: in a program that reads them
+          it then shows as an ordinary SDR image, with very different brightness and colours.
   - The print resolution (dpi) of a rewritten image : a PNG's pHYs chunk, a JPEG's density
           and a TIFF's resolution tags are not written again (a BMP gets the usual 96 dpi):
           a 300 dpi scan comes out without its stated resolution; in overwrite mode it is lost.
