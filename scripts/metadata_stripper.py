@@ -64,7 +64,7 @@ What it adds:
          holds metadata) is named with its subfolder (all of them in the console). The
          summary and every other final message name the folder; one folder at a time (a
          click while a folder is still being cleaned starts nothing and says so, also as a
-         pop-up).
+         pop-up; a summary appears only in the browser tab that started its run).
          Disabled when the web UI is launched with --hide-ui-dir-config.
      The tab works with Gradio 3 (AUTOMATIC1111) and Gradio 4 (Forge Neo); on AUTOMATIC1111
      launched with --no-gradio-queue it has no progress bar (and no pop-ups).
@@ -122,7 +122,8 @@ three modes (an unknown value counts as the default):
     image with other names (hard
     links) is reported (by Batch from Directory with its subfolder, all of them in the
     console): those names still lead to the old file. The Image Browser's
-    own index of the parameters (its EXIF keyword search and sorting) forgets the old ones.
+    own index of the parameters (its EXIF keyword search and sorting) forgets the old ones
+    (the text of its removed database rows is overwritten in the file).
 Single Image, Batch Process and the PNG Info button work on uploads: they always save
 into the dedicated folder, under the name the web UI gave the upload. The web UI keeps only
 letters, digits, ".", "_", "-" and spaces in it (the copy of "photo (2).png" is
@@ -1530,6 +1531,9 @@ def _image_browser_forget(paths) -> None:
                 if isinstance(aes, dict) and key in aes:
                     aes[key] = "0"
             with db.transaction() as cursor:
+                # Otherwise SQLite keeps the text of removed rows in the free space of the file
+                # (only this connection: the Image Browser opens a new one for each transaction).
+                cursor.execute("PRAGMA secure_delete = ON")
                 cursor.executemany("DELETE FROM exif_data WHERE file = ?", [(k,) for k in keys])
     except Exception as e:  # noqa: BLE001
         _log(f"Image Browser: could not update its index of the old parameters ({e})")
@@ -2619,6 +2623,10 @@ def clean_batch(file_paths, progress=gr.Progress()):
 # the same time.
 _DIR_LOCK = threading.Lock()
 _DIR_RUNNING = [""]  # the folder being cleaned ("" while its run is still starting)
+# Also for a click from another tab, or after the page was reloaded: the summary of that run
+# goes only to the page that started it (Gradio keeps running the function of a closed page).
+_DIR_BUSY_TAIL = ("its summary appears only in the browser tab where it was started (the console "
+                  "logs \"Batch from Directory: done\" when it ends): click again after that.")
 
 
 def _dir_busy():
@@ -2626,7 +2634,7 @@ def _dir_busy():
     folder = _DIR_RUNNING[0]
     which = f": <code>{html.escape(folder)}</code>" if folder else ""
     return _msg(f"Another folder is still being cleaned{which}.<br>This click did not start a new "
-                "cleaning: wait for the summary of that folder, then click again.", "warn")
+                f"cleaning: {_DIR_BUSY_TAIL}", "warn")
 
 
 def _toast(text, *names):
@@ -2648,7 +2656,7 @@ def _dir_start():
         return _msg("⏳ Cleaning metadata… please wait.", "info")
     folder = _DIR_RUNNING[0]
     _toast("Another folder is still being cleaned" + (": {}" if folder else "") + ". This click did not "
-           "start a new cleaning: wait for the summary of that folder, then click again.",
+           "start a new cleaning: " + _DIR_BUSY_TAIL,
            *([folder] if folder else []))
     return _dir_busy()
 

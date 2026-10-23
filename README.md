@@ -79,8 +79,9 @@ The extension works in **four places**:
      metadata) is named with its subfolder, and the console lists all of them. The summary,
      and every other final message of a run (e.g. "No supported images found"), names the
      folder it is about. One folder is cleaned at a time: a click while a folder is still being
-     cleaned starts nothing and says so, also as a pop-up (click again when its summary
-     appears).
+     cleaned starts nothing and says so, also as a pop-up. The summary of a run appears only
+     in the browser tab where it was started (not in another tab, nor after a reload of that
+     page); the console logs "Batch from Directory: done" when it ends: click again after that.
      It is not available when the web UI is launched with `--hide-ui-dir-config`.
 
    On AUTOMATIC1111 launched with `--no-gradio-queue` the tab works without its progress bar,
@@ -175,7 +176,8 @@ modes**:
   with the same name that holds the prompt (written by the web UI's *save_txt* option) is
   left as it is: the summary and the Image Browser button warn about it. The Image Browser's
   own index (its *EXIF keyword search* and the sorting by parameters) forgets the old
-  parameters of the rewritten images.
+  parameters of the rewritten images, and the text of the rows removed from its database is
+  overwritten in the file.
 
 The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 (default: `Metadata Removal`).

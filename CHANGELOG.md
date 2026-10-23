@@ -260,7 +260,10 @@ versioning follows [SemVer](https://semver.org/).
   cleaned nothing, and the summary of the first folder ("Done. Images found: … — cleaned: …",
   with no folder named) then read as the summary of the second one, whose images all kept the
   prompt. One folder is now cleaned at a time (also from another browser tab, or when several
-  people use the same web UI): click again when its summary appears.
+  people use the same web UI). The message of a click made meanwhile says that the summary of
+  the run going on appears only in the browser tab where it was started (also after a reload
+  of that page, the new page never gets it) and that the console logs
+  "Batch from Directory: done" when it ends: click again after that.
 - **Batch from Directory** in the dedicated-folder mode: the summary names the folder the
   run saved in and whether it kept the subfolder structure, as read when the run started. The
   folder name changed in Settings (or *Recreate the source subfolder structure* turned off)
@@ -283,7 +286,9 @@ versioning follows [SemVer](https://semver.org/).
 - **Overwrite mode** (the Image Browser button, *Batch from Directory*): the Image Browser's own
   index forgets the old parameters of the rewritten images. Its *EXIF keyword search* still
   found them by their old prompt, its sorting used their old parameters, and its database kept
-  the prompt, also after a restart.
+  the prompt, also after a restart. The text of the rows removed from that database is
+  overwritten in the file too (SQLite otherwise leaves it in the free space of the file, where
+  a text editor still finds it).
 - **Copy mode**: images whose name ends with the copy suffix, skipped as clean copies, are
   now counted in the summary, and one that still holds metadata a new cleaning would remove
   while its original is not next to it is named (it was never mentioned); a folder holding

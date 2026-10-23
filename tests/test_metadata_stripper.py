@@ -6078,7 +6078,8 @@ class UploadsAndButtons(Base):
                     self.assertTrue(go_on.wait(20))
 
                 got = {}
-                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with contextlib.redirect_stdout(io.StringIO()) as console, \
+                        contextlib.redirect_stderr(io.StringIO()):
                     run_a = threading.Thread(target=lambda: got.setdefault(
                         "a", self.mr.clean_directory(dir_a, False, progress=paused)))
                     run_a.start()
@@ -6096,6 +6097,12 @@ class UploadsAndButtons(Base):
                         self.assertIn("still being cleaned", message)
                         self.assertIn(html.escape(dir_a), message)
                         self.assertIn("did not start", message)
+                        # true also in another tab, or after a reload, where A's summary never
+                        # appears: where it appears, and the console line that marks its end
+                        self.assertIn("only in the browser tab where it was started", message)
+                        self.assertIn("Batch from Directory: done", message)
+                        self.assertNotIn("wait for the summary", message)
+                    self.assertIn("Batch from Directory: done", console.getvalue())
                     for name in ("b0.png", "b1.png"):  # B not cleaned, and not said to be
                         self.assertIn(SECRET_B, raw(os.path.join(dir_b, name)))
                     # A's summary names A (escaped), never B
@@ -6148,8 +6155,10 @@ class UploadsAndButtons(Base):
                 self.assertIn("still being cleaned", shown)  # also in the box (no pop-up without a queue)
                 self.assertEqual(len(forge_stubs.WARNINGS), 1)
                 toast = forge_stubs.WARNINGS[0]
-                for part in ("still being cleaned", "did not start", "click again"):
+                for part in ("still being cleaned", "did not start", "click again",
+                             "only in the browser tab where it was started", "Batch from Directory: done"):
                     self.assertIn(part, toast)
+                self.assertNotIn("wait for the summary", toast)
                 # Gradio 4 shows a pop-up's text as HTML, Gradio 3 as plain text
                 self.assertIn(html.escape(folder) if version.startswith("4") else folder, toast)
                 self.assertNotIn("<", toast)
@@ -6263,12 +6272,18 @@ class UploadsAndButtons(Base):
         same_name = self.path("other", "00001-1.png")
         for p in (a, b, same_name):
             gradient().save(p, pnginfo=png_info(parameters=SECRET))
-        browser, rows = self.fake_image_browser({a: SECRET, b: SECRET, same_name: SECRET})
+        only_a = "INDEXED-ONLY-FOR-A-a-blue-owl-at-night"  # a's prompt as the database holds it
+        browser, rows = self.fake_image_browser({a: only_a, b: SECRET, same_name: SECRET})
+        db_file = os.path.join(self.tmp, "wib.sqlite3")
         self.mr.ib_delete_metadata(a)  # default mode: a clean copy, the original keeps its prompt
-        self.assertEqual(browser.exif_cache[a], SECRET)
+        self.assertEqual(browser.exif_cache[a], only_a)
+        self.assertIn(only_a.encode(), raw(db_file))
         self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
         self.assertIn("Done.", self.mr.ib_delete_metadata(a)[1])
         self.assertEqual((browser.exif_cache[a], browser.aes_cache[a]), ("0", "0"))
+        # removed rows also leave the file: SQLite keeps their text in its free pages otherwise
+        self.assertFalse(only_a.encode() in raw(db_file), "the prompt is still in the database file")
+        self.assertIn(SECRET_B, raw(db_file))  # the rows of the other images stay
         self.assertEqual(rows(), sorted((p, k) for p in (b, same_name) for k in ("prompt", "aesthetic_score")))
         self.assertEqual((browser.exif_cache[b], browser.exif_cache[same_name]), (SECRET, SECRET))
         # Batch from Directory, also when the Image Browser lists the folder under another spelling.
