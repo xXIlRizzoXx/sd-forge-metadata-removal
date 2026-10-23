@@ -403,10 +403,12 @@ publication) and includes several protections:
   multi-page TIFF files with more than 2000 frames or pages, or over about 268 megapixels
   summed over all their frames or pages (e.g. a 1024x1024 animation of more than 256 frames,
   or a 17-page scan of 4000x4000 pixels), to avoid exhausting memory: they are listed as an
-  error and left as they are. Below that, Pillow (the web UI's image library) may refuse an
-  image first: it refuses images over about 179 megapixels unless the web UI or an extension
-  has raised its limit (e.g. the *X/Y/Z plot* does when it runs); such an image is reported
-  as not cleaned.
+  error and left as they are. On Forge Neo, a JPEG XL image under another name (e.g. `.png`)
+  is still decoded whole by the image library's JPEG XL plugin as soon as it is opened,
+  before it can be refused. Below that limit, Pillow (the web UI's image library) may refuse
+  an image first: it refuses images over about 179 megapixels unless the web UI or an
+  extension has raised its limit (e.g. the *X/Y/Z plot* does when it runs); such an image is
+  reported as not cleaned.
 - **Animated GIFs**: if the encoder can't save the animation, it falls back to a single
   **still-cleaned** frame (the image never stays with its metadata). An animated PNG or WEBP
   that can't be saved as an animation (e.g. on AUTOMATIC1111 an APNG frame shown for 65.5

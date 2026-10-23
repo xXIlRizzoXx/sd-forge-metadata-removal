@@ -382,15 +382,15 @@ versioning follows [SemVer](https://semver.org/).
   changed: they follow the web UI's naming settings, so the default image name holds the
   seed, and with *Save images to a subdirectory* off (and an empty file name pattern), a
   prompt token such as `[prompt_words]` in a name pattern or an empty folder name pattern,
-  the prompt's words too. They said only that every image is saved without prompt.
+  the prompt's words too.
 - Documentation: the top tab does not appear between «Extras» and «PNG Info» by itself, as the
   1.0.0 notes and the installation steps said: it comes before *Settings*, among the other
   extensions' tabs, until it is added once in *Settings → UI Tab Order* (see *Tab position*
   in the README).
 - Documentation: the *Tab position* steps in the README now say to pick, in *Settings → UI
-  Tab Order*, txt2img, img2img, Extras and Metadata Removal, in this order. They said to add
-  Metadata Removal right after Extras, but that list is empty on a new install, and a tab
-  added to it alone became the first tab, before txt2img.
+  Tab Order*, txt2img, img2img, Extras and Metadata Removal, in this order. The 1.0.0 steps
+  said to add Metadata Removal right after Extras, but that list is empty on a new install,
+  and a tab added to it alone became the first tab, before txt2img.
 - Documentation: the example paths are generic: the dedicated folder in the README, and the
   *Batch from Directory* example folder, which now names the images folder of both web UIs
   (`<web UI folder>\output\txt2img-images`, with `outputs\` on AUTOMATIC1111) instead of an
@@ -398,41 +398,37 @@ versioning follows [SemVer](https://semver.org/).
 - Documentation: the README and the description at the top of the source file now say that
   the web UI removes from the name of an uploaded file every character that is not a letter,
   a digit, `.`, `_`, `-` or a space, so the clean copy of `photo (2).png` is `photo 2.png`.
-  They said the clean copy keeps the upload's name.
 - Documentation: the text below the **automatic cleaning** checkbox, the README and the
   description at the top of the source file now say that the web UI writes the last
   generation's whole infotext (prompt, negative prompt, seed, model) to `params.txt` in its
   own folder at every generation, for its button that reads the last prompt back, and that
   the extension does not touch it: launching the web UI with `--no-prompt-history` stops it
   from writing that file, but does not delete a `params.txt` already there, which keeps the
-  last prompt until it is deleted by hand. They did not name this file.
+  last prompt until it is deleted by hand.
 - Documentation: the README, the description at the top of the source file and the text at
   the top of the tab now say that the **colour profile** is removed too: the ICC profile of
   PNG, JPEG, WEBP and TIFF files and, for a PNG, its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change,
   but a photo with a wide-gamut profile (e.g. Display P3 or Adobe RGB, from a phone, a camera
   or a photo editor) can look different in colour in programs that use colour profiles (web
-  browsers, photo editors); in overwrite mode the profile is lost. They listed only text,
-  EXIF, XMP and comments.
+  browsers, photo editors); in overwrite mode the profile is lost.
 - Documentation: the README and the description at the top of the source file now say that
   the **print resolution** (dpi) of a rewritten image is not kept: a PNG's `pHYs` chunk, the
   density of a JPEG and the resolution tags of a TIFF are not written again, and a BMP gets
   the usual 96 dpi. The pixels do not change, but a 300 dpi scan comes out without its stated
   resolution (a photo editor shows e.g. 72 dpi, a word processor may place it at another
-  size); in overwrite mode the value is lost. They did not mention it.
+  size); in overwrite mode the value is lost.
 - Documentation: the README and the description at the top of the source file now say that
   only the image itself is written again, so the cleaning also removes what a file holds next
   to it: the **layers** of a TIFF saved with them by Photoshop (the flattened image stays),
   the second image of a JPEG (**MPF**, e.g. the HDR gain map of an *Ultra HDR* phone photo,
   which then shows in SDR on an HDR screen, or the second view of a 3D photo) and the video of
   a **Motion Photo**; in overwrite mode they are lost for good, as the description of that
-  mode now says too. They spoke only of metadata.
+  mode now says too.
 - Documentation: the README and the description at the top of the source file now give the
   limits of animations and multi-page TIFF files: more than 2000 frames or pages, or over
   about 268 million pixels summed over all their frames or pages (e.g. a 1024x1024 GIF of
   more than 256 frames, or a 17-page scan of 4000x4000 pixels), are refused and left as they
-  are. They spoke only of animations "with a huge number of frames" and did not mention
-  multi-page TIFF files. The refusal now says "frames or pages" instead of
-  "Animated image", also for a TIFF.
+  are. The refusal now says "frames or pages" instead of "Animated image", also for a TIFF.
 
 ### Changed
 

@@ -7380,6 +7380,42 @@ class PublicTexts(Base):
             self.assertIn("JPEG XL", block, name)
             self.assertIn("Forge Neo", block, name)
 
+    def test_every_public_text_tying_the_size_limit_to_memory_names_the_jpeg_xl_plugin(self):
+        # The size limit does not keep memory free of a JPEG XL image under another name on Forge
+        # Neo: its plugin decodes the whole picture while opening it, before the limit is checked.
+        # The CHANGELOG and one README paragraph said so, the README's «Malicious images» item
+        # still gave the limit as a guard for memory without it. Any README, unreleased CHANGELOG
+        # or module docstring paragraph naming the limit and memory or decoding must say it.
+        texts = {"README.md": repo_text("README.md"),
+                 "CHANGELOG.md (unreleased)": unreleased(repo_text("CHANGELOG.md")),
+                 "module docstring": self.mr.__doc__}
+        checked = []
+        for name, text in texts.items():
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if (re.search(r"268 megapixels|decompression", block)
+                        and re.search(r"memory|decod", block, re.I)):
+                    checked.append(name)
+                    self.assertIn("JPEG XL", block, f"{name}: {block[:80]}")
+                    self.assertIn("Forge Neo", block, f"{name}: {block[:80]}")
+        self.assertIn("README.md", checked)
+        self.assertIn("CHANGELOG.md (unreleased)", checked)
+
+    def test_changelog_documentation_notes_do_not_retell_the_old_texts(self):
+        # The unreleased Documentation notes ended with "They said / spoke / listed / did not ..."
+        # about several 1.0.0 texts at once, and some were wrong: the 1.0.0 description at the
+        # top of the source file named no upload names and no frame limit. Only the Tab position
+        # note tells what one old text said (the 1.0.0 README's step "right after Extras").
+        notes = [" ".join(b.split()) for b in text_blocks(unreleased(repo_text("CHANGELOG.md")))
+                 if b.lstrip().startswith("- Documentation:")]
+        self.assertTrue(notes)
+        found = [m.group(0) for note in notes
+                 for m in re.finditer(r"\bThey (said|spoke|listed|did not)\b[^.]*", note)]
+        self.assertEqual(found, [])
+        tab = [n for n in notes if "*Tab position* steps" in n]
+        self.assertEqual(len(tab), 1)
+        self.assertIn("The 1.0.0 steps said to add Metadata Removal right after Extras", tab[0])
+
     def test_changelog_does_not_promise_jfif_files_to_the_image_browser(self):
         # The images-browser extension lists only .png, .jpg, .jpeg, .bmp, .gif, .webp, .svg and
         # .avif files (image_ext_list): a .jfif, .jpe or .apng file never shows there, so its
