@@ -7393,7 +7393,7 @@ class PublicTexts(Base):
         for name, text in texts.items():
             for block in text_blocks(text):
                 block = " ".join(block.split())
-                if (re.search(r"268 megapixels|decompression", block)
+                if (re.search(r"268 (?:megapixels|million pixels)|decompression", block, re.I)
                         and re.search(r"memory|decod", block, re.I)):
                     checked.append(name)
                     self.assertIn("JPEG XL", block, f"{name}: {block[:80]}")
@@ -7410,7 +7410,7 @@ class PublicTexts(Base):
                  if b.lstrip().startswith("- Documentation:")]
         self.assertTrue(notes)
         found = [m.group(0) for note in notes
-                 for m in re.finditer(r"\bThey (said|spoke|listed|did not)\b[^.]*", note)]
+                 for m in re.finditer(r"\bThey (said|spoke|listed|did not)\b[^.]*", note, re.I)]
         self.assertEqual(found, [])
         tab = [n for n in notes if "*Tab position* steps" in n]
         self.assertEqual(len(tab), 1)
