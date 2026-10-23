@@ -362,9 +362,10 @@ versioning follows [SemVer](https://semver.org/).
   it ends: a message asks to click *Clean metadata* again. They stayed below the new upload
   until the next click, so a new image that was not cleaned yet looked cleaned and saved,
   and the download offered the file of the previous one. Known limitation: after the progress
-  bar ends, the web UI still needs a moment to prepare the download, with an empty message
-  box (a few seconds for a few hundred images); an upload made in that moment can still get
-  the summary and the download of the previous clean below it.
+  bar ends, the web UI still needs a moment to prepare the download (a few seconds for a few
+  hundred images), while the message says *Preparing the result… please wait.*; an upload
+  made in that moment can still get the summary and the download of the previous clean below
+  it.
 - **Batch Process** and **Batch from Directory** no longer say "Saved to … — also
   downloadable below" (or "Saved in …", "Saved as clean copies …", "Saved overwriting the
   originals") when no image was cleaned, e.g. when every image is damaged: the summary says
@@ -432,6 +433,12 @@ versioning follows [SemVer](https://semver.org/).
 
 ### Changed
 
+- **Single Image** and **Batch Process** on Forge Neo: the API endpoints `/clean_single` and
+  `/clean_batch` (Gradio names an event after its function) no longer return the result
+  (message, preview, download): they return only the message *Preparing the result… please
+  wait.*, and the result goes to the next step of the button, which shows it. The images are
+  still cleaned and saved as before. On AUTOMATIC1111 these steps stay unnamed endpoints, as
+  before, and likewise return only that message.
 - **Batch from Directory** is disabled when the web UI is launched with
   `--hide-ui-dir-config`, like the web UI's own batch-from-directory features: it could copy
   or rewrite the images of any folder the server can reach.

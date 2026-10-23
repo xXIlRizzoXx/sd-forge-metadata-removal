@@ -4556,9 +4556,11 @@ class UploadTabPlayer:
     C = a click, whose clean (when not dropped) starts at once; W = a click whose clean waits in
     the server's queue and starts only as it ends; E = the running clean ends; F = it fails in the
     web UI (no output written); R = it raises an exception; D = it ends, and a click lands before
-    the steps after it run."""
+    the steps after it run.
+    `between` is the message shown when the last clean ended, before the steps after it ran."""
 
     CHANGED = "upload changed"
+    PREPARING = "Preparing the result"
 
     def __init__(self, mr, upload, button, files, version):
         self.mr, self.upload, self.files, self.version = mr, upload, files, version
@@ -4688,6 +4690,11 @@ class UploadTabPlayer:
             self.apply(step, got, w)
             w["cleaned"], w["errored"] = run["upload"], raising
             self.moment(w)  # the clean ended, the steps after it not run yet
+            # The progress bar is gone, and the last step can take seconds (the web UI hashes and
+            # copies every file): the message box may not be left empty meanwhile.
+            w["between"] = self.text(w)
+            if self.PREPARING not in w["between"]:
+                w["bad"].add("blank_wait")
         after = self.chain[self.clean + 1:]
         if click_between:
             sent_after = [self.sent(call, w["values"]) for call in after]  # triggered now...
@@ -4732,13 +4739,16 @@ class UploadTabPlayer:
             bad.add("lost")
         if f["last_click"] == "dropped" and not f["failed"] and f["current"] != "N" and not self.text(f):
             bad.add("silent")
+        if self.PREPARING in self.text(f):  # nothing replaced it once every step had run
+            bad.add("stuck")
         return bad
 
     def explore(self, alphabet, longest):
         """Every sequence of events (up to `longest`) after a.png was uploaded: how many of them
         show each defect, and a shortest sequence that does."""
         counts = dict.fromkeys(("sequences", "stale", "flash", "lost", "silent", "done_after_error",
-                                "false_warning", "missing_warning", "error_hidden"), 0)
+                                "false_warning", "missing_warning", "error_hidden", "blank_wait",
+                                "stuck"), 0)
         examples = {}
 
         def walk(w, seq):
@@ -5774,10 +5784,13 @@ class UploadsAndButtons(Base):
                         self.assertIn("Done.", values[id(status)])
                         self.assertTrue(shown[id(download)])
 
-    def upload_tabs(self, version, cached=False):
+    def upload_tabs(self, version, cached=False, clean=None):
         """Single Image and Batch Process on the given Gradio version: (upload, button) of each.
-        cached: each clean of the same uploads gives the result of the first one (fast)."""
+        cached: each clean of the same uploads gives the result of the first one (fast).
+        clean: wired in place of clean_single and clean_batch."""
         self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
+        if clean is not None:
+            self.mr.clean_single = self.mr.clean_batch = clean
         if cached:
             memo = {}
             for name in ("clean_single", "clean_batch"):
@@ -5850,6 +5863,8 @@ class UploadsAndButtons(Base):
                         world = tab.start()
                         for event in "C" + meanwhile + "E":
                             tab.event(world, event)
+                        # when the progress bar ended, before the last step answered
+                        self.assertIn("Preparing the result… please wait.", world["between"])
                         status = world["values"].get(id(tab.status)) or ""
                         if not meanwhile:
                             self.assertIn("Done.", status)
@@ -5877,7 +5892,9 @@ class UploadsAndButtons(Base):
         # components' values, with what the installed frontends of both web UIs do for these steps
         # (UploadTabPlayer). Nothing may show the result of another upload, at any moment; the
         # last click's result may not be lost; a dropped click may not end with an empty message;
-        # the "upload changed" message appears when, and only when, the upload is not the cleaned one.
+        # the "upload changed" message appears when, and only when, the upload is not the cleaned one;
+        # when a clean ends the message box says the result is being prepared (the last step can
+        # take seconds, without a progress bar), and once every step has run that message is gone.
         a = self.path("upload", "a.png")
         b = self.path("upload", "b.png")
         gradient().save(a, pnginfo=png_info(parameters=SECRET))
@@ -5898,6 +5915,38 @@ class UploadsAndButtons(Base):
                     status = world["values"].get(id(tab.status)) or ""
                     self.assertIn("Error: simulated failure", status)
                     self.assertNotIn("upload changed", status)
+
+    def test_tab_cleaning_steps_keep_their_api_names(self):
+        # Gradio 4.40 (Forge Neo) names the API endpoint of a step without api_name after its
+        # function: since the clean of Single Image and Batch Process runs inside a helper, their
+        # endpoints /clean_single and /clean_batch had become /run and /run_1. Gradio 3.41
+        # (AUTOMATIC1111) leaves such a step unnamed, as before.
+        for version, names in (("3.41.2", [None, None]), ("4.40.0", ["clean_single", "clean_batch"])):
+            with self.subTest(gradio=version):
+                chains = [button.events[0].calls for _, button in self.upload_tabs(version)]
+                self.assertEqual([forge_stubs.api_name(chain[1]) for chain in chains], names)
+                self.assertTrue(all("api_name" not in call for chain in chains for call in chain))
+
+    def test_tab_error_of_a_clean_is_escaped_and_logged(self):
+        # Single Image and Batch Process: an unexpected error of the clean becomes the message of
+        # the tab, with its text escaped (it is shown as HTML), and is written to the console.
+        def boom(files, progress=None):
+            raise ValueError("<b>bold</b> & co")
+
+        for version in ("3.41.2", "4.40.0"):
+            for (upload, button), where in zip(self.upload_tabs(version, clean=boom),
+                                               ("Single Image", "Batch Process")):
+                with self.subTest(gradio=version, tab=where):
+                    chain = button.events[0].calls
+                    files = "a.png" if upload.kw.get("file_count") == "single" else ["a.png"]
+                    with contextlib.redirect_stdout(io.StringIO()) as console:
+                        status, ticket = chain[1]["fn"](files)
+                    self.assertIn("Preparing the result… please wait.", status)
+                    self.assertIn(f"[Metadata Removal] {where}: ERROR: <b>bold</b> & co", console.getvalue())
+                    shown = chain[-1]["fn"](ticket, files)
+                    self.assertIn("Error: &lt;b&gt;bold&lt;/b&gt; &amp; co", shown[0])
+                    self.assertNotIn("<b>bold", shown[0])
+                    self.assertEqual([h.get("visible") for h in shown[1:]], [False] * (len(shown) - 1))
 
     def test_batch_from_directory_clicked_again_while_a_folder_is_being_cleaned(self):
         # Folder A being cleaned, folder B typed and the button clicked again. In the same browser

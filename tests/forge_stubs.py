@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import string
 import sys
 import types
 
@@ -29,6 +30,7 @@ EXT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 WARNINGS: list = []    # messages passed to gr.Warning
 REGISTERED: dict = {}  # callback name -> registered functions
 COMPONENTS: list = []  # every UI component created, in creation order
+LISTENERS: list = []   # the kwargs of every event listener and .then() step, in wiring order
 
 
 # --------------------------------------------------------------------------- gradio
@@ -53,6 +55,7 @@ class _Event:
     def then(self, **kw):
         _check_listener(kw)
         self.calls.append(kw)
+        LISTENERS.append(kw)
         return self
 
 
@@ -75,6 +78,7 @@ class Component:
         _check_listener(kw)
         ev = _Event(kind, kw)
         self.events.append(ev)
+        LISTENERS.append(kw)
         return ev
 
     def click(self, **kw):
@@ -113,6 +117,35 @@ gradio.File = File
 gradio.Progress = Progress
 gradio.update = lambda **kw: dict(kw, __type__="update")
 gradio.Warning = WARNINGS.append
+
+
+def api_name(call: dict):
+    """The API endpoint name the emulated Gradio gives a listener or .then() step (`call` is one
+    of LISTENERS). Gradio 3.41 (blocks.py, set_event_trigger): only an explicit `api_name`; without
+    one the endpoint is unnamed (None). Gradio 4.40 (blocks.py, set_event_trigger): without one, the
+    name of its function without punctuation other than "-" and "_" ("js_fn" / "unnamed" without a
+    function), with "_1", "_2", ... when an earlier step already has that name."""
+    if _gradio_major() < 4:
+        return call.get("api_name")
+    taken: list = []
+    for kw in LISTENERS:
+        name = kw.get("api_name")
+        if name is None or isinstance(name, str) and name.strip() == "":
+            fn = kw.get("fn")
+            if fn is not None:
+                raw = getattr(fn, "__name__", type(fn).__name__)
+                name = "".join(ch for ch in raw if ch not in set(string.punctuation) - {"-", "_"})
+            else:
+                name = "js_fn" if kw.get("js") is not None else "unnamed"
+        if name is not False:
+            base, n = name, 0
+            while name in taken:
+                n += 1
+                name = f"{base}_{n}"
+            taken.append(name)
+        if kw is call:
+            return name
+    raise ValueError("not a wired listener")
 
 
 # --------------------------------------------------------------------------- modules
@@ -198,6 +231,7 @@ def load_extension(images_root: str, gradio_version: str = "4.40.0"):
     REGISTERED.clear()
     WARNINGS.clear()
     COMPONENTS.clear()
+    LISTENERS.clear()
     OPTS.outdir_samples = images_root
     OPTS.save_txt = False
     OPTS.enable_pnginfo = True

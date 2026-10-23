@@ -3072,11 +3072,14 @@ def _result_if_current(started, count, shown: int):
 
 # Single Image / Batch Process. In one browser tab the web UI drops a click while the clean of
 # the previous one is still running, but runs the first step of that click; and another image
-# can be uploaded while a clean runs. So the clean shows nothing itself: its result goes, with the upload it is about,
+# can be uploaded while a clean runs. So the clean shows no result itself: its result goes, with the upload it is about,
 # into a ticket that the last step of the button shows only while that upload is still the one
 # uploaded. The first step of every click empties the ticket.
 _UPLOAD_CHANGED = _msg("Not cleaned: the upload changed while the previous clean was still running. "
                        "Click «Clean metadata» again.", "warn")
+# Shown when the progress bar ends: the last step, which always replaces it, can take seconds
+# (the web UI hashes and copies every upload and every cleaned file of a large Batch Process).
+_PREPARING = _msg("⏳ Preparing the result… please wait.", "info")
 
 
 def _upload_key(files):
@@ -3088,9 +3091,11 @@ def _upload_key(files):
 
 
 def _ticketed(clean, shown: int, where: str):
-    """Single Image / Batch Process, cleaning step of the button: the message box is left as it is
-    (Gradio draws the progress bar there) and the result of `clean` goes into the ticket, with the
-    upload it is about. An unexpected error becomes the message of the ticket."""
+    """Single Image / Batch Process, cleaning step of the button: the message box (where Gradio
+    draws the progress bar) says the result is being prepared, and the result of `clean` goes into
+    the ticket, with the upload it is about. An unexpected error becomes the message of the
+    ticket. The step keeps the name of `clean`: Gradio 4 names the API endpoint of an event after
+    its function (/clean_single, /clean_batch)."""
     def run(files, progress=gr.Progress()):
         key = _upload_key(files)
         try:
@@ -3098,7 +3103,9 @@ def _ticketed(clean, shown: int, where: str):
         except Exception as e:  # noqa: BLE001
             _log(f"{where}: ERROR: {e}")
             result = (_msg(f"Error: {html.escape(str(e))}", "err"),) + _no_result(shown)[1:]
-        return gr.update(), (key, result)
+        return _PREPARING, (key, result)
+    # Not functools.wraps: its __wrapped__ would make Gradio read the signature of `clean`.
+    run.__name__ = run.__qualname__ = getattr(clean, "__name__", "run")
     return run
 
 

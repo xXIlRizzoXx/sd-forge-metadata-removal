@@ -64,9 +64,10 @@ The extension works in **four places**:
      running does not start another one, and if another image was uploaded meanwhile, the
      result of that clean does not appear and a message asks to click *Clean metadata* again.
      Known limitation: after the progress bar ends, the web UI still needs a moment to prepare
-     the download, with an empty message box (a few seconds for a few hundred images); an
-     upload made in that moment can still get the summary and the download of the previous
-     clean below it, so wait for the summary before uploading other images;
+     the download (a few seconds for a few hundred images), while the message says
+     *Preparing the result… please wait.*; an upload made in that moment can still get the
+     summary and the download of the previous clean below it, so wait for the summary before
+     uploading other images;
    - **Batch from Directory** → clean every image in a folder on disk, also JPEG files named
      `.jfif` or `.jpe` (as web browsers on Windows often save them) and animated PNG files named
      `.apng` (with a progress bar; *Include subfolders* option, which also enters subfolders
