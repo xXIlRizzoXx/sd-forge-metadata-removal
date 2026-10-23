@@ -190,8 +190,9 @@ def pages(path, mode=None):
 
 
 def gif_file(size, frames, comment=b""):
-    """The bytes of an animated GIF written by hand: Pillow's own writer (both versions) cannot
-    write a frame with nothing visible after the first one right. frames: (palette indices of
+    """The bytes of an animated GIF written by hand: Pillow 9.5's writer (AUTOMATIC1111) writes
+    a frame with nothing visible after the first one broken, so the source is written by hand,
+    the same on both hosts. frames: (palette indices of
     the whole canvas, palette as RGB values, duration in ms); index 0 is see-through, every
     frame is cleared to the background (disposal 2)."""
     w, h = size
@@ -468,6 +469,21 @@ class CoreCleaning(Base):
         self.mr.strip_file(src, dst)
         self.assertNoSecret(dst)
         self.assertTrue(b"VP8L" not in raw(dst), "a lossy WebP must stay lossy")
+
+    def test_lossy_webp_is_encoded_at_quality_95(self):
+        # The documented quality (README, module docstring, tab text): a lower one would cost
+        # more detail at every cleaning, and for ever in the overwrite mode.
+        src = self.path("in", "q.webp")
+        noise(size=(64, 48)).save(src, quality=80, exif=exif_bytes())
+        dst = self.path("out", "q.webp")
+        self.mr.strip_file(src, dst)
+        self.assertNoSecret(dst)
+        with Image.open(src) as im:
+            im.load()
+            decoded = im.copy()
+        want = self.path("out", "want.webp")
+        decoded.save(want, quality=95, method=6)
+        self.assertEqual(raw(dst), raw(want))
 
     def test_lossless_webp_stays_lossless(self):
         # e.g. Forge's "Lossless WebP" setting: pixels and transparency must not change.
