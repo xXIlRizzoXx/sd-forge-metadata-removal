@@ -2867,14 +2867,23 @@ class AutoClean(Base):
 
     # ---- videos (Forge Neo, Wan models): the infotext is the container's "description" tag
     def fake_ffmpeg(self, calls, fail=None, code=0):
-        """Stands in for the ffmpeg the web UI runs: writes the input minus the prompt."""
+        """Stands in for the ffmpeg the web UI runs: writes the input minus the prompt, but only
+        when the output options really drop the container metadata (all the streams, no global
+        metadata, no chapters); otherwise the prompt is copied as the real ffmpeg would do."""
+        def option(cmd, name):
+            at = [i for i, arg in enumerate(cmd) if arg == name and cmd.index("-i") < i < len(cmd) - 2]
+            return cmd[at[0] + 1] if at else None
+
         def run(cmd, **kw):
             calls.append((cmd, kw))
             if fail is not None:
                 raise fail
             if code == 0:
+                data = raw(cmd[cmd.index("-i") + 1])
+                if (option(cmd, "-map"), option(cmd, "-map_metadata"), option(cmd, "-map_chapters")) == ("0", "-1", "-1"):
+                    data = data.replace(SECRET_B, b"")
                 with open(cmd[-1], "wb") as fh:
-                    fh.write(raw(cmd[cmd.index("-i") + 1]).replace(SECRET_B, b""))
+                    fh.write(data)
             return subprocess.CompletedProcess(cmd, code, b"", b"Invalid data found")
         return mock.patch.object(subprocess, "run", run)
 
@@ -2902,7 +2911,12 @@ class AutoClean(Base):
         self.assertEqual(len(calls), 2)
         for cmd, kw in calls:
             self.assertEqual(cmd[0], "ffmpeg")
-            self.assertIn("-map_metadata", cmd)
+            # Output options (after the input): every stream, without the global metadata (the
+            # prompt is the "description" tag) and without chapters.
+            out = cmd[cmd.index("-i") + 2:-1]
+            self.assertEqual(out[out.index("-map") + 1], "0")
+            self.assertEqual(out[out.index("-map_metadata") + 1], "-1")
+            self.assertEqual(out[out.index("-map_chapters") + 1], "-1")
             self.assertEqual(cmd[cmd.index("-c") + 1], "copy")  # a stream copy: no re-encoding
             self.assertEqual(os.path.dirname(cmd[-1]), self.root)
             self.assertIs(kw.get("stdin"), subprocess.DEVNULL)
@@ -7350,13 +7364,16 @@ class PublicTexts(Base):
         # and Zip buttons make new copies later: clean only for the generations the extension
         # still remembers (the last _MR_JOBS_MAX run with the checkbox on), and the log.csv
         # those buttons write holds the prompt whatever the checkbox says.
-        script, state, first = self.mr.MetadataRemovalScript(), forge_stubs.STATE, None
+        # Every one of the last _MR_JOBS_MAX jobs is checked, so the number the docs promise is
+        # proved at the boundary: the oldest of them is still remembered, the one before is not.
+        script, state, stamps = self.mr.MetadataRemovalScript(), forge_stubs.STATE, []
         for n in range(self.mr._MR_JOBS_MAX + 1):
             state.job, state.job_timestamp, state.time_start = "task(1)", f"2026091912{n:04d}", float(n)
             script.process(type("P", (), {})(), True)
-            first = first or state.job_timestamp
+            stamps.append(state.job_timestamp)
         state.job = ""
-        for ts, kept in ((first, True), (state.job_timestamp, False)):
+        for n, ts in enumerate(stamps):
+            kept = n == 0
             path = self.path("log", "images", f"{ts}.png")
             ForgeSave(self.mr)(gradient(), path, types.SimpleNamespace(job_timestamp=ts))  # gallery Save
             self.assertEqual(SECRET_B in raw(path), kept, ts)
