@@ -156,7 +156,8 @@ versioning follows [SemVer](https://semver.org/).
   black, in palette, greyscale and RGB files instead of transparent, and that still image
   showed through where the first frame of the animation does not reach.
 - An **animated PNG or WebP** that cannot be written back as an animation (e.g. on
-  AUTOMATIC1111 an APNG frame shown for 65.5 seconds or more) is listed as an error and left
+  AUTOMATIC1111 an APNG frame, or identical frames in a row, shown for 65.5 seconds or more)
+  is listed as an error and left
   as it is: it was saved as its first frame alone and reported as cleaned, so in overwrite
   mode the animation was lost. Only a GIF still falls back to one clean still frame. On
   AUTOMATIC1111 the same now holds for an animation written as an APNG whose transparency
@@ -469,6 +470,12 @@ versioning follows [SemVer](https://semver.org/).
   (`GRADIO_TEMP_DIR`, by default the `gradio` folder inside the system TEMP folder) and does
   not remove it, not even after a restart: its content has to be deleted by hand if the
   originals must not stay on the PC.
+- Documentation: the README and the description at the top of the source file now say that
+  the web UI also copies into that folder (`GRADIO_TEMP_DIR`), metadata included, every image
+  shown in the **Image Browser**'s gallery (unless its *Use optimized images in the thumbnail
+  interface* setting is on, which is off by default), and that *Delete metadata* does not
+  touch those copies, not even in overwrite mode: the folder has to be emptied by hand also
+  after cleaning images from the Image Browser.
 - Documentation: the README, the description at the top of the source file and the text at
   the top of the tab now say that the **colour profile** is removed too: the ICC profile of
   PNG, JPEG, WEBP and TIFF files and, for a PNG, its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change,

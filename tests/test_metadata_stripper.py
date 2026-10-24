@@ -8120,6 +8120,16 @@ class PublicTexts(Base):
             self.assertTrue(blocks, name)
             self.assertTrue(any(all(w in b for w in ("GRADIO_TEMP_DIR", "metadata included", "restart"))
                                 for b in blocks), name)
+            # The Image Browser's gallery gives the web UI the paths of the originals, which it copies
+            # into the same folder: after "Delete metadata" in overwrite mode the copy keeps the prompt.
+            self.assertTrue(any(all(w in b for w in ("GRADIO_TEMP_DIR", "Image Browser", "gallery",
+                                                     "Use optimized images in the thumbnail interface",
+                                                     "Delete metadata"))
+                                for b in blocks), name)
+        # The overwrite mode, where the README says the Image Browser's index forgets the old
+        # parameters, points to that folder too.
+        block = next(" ".join(b.split()) for b in text_blocks(readme) if "own index (its *EXIF keyword" in b)
+        self.assertIn("GRADIO_TEMP_DIR", block)
         # The characters the web UI keeps are those of the upload's name: after the sentence on the
         # upload folder, "spaces in it" read as the folder.
         block = next(" ".join(b.split()) for b in text_blocks(doc) if "work on uploads" in b)
@@ -8142,10 +8152,25 @@ class PublicTexts(Base):
         # two 16-bit cases.
         listed = text[text.index("PNG, lossless WEBP and TIFF are rewritten losslessly"):text.index("JPEG keeps")]
         # Only a fade of the transparency alone: an opaque fade is cleaned with all its frames.
-        for part in ("AUTOMATIC1111", "a fade", "65.5 seconds", "transparency", "where its colours do not"):
+        for part in ("AUTOMATIC1111", "a fade", "65.5 seconds", "transparency", "where its colours do not",
+                     "identical frames in a row"):
             self.assertIn(part, listed)
         # the error those files get (test_16bit_apng_is_left_as_it_is) uses the same words
         self.assertTrue(self.mr._APNG_DEEP_ERROR.startswith("16-bit animated PNG"))
+
+    def test_docs_name_identical_frames_in_a_row_with_the_apng_duration_limit(self):
+        # Pillow 9.5 merges identical frames in a row into one and sums their durations, so an APNG
+        # with no single frame of 65.5 s is left as it is too: the error said so, the README, the
+        # description at the top of the source file and the text of the tab spoke of one frame only.
+        readme, doc = repo_text("README.md"), self.mr.__doc__
+        for name, text in (("README Security and robustness", readme[readme.index("## Security and robustness"):]),
+                           ("module docstring", doc[doc.index("What is kept"):]),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
+            blocks = [" ".join(b.split()) for b in text_blocks(text) if "65.5" in " ".join(b.split())]
+            self.assertTrue(blocks, name)
+            for block in blocks:
+                self.assertIn("identical frames in a row", block, name)
+        self.assertIn("identical frames in a row", self.mr._APNG_DURATION_ERROR)
 
     def test_pop_up_docs_name_the_gradio_queue_it_needs(self):
         # Gradio 3 (AUTOMATIC1111) shows gr.Warning only with its queue on (helpers.log_message:

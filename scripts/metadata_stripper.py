@@ -136,8 +136,12 @@ Single Image, Batch Process and the PNG Info button work on uploads: they always
 into the dedicated folder, under the name the web UI gave the upload. The web UI keeps each
 uploaded file, metadata included, in its temporary upload folder (GRADIO_TEMP_DIR, by
 default the "gradio" folder inside the system TEMP folder) and does not remove it, not even
-after a restart (on Forge Neo also the image given to PNG Info): delete the content of that
-folder if the originals must not stay on this PC. The web UI keeps only letters, digits,
+after a restart (on Forge Neo also the image given to PNG Info). It also copies there,
+metadata included, every image shown in the Image Browser's gallery (unless its "Use
+optimized images in the thumbnail interface" setting is on, off by default), and "Delete
+metadata" does not touch those copies, not even in overwrite mode: delete the content of
+that folder if the originals must not stay on this PC, also after cleaning images from the
+Image Browser. The web UI keeps only letters, digits,
 ".", "_", "-" and spaces in the name of an upload (the copy of "photo (2).png" is
 "photo 2.png"; a name with nothing left before the extension, e.g. one made only of emoji,
 gives "cleaned.png", "cleaned.jpg", ...). An upload whose name the web UI cut to 200 bytes
@@ -216,8 +220,8 @@ its depth):
     page of a multi-page TIFF, each page
     upright (the PNG Info button: an 8-bit PNG of the first frame, on AUTOMATIC1111 without
     transparency, see 4). An animated PNG or WebP that
-    cannot be written as an animation (e.g. on AUTOMATIC1111 an APNG frame of 65.5 s or
-    more, or an animation written as an APNG whose transparency changes where its colours
+    cannot be written as an animation (e.g. on AUTOMATIC1111 an APNG frame, or identical
+    frames in a row, of 65.5 s or more, or an animation written as an APNG whose transparency changes where its colours
     do not, e.g. a fade: the image library there would lose that change) is reported as an
     error and left as it is; only a GIF becomes one clean frame. Animations and multi-page
     TIFF files with more than 2000 frames or pages, or over about 268 megapixels summed over
@@ -3327,7 +3331,7 @@ def on_ui_tabs():
             "16-bit animated PNG are left as they are and listed as an error, and so is, on "
             "AUTOMATIC1111, an animated PNG that cannot be written back as an animation, e.g. a "
             "fade of its transparency (its see-through parts change where its colours do not) or a "
-            "frame shown for 65.5 seconds or more); JPEG keeps its "
+            "frame (or identical frames in a row) shown for 65.5 seconds or more); JPEG keeps its "
             "original quality; lossy WEBP is re-encoded at high quality (95). The colour profile "
             "(ICC) is removed too, so a photo with a wide-gamut profile may look duller.</p>"
         )

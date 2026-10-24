@@ -186,7 +186,8 @@ modes**:
   parameters of the rewritten images, and the text of the rows removed from its database is
   overwritten in the file, which is then compacted so that no older copy of that text stays
   in it either (if the database is busy, the console says so: older copies may stay until it
-  is compacted).
+  is compacted). The copies of the images shown in the Image Browser's gallery that the web
+  UI keeps in its temporary folder (`GRADIO_TEMP_DIR`, see the note below) are not touched.
 
 The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 (default: `Metadata Removal`).
@@ -219,8 +220,12 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > know their origin). The web UI keeps each uploaded file, metadata included, in its own
 > temporary upload folder (`GRADIO_TEMP_DIR`, by default the `gradio` folder inside the
 > system TEMP folder) and does not remove it, not even after a restart; on Forge Neo this
-> also holds for the image given to PNG Info. Delete the content of that folder if the
-> originals must not stay on this PC. The web UI removes from the name of an uploaded file
+> also holds for the image given to PNG Info. It also copies there, metadata included, every
+> image shown in the Image Browser's gallery (unless its *Use optimized images in the
+> thumbnail interface* setting is on, which is off by default), and *Delete metadata* does
+> not touch those copies, not even in overwrite mode. Delete the content of that folder if the
+> originals must not stay on this PC, also after cleaning images from the Image Browser. The
+> web UI removes from the name of an uploaded file
 > every character that is not a letter, a digit, `.`, `_`, `-` or a space, so the clean copy of
 > `photo (2).png` is `photo 2.png` and that of `a, (b).png` is `a b.png` (a name with nothing
 > left before the extension, e.g. one made only of emoji, gives `cleaned.png`,
@@ -448,8 +453,8 @@ publication) and includes several protections:
   reported as not cleaned.
 - **Animated GIFs**: if the encoder can't save the animation, it falls back to a single
   **still-cleaned** frame (the image never stays with its metadata). An animated PNG or WEBP
-  that can't be saved as an animation (e.g. on AUTOMATIC1111 an APNG frame shown for 65.5
-  seconds or more, or an APNG whose transparency changes where its colours do not, e.g. a
+  that can't be saved as an animation (e.g. on AUTOMATIC1111 an APNG frame, or identical
+  frames in a row, shown for 65.5 seconds or more, or an APNG whose transparency changes where its colours do not, e.g. a
   fade) is instead listed as an error and left as it is.
 - **Paths**: the dedicated folder name is reduced to a simple name, so a wrong value in
   Settings cannot write outside the images root, and a copy suffix that is not a plain name
