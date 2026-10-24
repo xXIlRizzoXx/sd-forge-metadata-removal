@@ -93,7 +93,9 @@ versioning follows [SemVer](https://semver.org/).
   the orientation tag is removed with the rest of the metadata, so
   it is now applied to the pixels (the cleaned image displayed sideways or upside down). A
   16-bit colour PNG is kept bit for bit instead: its tag is removed but its pixels are not
-  turned, so it displays as it is stored.
+  turned, so it displays as it is stored. On AUTOMATIC1111 an AVIF whose rotation is stored
+  only as a rotation box (as Forge Neo writes it) is cleaned as it is stored too, so it may
+  display sideways: the AVIF plugin there does not read that box.
 - An **uncompressed TIFF** (grayscale, palette, RGBA, CMYK or 16-bit grayscale) that its
   EXIF orientation turns sideways keeps its picture on Forge Neo: a single-page one was
   rewritten with scrambled pixels (the Pillow version of Forge Neo misreads such a file when

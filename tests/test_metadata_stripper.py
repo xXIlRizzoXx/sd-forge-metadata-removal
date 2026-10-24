@@ -7,6 +7,7 @@ Nothing is downloaded and nothing is written outside the system temp folder.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import gc
@@ -1295,7 +1296,9 @@ class CoreCleaning(Base):
     def test_avif_rotation_is_applied_to_the_pixels(self):
         # An AVIF photo stored sideways with a rotation box (irot), which browsers always apply,
         # named .jpg/.png/.webp: Pillow's AVIF plugin reports the rotation as the EXIF Orientation
-        # and leaves the pixels as stored, so the cleaned image displayed sideways.
+        # and leaves the pixels as stored, so the cleaned image displayed sideways. The AVIF is
+        # made by the writer of this host: on AUTOMATIC1111 (pillow_avif) the rotation goes into
+        # its EXIF, not into a rotation box (see test_avif_rotation_box_alone_as_forge_neo_writes_it).
         try:
             importlib.import_module("pillow_avif")  # AUTOMATIC1111 registers it at startup
         except ImportError:
@@ -1317,6 +1320,46 @@ class CoreCleaning(Base):
                     with Image.open(dst) as out:
                         self.assertNotIn(0x0112, out.getexif())
                         self.assertEqual(out.size, (20, 40))
+                        self.assertLess(mean_diff(out, expected), 12)
+
+    def test_avif_rotation_box_alone_as_forge_neo_writes_it(self):
+        # The same 40x20 photo with Orientation 6 as written by the AVIF writer of Forge Neo
+        # (Pillow >= 11.3): only a rotation box (irot), no EXIF. Forge Neo's Pillow reads the box
+        # as the Orientation, so the cleaned image stays upright (20x40). The pillow_avif plugin
+        # of AUTOMATIC1111 does not read the box: the image is cleaned as it is stored (40x20),
+        # as the docs say (see test_avif_rotation_docs_name_the_automatic1111_exception).
+        try:
+            importlib.import_module("PIL.AvifImagePlugin")
+            native = True
+        except ImportError:
+            native = False
+            try:
+                importlib.import_module("pillow_avif")  # AUTOMATIC1111 registers it at startup
+            except ImportError:
+                self.skipTest("no AVIF reader here")
+        Image.init()
+        if "AVIF" not in Image.OPEN:
+            self.skipTest("no AVIF reader here")
+        data = base64.b64decode(
+            "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD1bWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAcGljdAAA"
+            "AAAAAAAAAAAAAAAAAAAOcGl0bQAAAAAAAQAAAB5pbG9jAAAAAEQAAAEAAQAAAAEAAAEdAAAAKwAAAChpaW5mAAAA"
+            "AAABAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAAB0aXBycAAAAFRpcGNvAAAAFGlzcGUAAAAAAAAAKAAAABQA"
+            "AAAQcGl4aQAAAAADCAgIAAAADGF2MUOBAAwAAAAAE2NvbHJuY2x4AAEADQAGgAAAAAlpcm90AwAAABhpcG1hAAAA"
+            "AAAAAAEAAQUBAoMEhQAAADNtZGF0EgAKCRgVJ5tEBDQaEDIcRIH9/apAIIIPkAAA3KuvJZg1fphYxbDZmR2Jzw==")
+        self.assertTrue(b"irot" in data and b"Exif" not in data)
+        stored = Image.new("RGB", (40, 20), "white")
+        stored.paste((255, 0, 0), (0, 0, 8, 20))  # a red band on the left
+        expected = stored.transpose(getattr(Image, "Transpose", Image).ROTATE_270) if native else stored
+        for name in ("photo.jpg", "photo.png", "photo.webp"):
+            src = self.path("in", name)
+            with open(src, "wb") as fh:
+                fh.write(data)
+            for dst in (self.path("out", name), src):  # a copy, then in place
+                with self.subTest(dst):
+                    self.mr.strip_file(src, dst)
+                    with Image.open(dst) as out:
+                        self.assertNotIn(0x0112, out.getexif())
+                        self.assertEqual(out.size, expected.size)
                         self.assertLess(mean_diff(out, expected), 12)
 
     def test_colour_key_and_bmp_alpha_are_kept(self):
@@ -7347,6 +7390,24 @@ class PublicTexts(Base):
                     found += 1
                     self.assertTrue("16-bit colour PNG" in " ".join(block.split()), f"{name}: {' '.join(block.split())[:100]}")
         self.assertEqual(found, 3)
+
+    def test_avif_rotation_docs_name_the_automatic1111_exception(self):
+        # The docs said without exception that an AVIF with a rotation named .jpg stays upright:
+        # the AVIF plugin of AUTOMATIC1111 does not read the rotation box that Forge Neo writes,
+        # so there it is cleaned as it is stored (see
+        # test_avif_rotation_box_alone_as_forge_neo_writes_it).
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__),
+                 ("_orientation_turn docstring", self.mr._orientation_turn.__doc__))
+        found = 0
+        for name, text in texts:
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if "AVIF" in block and "rotation" in block:
+                    found += 1
+                    self.assertIn("AUTOMATIC1111", block, f"{name}: {block[:100]}")
+        self.assertEqual(found, 4)
 
     def test_sidecar_docs_say_a_caption_can_be_replaced(self):
         # The docs said a .txt with the image's name, such as a training caption, "is never

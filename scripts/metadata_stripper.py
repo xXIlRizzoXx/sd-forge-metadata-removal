@@ -202,7 +202,8 @@ its depth):
   - The orientation of photos (also the rotation of an AVIF named .jpg): the EXIF
     Orientation is removed with the rest, so
     it is applied to the pixels (not in a 16-bit colour PNG, kept bit for bit: it
-    displays as it is stored).
+    displays as it is stored; nor, on AUTOMATIC1111, in an AVIF whose rotation is only
+    a rotation box, as Forge Neo writes it: the AVIF plugin there does not read it).
   - Every frame of an animation (with its timings and loop; APNG frames as a browser draws
     them, on a canvas that starts clear; in a GIF with transparency, also on AUTOMATIC1111,
     opaque pixels of the colour its see-through ones have, e.g. a black outline, and the
@@ -958,7 +959,9 @@ def _orientation_turn(im: Image.Image):
     Only formats whose decoder leaves the turn to the viewer: Pillow already turns a TIFF
     while decoding it (and Pillow 9.5 still reports the tag afterwards). An AVIF (e.g. one
     named .jpg) has its rotation box reported as the Orientation by Pillow's AVIF plugin, its
-    pixels as stored; pillow_heif turns a HEIF itself.
+    pixels as stored; pillow_heif turns a HEIF itself. The pillow_avif plugin of
+    AUTOMATIC1111 reports only a rotation in the AVIF's EXIF, not the rotation box: such an
+    AVIF is cleaned as it is stored.
     """
     if im.format not in ("JPEG", "MPO", "PNG", "WEBP", "AVIF"):
         return None

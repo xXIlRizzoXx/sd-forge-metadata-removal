@@ -313,7 +313,10 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   `.jpg`): the EXIF orientation is removed with
   the rest of the metadata, so it is applied to the pixels and the image stays upright. The
   exception is a 16-bit colour PNG, which is kept bit for bit: its orientation tag is removed
-  too, but its pixels are not turned, so it displays as it is stored.
+  too, but its pixels are not turned, so it displays as it is stored. On AUTOMATIC1111 an
+  AVIF image named `.jpg`, `.png` or `.webp` whose rotation is stored only as a rotation box
+  (as Forge Neo writes it) is also cleaned as it is stored, so it may display sideways: the
+  AVIF plugin there does not read that box (a rotation in the AVIF's EXIF is applied).
 - **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop (a GIF
   that plays once still plays once, a GIF with transparency keeps its see-through and its
   opaque pixels apart also on AUTOMATIC1111, e.g. a black outline on a see-through
