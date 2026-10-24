@@ -1006,9 +1006,11 @@ class CoreCleaning(Base):
             return zlib.compress((b"\x00" + bytes(colour) * 4) * 4)
 
         red, green, blue = (255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255)
-        # A 70 s slide; then two identical 40 s slides, which Pillow 9.5 merges into one 80 s frame.
+        # A 70 s slide; then two identical 40 s slides, which Pillow 9.5 merges into one 80 s frame;
+        # then a 70 s slide first, with no hidden still image (the first frame counts as well).
         for name, slides in (("slides.png", ((red, 1), (green, 70), (blue, 1))),
-                             ("merged.png", ((red, 1), (green, 40), (green, 40)))):
+                             ("merged.png", ((red, 1), (green, 40), (green, 40))),
+                             ("first.png", ((green, 70), (red, 1), (blue, 1)))):
             data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 6, 0, 0, 0))
                     + png_chunk(b"acTL", struct.pack(">II", 3, 0)) + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B))
             seq = 0
@@ -1305,8 +1307,9 @@ class CoreCleaning(Base):
         # An AVIF photo stored sideways with a rotation box (irot), which browsers always apply,
         # named .jpg/.png/.webp: Pillow's AVIF plugin reports the rotation as the EXIF Orientation
         # and leaves the pixels as stored, so the cleaned image displayed sideways. The AVIF is
-        # made by the writer of this host: on AUTOMATIC1111 (pillow_avif) the rotation goes into
-        # its EXIF, not into a rotation box (see test_avif_rotation_box_alone_as_forge_neo_writes_it).
+        # made by the writer of this host: on AUTOMATIC1111 (pillow_avif) the rotation goes into a
+        # rotation box and also into its EXIF, and its reader reports the EXIF value, not the box
+        # (see test_avif_rotation_box_alone_as_forge_neo_writes_it).
         try:
             importlib.import_module("pillow_avif")  # AUTOMATIC1111 registers it at startup
         except ImportError:
