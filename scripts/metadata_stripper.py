@@ -123,7 +123,8 @@ three modes (an unknown value counts as the default):
     links) is reported (by Batch from Directory with its subfolder, all of them in the
     console): those names still lead to the old file. The Image Browser's
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones
-    (the text of its removed database rows is overwritten in the file).
+    (the text of its removed database rows is overwritten in the file, and the file is then
+    compacted so that no older copy of that text stays in it; a busy database is logged).
 Single Image, Batch Process and the PNG Info button work on uploads: they always save
 into the dedicated folder, under the name the web UI gave the upload. The web UI keeps each
 uploaded file, metadata included, in its temporary upload folder (GRADIO_TEMP_DIR, by
@@ -1544,8 +1545,39 @@ def _image_browser_forget(paths) -> None:
                 # (only this connection: the Image Browser opens a new one for each transaction).
                 cursor.execute("PRAGMA secure_delete = ON")
                 cursor.executemany("DELETE FROM exif_data WHERE file = ?", [(k,) for k in keys])
+            # SQLite may also have left older copies of the same text in the free space of the
+            # file (pages it reorganised while writing the rows, rows the Image Browser itself
+            # deleted and wrote again): the file is rebuilt without them.
+            _image_browser_vacuum(db)
     except Exception as e:  # noqa: BLE001
         _log(f"Image Browser: could not update its index of the old parameters ({e})")
+
+
+_IB_VACUUM_TIMEOUT = 5  # seconds to wait for the Image Browser's database while it is busy
+
+
+def _image_browser_vacuum(db) -> None:
+    """VACUUM the Image Browser's database file (wib_db.db_file) on a new connection, outside
+    its transactions, then let it copy the file back if it works on a temporary copy
+    (--image-browser-tmp-db). Best effort: without that file nothing happens, and a busy or
+    unwritable database is only logged."""
+    db_file = getattr(db, "db_file", None)
+    if not isinstance(db_file, str) or not os.path.isfile(db_file):
+        return
+    try:
+        import sqlite3
+        conn = sqlite3.connect(db_file, timeout=_IB_VACUUM_TIMEOUT)
+        try:
+            conn.isolation_level = None
+            conn.execute("VACUUM")
+        finally:
+            conn.close()
+        backup = getattr(db, "backup_tmp_db", None)
+        if callable(backup):
+            backup()
+    except Exception as e:  # noqa: BLE001
+        _log("Image Browser: could not compact its database, older copies of the removed text "
+             f"may stay in the file until it is compacted ({e})")
 
 
 # Name shown for the section, the tab and the Settings submenu.

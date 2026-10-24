@@ -292,7 +292,10 @@ versioning follows [SemVer](https://semver.org/).
   found them by their old prompt, its sorting used their old parameters, and its database kept
   the prompt, also after a restart. The text of the rows removed from that database is
   overwritten in the file too (SQLite otherwise leaves it in the free space of the file, where
-  a text editor still finds it).
+  a text editor still finds it), and the file is then compacted (`VACUUM`), which also removes
+  the older copies of that text SQLite had already left there (pages it reorganised while the
+  Image Browser wrote its rows, rows it deleted and wrote again on *Rebuild exif cache*). A
+  busy database is left as it is and the console says so.
 - **Copy mode**: images whose name ends with the copy suffix, skipped as clean copies, are
   now counted in the summary, and one that still holds metadata a new cleaning would remove
   while its original is not next to it is named (it was never mentioned); a folder holding

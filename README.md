@@ -178,7 +178,9 @@ modes**:
   left as it is: the summary and the Image Browser button warn about it. The Image Browser's
   own index (its *EXIF keyword search* and the sorting by parameters) forgets the old
   parameters of the rewritten images, and the text of the rows removed from its database is
-  overwritten in the file.
+  overwritten in the file, which is then compacted so that no older copy of that text stays
+  in it either (if the database is busy, the console says so: older copies may stay until it
+  is compacted).
 
 The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 (default: `Metadata Removal`).

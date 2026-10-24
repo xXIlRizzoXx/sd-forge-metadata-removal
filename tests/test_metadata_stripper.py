@@ -6521,6 +6521,99 @@ class UploadsAndButtons(Base):
         self.assertIn("Done.", self.mr.ib_delete_metadata(a)[1])
         self.assertNoSecret(a)
 
+    def test_image_browser_database_keeps_no_older_copy_of_a_forgotten_prompt(self):
+        # Removing the rows overwrote only them: SQLite had already left older copies of the
+        # same text in the free space of the file (pages it reorganised while the Image Browser
+        # wrote one folder listing after another, rows the Image Browser itself deleted and
+        # wrote again on "Rebuild exif cache"), where a text editor still found some prompts.
+        db_file = os.path.join(self.tmp, "ib", "wib.sqlite3")
+        os.makedirs(os.path.dirname(db_file))
+        after_commit = []
+
+        @contextlib.contextmanager
+        def transaction(db=db_file):  # as wib_db.transaction: a new connection each time
+            conn = sqlite3.connect(db, timeout=60)
+            try:
+                conn.isolation_level = None
+                cursor = conn.cursor()
+                cursor.execute("BEGIN")
+                yield cursor
+                cursor.execute("COMMIT")
+            finally:
+                conn.close()
+            for fn in after_commit:
+                fn()
+
+        with transaction() as cursor:
+            cursor.execute("CREATE TABLE exif_data (file TEXT, key TEXT, value TEXT, PRIMARY KEY (file, key))")
+        rnd = random.Random(7)
+        words = "masterpiece best quality 1girl solo long hair smile red fox snow forest night".split()
+        files, keys = [], ("negative_prompt", "Steps", "Sampler", "Seed", "Size", "aesthetic_score")
+        for folder in range(3):  # one listing (one transaction) per date folder
+            with transaction() as cursor:
+                for i in range(folder * 100, folder * 100 + 100):
+                    f = os.path.join(self.tmp, "out", f"2026-10-{folder + 1:02}", f"{i:05}-{1000 + i}.png")
+                    files.append(f)
+                    prompt = f"IBSECRET{i:06}X " + " ".join(rnd.choice(words) for _ in range(rnd.randint(15, 90)))
+                    cursor.execute("INSERT INTO exif_data VALUES (?, ?, ?)", (f, "prompt", prompt))
+                    cursor.executemany("INSERT INTO exif_data VALUES (?, ?, ?)", [(f, k, "20") for k in keys])
+        with transaction() as cursor:  # "Rebuild exif cache": each file deleted and written again
+            for f in files:
+                old = cursor.execute("SELECT value FROM exif_data WHERE file = ? AND key = 'prompt'", (f,)).fetchone()[0]
+                cursor.execute("DELETE FROM exif_data WHERE file = ?", (f,))
+                cursor.execute("INSERT INTO exif_data VALUES (?, ?, ?)", (f, "prompt", old))
+                cursor.executemany("INSERT INTO exif_data VALUES (?, ?, ?)", [(f, k, "1") for k in keys])
+        backup = mock.Mock()  # --image-browser-tmp-db: it copies the file back into its folder
+        browser = types.SimpleNamespace(
+            exif_cache={f: "prompt: ..." for f in files}, aes_cache={f: "0" for f in files},
+            wib_db=types.SimpleNamespace(transaction=transaction, db_file=db_file, backup_tmp_db=backup))
+        loaded = forge_stubs.script_loading.loaded_scripts
+        loaded["extensions/images-browser/scripts/image_browser.py"] = browser
+        self.addCleanup(loaded.clear)
+
+        def readable(numbers):
+            found = {int(n) for n in re.findall(rb"IBSECRET([0-9]{6})X", raw(db_file))}
+            return sorted(found.intersection(numbers))
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.mr._image_browser_forget(files[:100])  # the oldest folder, overwritten clean
+        self.assertEqual(readable(range(100)), [], "older copies of their prompts stay in the database file")
+        self.assertEqual(readable(range(100, 300)), list(range(100, 300)))  # the other images keep theirs
+        with transaction() as cursor:
+            self.assertEqual(cursor.execute("SELECT count(DISTINCT file) FROM exif_data").fetchone()[0], 200)
+        self.assertEqual(backup.call_count, 1)
+        self.assertEqual(out.getvalue(), "")
+        # Database busy (another connection reading it): the rows are removed all the same, the
+        # console says why the file was not compacted, and nothing is raised.
+        lock = []
+
+        def read_lock():  # once: right after the rows are removed, before the VACUUM
+            after_commit.clear()
+            conn = sqlite3.connect(db_file)
+            conn.isolation_level = None
+            conn.execute("BEGIN")
+            conn.execute("SELECT count(*) FROM exif_data").fetchone()
+            lock.append(conn)
+
+        after_commit.append(read_lock)
+        with mock.patch.object(self.mr, "_IB_VACUUM_TIMEOUT", 0.1), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.mr._image_browser_forget(files[100:110])
+        for conn in lock:
+            conn.close()
+        self.assertIn("could not compact its database", out.getvalue())
+        self.assertEqual((browser.exif_cache[files[100]], backup.call_count), ("0", 1))
+        with transaction() as cursor:
+            self.assertEqual(cursor.execute("SELECT count(DISTINCT file) FROM exif_data").fetchone()[0], 190)
+        self.assertEqual(len(lock), 1)
+        # Without a database file (another version of the Image Browser): its rows are removed.
+        del browser.wib_db.db_file
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.mr._image_browser_forget(files[110:120])
+        self.assertEqual(out.getvalue(), "")
+        with transaction() as cursor:
+            self.assertEqual(cursor.execute("SELECT count(DISTINCT file) FROM exif_data").fetchone()[0], 180)
+
     def test_image_browser_info_box_is_emptied_only_when_the_original_is_clean(self):
         # The box shows what the Image Browser read from the selected file (the EXIF of a JPEG
         # or WEBP, a GIF comment, ...): emptying it after a copy was made, or after an error,
