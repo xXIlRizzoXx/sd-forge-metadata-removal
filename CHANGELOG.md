@@ -26,9 +26,11 @@ versioning follows [SemVer](https://semver.org/).
   image saved by *Save a copy of the init image before img2img* no longer keeps that image's
   own comment either (a JPEG or GIF comment, which may hold a prompt and which PNG Info reads
   as one).
-- **Automatic cleaning** of **AVIF/JXL** outputs: they are saved without the prompt; a
-  file in a format the extension cannot rewrite that may still hold metadata is now
-  reported instead of skipped silently.
+- **Automatic cleaning** of **AVIF/JXL** outputs: they are saved without the prompt, also
+  the gallery's *Save* copy in JXL of an image whose gallery file still holds the prompt in
+  its EXIF (the JXL writer copies the EXIF of the image it is given); a file in a format the
+  extension cannot rewrite that may still hold metadata (also EXIF or XMP the web UI did not
+  write) is now reported instead of skipped silently.
 - **Automatic cleaning** with the *number suffix* replace action: the new `-1`, `-2`, …
   file is cleaned, and an older file with the same name is no longer rewritten.
 - The sidecar `.txt` is deleted only when the web UI wrote it for that image: other `.txt`
@@ -83,7 +85,8 @@ versioning follows [SemVer](https://semver.org/).
   page upright also when its EXIF orientation turns it sideways (e.g. a rotated scan): only
   the first page was kept, converted to RGBA, and 16-bit pages turned white.
 - **Photos with an EXIF orientation** (e.g. from a phone, also JPEGs with a second MPF
-  image) stay upright: the orientation tag is removed with the rest of the metadata, so
+  image, and an AVIF image with a rotation named `.jpg`, `.png` or `.webp`) stay upright:
+  the orientation tag is removed with the rest of the metadata, so
   it is now applied to the pixels (the cleaned image displayed sideways or upside down). A
   16-bit colour PNG is kept bit for bit instead: its tag is removed but its pixels are not
   turned, so it displays as it is stored.
@@ -263,7 +266,8 @@ versioning follows [SemVer](https://semver.org/).
   people use the same web UI). The message of a click made meanwhile says that the summary of
   the run going on appears only in the browser tab where it was started (also after a reload
   of that page, the new page never gets it) and that the console logs
-  "Batch from Directory: done" when it ends: click again after that.
+  "Batch from Directory: done" when it ends (every run, also one that cleans nothing): click
+  again after that.
 - **Batch from Directory** in the dedicated-folder mode: the summary names the folder the
   run saved in and whether it kept the subfolder structure, as read when the run started. The
   folder name changed in Settings (or *Recreate the source subfolder structure* turned off)
@@ -336,7 +340,8 @@ versioning follows [SemVer](https://semver.org/).
   another image was selected no longer replaces that image's *Generation Info*. One image is
   cleaned at a time: a click while another image is still being cleaned (e.g. a large PNG)
   now says that the selected image was NOT cleaned, naming the one still being cleaned, also
-  as a pop-up (AUTOMATIC1111 shows pop-ups only with its Gradio queue, not when launched with
+  as a pop-up (a click again on the image being cleaned says that it is still being cleaned;
+  AUTOMATIC1111 shows pop-ups only with its Gradio queue, not when launched with
   `--no-gradio-queue`). Such a click showed "Cleaning metadata…" but cleaned nothing, and the
   earlier image's "Done." then stood under the one selected meanwhile, which kept its prompt.
   The **PNG Info** button's message and download go when another image is loaded, also while

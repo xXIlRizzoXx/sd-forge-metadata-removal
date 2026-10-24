@@ -97,7 +97,8 @@ The extension works in **four places**:
    another one; an image in a format it cannot clean (e.g. AVIF) is left as it is, and the
    message says so. One image is cleaned at a time: a click while another image is still
    being cleaned (e.g. a large PNG) starts nothing and says that the selected image was NOT
-   cleaned, also as a pop-up (click again when the message of the other image appears).
+   cleaned, also as a pop-up (click again when the message of the other image appears); a
+   click again on the image being cleaned says that it is still being cleaned.
 
 4. **"Remove metadata" button in the PNG Info tab**
    Below the *Source* image: cleans the uploaded image and offers it as a **clean
@@ -302,7 +303,8 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   colour. Any animated GIF may also grow, many times over (more than ten times): above all
   one with transparency, and on AUTOMATIC1111 also one without transparency that stores only
   the pixels that change between frames (e.g. made with a recent Pillow).
-- The **orientation** of photos (e.g. from a phone): the EXIF orientation is removed with
+- The **orientation** of photos (e.g. from a phone, or the rotation of an AVIF image named
+  `.jpg`): the EXIF orientation is removed with
   the rest of the metadata, so it is applied to the pixels and the image stays upright. The
   exception is a 16-bit colour PNG, which is kept bit for bit: its orientation tag is removed
   too, but its pixels are not turned, so it displays as it is stored.

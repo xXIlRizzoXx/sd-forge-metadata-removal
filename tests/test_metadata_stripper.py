@@ -1290,6 +1290,33 @@ class CoreCleaning(Base):
         with Image.open(dst) as out:
             self.assertTrue(out.convert("RGB").tobytes() == stored.transpose(turns[6]).tobytes())
 
+    def test_avif_rotation_is_applied_to_the_pixels(self):
+        # An AVIF photo stored sideways with a rotation box (irot), which browsers always apply,
+        # named .jpg/.png/.webp: Pillow's AVIF plugin reports the rotation as the EXIF Orientation
+        # and leaves the pixels as stored, so the cleaned image displayed sideways.
+        try:
+            importlib.import_module("pillow_avif")  # AUTOMATIC1111 registers it at startup
+        except ImportError:
+            pass
+        Image.init()
+        if "AVIF" not in Image.SAVE:
+            self.skipTest("no AVIF writer here")
+        stored = Image.new("RGB", (40, 20), "white")
+        stored.paste((255, 0, 0), (0, 0, 8, 20))  # a red band on the left
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        expected = stored.transpose(getattr(Image, "Transpose", Image).ROTATE_270)  # the band on top
+        for name in ("photo.jpg", "photo.png", "photo.webp"):
+            src = self.path("in", name)
+            stored.save(src, format="AVIF", exif=exif.tobytes(), quality=95)
+            for dst in (self.path("out", name), src):  # a copy, then in place
+                with self.subTest(dst):
+                    self.mr.strip_file(src, dst)
+                    with Image.open(dst) as out:
+                        self.assertNotIn(0x0112, out.getexif())
+                        self.assertEqual(out.size, (20, 40))
+                        self.assertLess(mean_diff(out, expected), 12)
+
     def test_colour_key_and_bmp_alpha_are_kept(self):
         # Optimized logos store their transparency as a PNG tRNS colour key (RGB or grayscale),
         # not as an alpha channel: it was dropped and the key colour became visible.
@@ -2474,6 +2501,80 @@ class AutoClean(Base):
             fn(params)
         self.assertEqual(p._mr_failed, [])
         self.done(p, script)
+        self.assertEqual(forge_stubs.WARNINGS, [])
+
+    def gallery_image_with_exif(self, name):
+        """The image the gallery's Save hands the web UI: opened from the gallery's file, whose
+        EXIF holds the prompt (e.g. an image of the hires-fix Upscale button clicked with the
+        checkbox off, after a generation with it on). Returns (opened image, gallery p)."""
+        self.start_job()
+        self.make_p(True)
+        self.end_job()
+        src = self.out("txt2img-images", name)
+        gradient().save(src, format="JPEG", exif=exif_bytes(), quality=90)
+        im = Image.open(src)
+        self.addCleanup(im.close)
+        self.assertIn("exif", im.info)
+        return im, types.SimpleNamespace(job_timestamp=self.TS)
+
+    def test_save_copy_in_a_format_not_rewritten_here_drops_the_exif_of_the_gallery_file(self):
+        # Forge Neo, Image Format jxl: the web UI saves with exif=None once the infotext is dropped,
+        # and pillow-jxl-plugin then writes im.getexif(), the EXIF of the gallery's file: the Save
+        # copy kept the prompt, and the console said it was saved without metadata.
+        im, gallery = self.gallery_image_with_exif("00000-1-x.jpg")
+        path = self.out("log", "images", "00000-1-x.jxl")
+        params = forge_stubs.ImageSaveParams(im, gallery, path, {"parameters": SECRET})
+        for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
+            fn(params)
+        self.assertNotIn("exif", im.info)
+        exif = im.getexif()  # what that writer copies when it is given no EXIF
+        im.convert("RGB").save(path, format="JPEG", exif=exif.tobytes() if exif else b"")
+        with contextlib.redirect_stdout(io.StringIO()) as console:
+            for fn in forge_stubs.REGISTERED.get("on_image_saved", []):
+                fn(params)
+        self.assertNoPromptBytes(path)
+        self.assertIn("was saved without metadata", console.getvalue())
+        self.assertEqual(forge_stubs.WARNINGS, [])
+        # With the checkbox off for that generation the image keeps its EXIF.
+        other, _gallery = self.gallery_image_with_exif("00001-1-x.jpg")
+        params = forge_stubs.ImageSaveParams(other, types.SimpleNamespace(job_timestamp="20260919130000"),
+                                             self.out("log", "images", "00001-1-x.jxl"), {"parameters": SECRET})
+        for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
+            fn(params)
+        self.assertIn("exif", other.info)
+
+    def test_file_not_rewritten_here_that_still_holds_exif_is_reported(self):
+        # The JXL writer rebuilds a JPEG opened from a file with all its bytes (EXIF included):
+        # a file the extension cannot rewrite is said to be clean only if it holds no EXIF or XMP.
+        p, script = self.make_p(True)
+        path = self.out("txt2img-images", "00010-123.jxl")
+        params = forge_stubs.ImageSaveParams(gradient(), p, path, {"parameters": SECRET})
+        for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
+            fn(params)
+        gradient().save(path, format="JPEG", exif=exif_bytes())  # read by its content
+        with contextlib.redirect_stdout(io.StringIO()) as console:
+            for fn in forge_stubs.REGISTERED.get("on_image_saved", []):
+                fn(params)
+        self.assertNotIn("was saved without metadata", console.getvalue())
+        self.assertEqual(p._mr_failed, [path])
+        self.done(p, script)
+        self.assertEqual(len(forge_stubs.WARNINGS), 1)
+
+    def test_real_jxl_save_copy_of_a_gallery_file_holds_no_prompt(self):
+        self.plugin_or_skip(".jxl", "pillow_jxl")  # Forge Neo
+        self.start_job()
+        self.make_p(True)
+        self.end_job()
+        src = self.out("txt2img-images", "00002-1.jxl")
+        gradient().save(src, exif=exif_bytes())
+        with Image.open(src) as im:
+            self.assertIn(SECRET_B, im.info.get("exif", b""))
+            path = self.out("log", "images", "00002-1.jxl")
+            with contextlib.redirect_stdout(io.StringIO()):
+                ForgeSave(self.mr)(im, path, types.SimpleNamespace(job_timestamp=self.TS))
+        self.assertNoPromptBytes(path)
+        with Image.open(path) as out:
+            self.assertEqual(len(out.getexif()), 0)
         self.assertEqual(forge_stubs.WARNINGS, [])
 
     # ---- "number suffix" replace action: params.filename is not the file written
@@ -4048,6 +4149,11 @@ class BatchFromDirectory(Base):
         for name in ("My Clean Images", "v1.5 clean", "Pulite è ok", "COM10", "CONSOLE"):
             self.opts.mr_folder_name = name
             self.assertEqual(os.path.basename(self.mr._extension_dir()), name)
+        # Trailing dots and spaces are dropped (Windows would drop them from the folder it
+        # creates), the rest of the name is kept, as the README says: not the default name.
+        for name, kept in (("Clean.", "Clean"), ("Clean. .", "Clean"), ("v1.5 clean..", "v1.5 clean")):
+            self.opts.mr_folder_name = name
+            self.assertEqual(os.path.basename(self.mr._extension_dir()), kept, repr(name))
 
     def test_folder_name_too_long_or_taken_by_a_file_falls_back_to_the_default(self):
         # A name longer than a folder name can be (e.g. a prompt pasted into the box by mistake),
@@ -5845,6 +5951,56 @@ class UploadsAndButtons(Base):
                 chain[1]["fn"](src_b)
         self.assertIn("Cleaning metadata", chain[0]["fn"](src_b))
 
+    def test_image_browser_click_again_on_the_image_being_cleaned(self):
+        # A second click on the image being cleaned (a large PNG: the button seems to do nothing)
+        # said "a.png was NOT cleaned: another image (a.png) is still being cleaned", while a.png
+        # was being cleaned and got its "Done." soon after. An image with the same name in
+        # another folder (00001-1234.png in every date folder) is another image.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        src_a = self.path("lib", "2026-10-01", "a&a.png")
+        twin = self.path("lib", "2026-10-02", "a&a.png")
+        for src in (src_a, twin):
+            gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        button, status_html, info, name = self.image_browser_tab()
+        chain = button.events[0].calls
+        running, go_on, got = threading.Event(), threading.Event(), {}
+        real = self.mr.ib_delete_metadata
+
+        def paused(path):  # the clean of A stops until released
+            if path == src_a:
+                running.set()
+                self.assertTrue(go_on.wait(20))
+            return real(path)
+
+        with mock.patch.object(self.mr, "ib_delete_metadata", paused), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            run_a = threading.Thread(target=lambda: got.setdefault("a", chain[1]["fn"](src_a)))
+            run_a.start()
+            try:
+                self.assertTrue(running.wait(20))
+                same = (chain[0]["fn"](src_a), chain[1]["fn"](src_a)[1],
+                        chain[0]["fn"](os.path.join(os.path.dirname(src_a), ".", "a&a.png")))
+                toasts = list(forge_stubs.WARNINGS)
+                del forge_stubs.WARNINGS[:]
+                first_twin = chain[0]["fn"](twin)
+            finally:
+                go_on.set()
+                run_a.join(20)
+            self.assertFalse(run_a.is_alive())
+        for message in same + tuple(toasts):
+            self.assertNotIn("NOT cleaned", message)
+            self.assertNotIn("another image", message)
+            self.assertIn("a&amp;a.png", message)
+            self.assertIn("still being cleaned", message)
+        self.assertEqual(len(toasts), 2)  # a pop-up for each faded first step
+        self.assertIn("Done.", got["a"][1])
+        self.assertNoSecret(src_a)
+        # the image with the same name in another folder was not cleaned, and is said not to be
+        self.assertIn("<code>a&amp;a.png</code> was NOT cleaned: another image", first_twin)
+        self.assertEqual(len(forge_stubs.WARNINGS), 1)
+        self.assertIn("a&amp;a.png was NOT cleaned: another image", forge_stubs.WARNINGS[0])
+        self.assertIn(SECRET_B, raw(twin))
+
     def test_pnginfo_message_and_download_go_when_another_image_is_loaded(self):
         # Also when the clean is still running: the change event hid the message and the download
         # at once, but a clean of a large image (seconds) ended later and put "Done. Saved ... as
@@ -6149,6 +6305,41 @@ class UploadsAndButtons(Base):
         self.assertIn("Cleaning metadata", chain[0]["fn"]())
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertIn("Done.", self.mr.clean_directory(dir_b, False))
+
+    def test_every_batch_from_directory_run_logs_its_end(self):
+        # A click made meanwhile says the console logs "Batch from Directory: done" when the run
+        # ends: only a run that cleaned images did. One that checks thousands of copies named like
+        # clean copies, or scans a large tree without a supported image, ended in silence.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        copies = os.path.dirname(self.path("only-copies", "x"))
+        gradient().save(os.path.join(copies, "x_clean.png"))  # no original next to it
+        empty = os.path.dirname(self.path("no-images", "notes.txt"))
+        with open(os.path.join(empty, "notes.txt"), "w", encoding="utf8") as fh:
+            fh.write("not an image")
+        normal = os.path.dirname(self.path("normal", "x"))
+        gradient().save(os.path.join(normal, "a.png"), pnginfo=png_info(parameters=SECRET))
+        runs = [(copies, False, "No images to clean here"), (empty, True, "No supported images found"),
+                (os.path.join(self.tmp, "nope"), False, "not found"), ("", False, "Please enter"),
+                (normal, False, "Done.")]
+        for folder, recursive, shown in runs:
+            with self.subTest(folder=folder), contextlib.redirect_stdout(io.StringIO()) as console:
+                self.assertIn(shown, self.mr.clean_directory(folder, recursive))
+                self.assertEqual(console.getvalue().count("Batch from Directory: done"), 1, console.getvalue())
+                self.assertFalse(self.mr._DIR_LOCK.locked())
+        # also a run stopped by an unexpected error
+        with mock.patch.object(self.mr, "_collect_folder_files", side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stdout(io.StringIO()) as console:
+            with self.assertRaises(RuntimeError):
+                self.mr.clean_directory(normal, False)
+        self.assertEqual(console.getvalue().count("Batch from Directory: done"), 1)
+        # and one disabled by --hide-ui-dir-config
+        forge_stubs.CMD_OPTS.hide_ui_dir_config = True
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as console:
+                self.assertIn("--hide-ui-dir-config", self.mr.clean_directory(normal, False))
+        finally:
+            forge_stubs.CMD_OPTS.hide_ui_dir_config = False
+        self.assertEqual(console.getvalue().count("Batch from Directory: done"), 1)
 
     def test_click_while_a_folder_is_being_cleaned_is_said_in_a_pop_up(self):
         # The box of that click is still "pending" for the run going on (faded, under its progress
@@ -7480,6 +7671,11 @@ class PublicTexts(Base):
             self.assertTrue(blocks, name)
             self.assertTrue(any(all(w in b for w in ("GRADIO_TEMP_DIR", "metadata included", "restart"))
                                 for b in blocks), name)
+        # The characters the web UI keeps are those of the upload's name: after the sentence on the
+        # upload folder, "spaces in it" read as the folder.
+        block = next(" ".join(b.split()) for b in text_blocks(doc) if "work on uploads" in b)
+        self.assertNotIn("spaces in it", block)
+        self.assertIn('"-" and spaces in the name of an upload', block)
 
     def test_tab_intro_names_the_files_left_as_they_are_and_the_colour_profile(self):
         # The text at the top of the tab, the first one a user reads, named only the 16-bit colour

@@ -75,7 +75,7 @@ What it adds:
      is left as it is and the message says so). The message names the image and goes
      when another image is selected. One image at a time: a click while another image is
      still being cleaned starts nothing and says the selected image was NOT cleaned (also
-     as a pop-up).
+     as a pop-up; a click again on that image says it is still being cleaned).
 
   4) A "Remove metadata" button in the PNG Info tab, below the source image: it saves
      an 8-bit PNG of the first frame of the uploaded image as the web UI decoded it (the
@@ -129,8 +129,8 @@ into the dedicated folder, under the name the web UI gave the upload. The web UI
 uploaded file, metadata included, in its temporary upload folder (GRADIO_TEMP_DIR, by
 default the "gradio" folder inside the system TEMP folder) and does not remove it, not even
 after a restart (on Forge Neo also the image given to PNG Info): delete the content of that
-folder if the originals must not stay on this PC. The web UI keeps only
-letters, digits, ".", "_", "-" and spaces in it (the copy of "photo (2).png" is
+folder if the originals must not stay on this PC. The web UI keeps only letters, digits,
+".", "_", "-" and spaces in the name of an upload (the copy of "photo (2).png" is
 "photo 2.png"; a name with nothing left before the extension, e.g. one made only of emoji,
 gives "cleaned.png", "cleaned.jpg", ...). An upload whose name the web UI cut to 200 bytes
 (a long one loses its .png or .jpg) is cleaned by the format read from the file (only the
@@ -193,7 +193,8 @@ its depth):
     colour); any animated GIF may also grow, many times over (more than ten times),
     above all one with transparency and, on AUTOMATIC1111, also one without that stores
     only the pixels that change between frames.
-  - The orientation of photos: the EXIF Orientation is removed with the rest, so
+  - The orientation of photos (also the rotation of an AVIF named .jpg): the EXIF
+    Orientation is removed with the rest, so
     it is applied to the pixels (not in a 16-bit colour PNG, kept bit for bit: it
     displays as it is stored).
   - Every frame of an animation (with its timings and loop; APNG frames as a browser draws
@@ -949,9 +950,11 @@ def _orientation_turn(im: Image.Image):
 
     The tag is removed with the rest of the metadata, so the pixels are turned instead.
     Only formats whose decoder leaves the turn to the viewer: Pillow already turns a TIFF
-    while decoding it (and Pillow 9.5 still reports the tag afterwards).
+    while decoding it (and Pillow 9.5 still reports the tag afterwards). An AVIF (e.g. one
+    named .jpg) has its rotation box reported as the Orientation by Pillow's AVIF plugin, its
+    pixels as stored; pillow_heif turns a HEIF itself.
     """
-    if im.format not in ("JPEG", "MPO", "PNG", "WEBP"):
+    if im.format not in ("JPEG", "MPO", "PNG", "WEBP", "AVIF"):
         return None
     try:
         t = getattr(Image, "Transpose", Image)  # Image.Transpose: Pillow >= 9.1
@@ -2174,8 +2177,15 @@ def _on_before_image_saved(params):
     own = getattr(params.image, "info", None)
     if isinstance(own, dict):
         # Pillow's JPEG writer copies the image's own comment (e.g. of an img2img input image
-        # saved by "Save a copy of the init image") into the JPG copy of large images.
+        # saved by "Save a copy of the init image") into the JPG copy of large images; the JXL
+        # writer (pillow-jxl-plugin), given exif=None, writes im.getexif(): the EXIF of the file a
+        # gallery's Save copy was opened from.
         own.pop("comment", None)
+        own.pop("exif", None)
+        try:
+            params.image.getexif().clear()  # what Pillow already read (e.g. opening a JPEG)
+        except Exception:
+            pass
     # A file already at the target must be replaced by this save, or it is left alone: with
     # the "number suffix" replace action the webui writes "<name>-N" (the first free N)
     # without updating params.filename (AUTOMATIC1111 not even image.already_saved_as).
@@ -2196,6 +2206,17 @@ def _file_sig(path):
     except (OSError, TypeError, ValueError):
         return None
     return st.st_mtime_ns, st.st_size, st.st_ino
+
+
+def _unrewritable_metadata(path):
+    """A file in a format not rewritten here (e.g. AVIF/JXL) that Pillow can open: True if it
+    holds EXIF tags besides the orientation, XMP or a comment. False if it cannot be read."""
+    try:
+        with Image.open(path) as im:
+            return (any(tag != 0x0112 for tag in im.getexif())
+                    or any(im.info.get(key) for key in ("xmp", "XML:com.adobe.xmp", "comment")))
+    except Exception:
+        return False
 
 
 def _on_image_saved(params):
@@ -2232,8 +2253,11 @@ def _on_image_saved(params):
         return
     _sidecar_txt(params, path)
     if not _is_supported(path):
-        # Not rewritable here (e.g. AVIF/JXL): clean only if the webui wrote no infotext.
-        if hasattr(params, "_mr_info") and all(v is None for v in (params.pnginfo or {}).values()):
+        # Not rewritable here (e.g. AVIF/JXL): clean only if the webui wrote no infotext, and the
+        # file holds no EXIF or XMP of its own (the JXL writer rebuilds a JPEG opened from a file
+        # with all its bytes).
+        if (hasattr(params, "_mr_info") and all(v is None for v in (params.pnginfo or {}).values())
+                and not _unrewritable_metadata(path)):
             _log(f"auto-clean: {os.path.basename(path)} was saved without metadata")
         else:
             _auto_clean_failed(p, path, "format not supported")
@@ -2629,6 +2653,7 @@ def clean_batch(file_paths, progress=gr.Progress()):
 # the same time.
 _DIR_LOCK = threading.Lock()
 _DIR_RUNNING = [""]  # the folder being cleaned ("" while its run is still starting)
+_DIR_ENDED = [False]  # the run going on has logged its "done" line with its counts
 # Also for a click from another tab, or after the page was reloaded: the summary of that run
 # goes only to the page that started it (Gradio keeps running the function of a closed page).
 _DIR_BUSY_TAIL = ("its summary appears only in the browser tab where it was started (the console "
@@ -2675,9 +2700,14 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
     """
     if not _DIR_LOCK.acquire(blocking=False):
         return _dir_busy()
+    _DIR_ENDED[0], failed = False, True
     try:
-        return _clean_directory(input_dir, recursive, progress)
+        result = _clean_directory(input_dir, recursive, progress)
+        failed = False
+        return result
     finally:
+        if not _DIR_ENDED[0]:  # every run ends with the line _DIR_BUSY_TAIL names
+            _log("Batch from Directory: done — " + ("stopped by an error." if failed else "no image cleaned."))
         _DIR_RUNNING[0] = ""
         _DIR_LOCK.release()
 
@@ -2853,6 +2883,7 @@ def _clean_directory(input_dir, recursive, progress):
     progress(1.0, desc="Done")
     again = f" ({reused} already there)" if reused else ""
     _log(f"Batch from Directory: done — {ok}/{n} cleaned{again}, {len(errors)} error(s).")
+    _DIR_ENDED[0] = True
 
     return _dir_report(ok, errors, residual, mode, suffix, len(files), reused, skipped, unreadable, input_dir,
                        sidecars=sidecars, copies=len(copies), dirty=dirty, linked=linked, damaged=damaged,
@@ -3387,14 +3418,24 @@ def ib_delete_metadata(img_file_name):
 # cleaning step of such a click without a word (its first step still runs), and the message of
 # the earlier image then stood under the one selected meanwhile, which kept its prompt.
 _IB_LOCK = threading.Lock()
-_IB_RUNNING = [""]  # the file name of the image being cleaned
+_IB_RUNNING = [""]  # the path of the image being cleaned
+
+
+def _ib_key(path):
+    """The form of an image's path that tells whether two clicks are on the same file."""
+    return os.path.normcase(os.path.abspath(path)) if isinstance(path, str) and path else ""
 
 
 def _ib_busy(img_file_name, toast=False):
     """Image Browser button: the message for a click while another image is still being cleaned
-    (also as a pop-up with toast, see _toast)."""
+    (also as a pop-up with toast, see _toast). A click again on the image being cleaned is told
+    to wait for its message (an image with the same name in another folder is another image)."""
     name = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
-    other = _IB_RUNNING[0]
+    other = os.path.basename(_IB_RUNNING[0])
+    if name and _ib_key(img_file_name) == _ib_key(_IB_RUNNING[0]):
+        if toast:
+            _toast("{} is still being cleaned: wait for its message.", name)
+        return _msg(f"<code>{html.escape(name)}</code> is still being cleaned: wait for its message.", "info")
     if toast:
         _toast(("{} was" if name else "This image was") + " NOT cleaned: another image"
                + (" ({})" if other else "") + " is still being cleaned. Wait for its message, then "
@@ -3418,7 +3459,7 @@ def _ib_clean(img_file_name):
     if not _IB_LOCK.acquire(blocking=False):
         return None, _ib_busy(img_file_name)
     try:
-        _IB_RUNNING[0] = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
+        _IB_RUNNING[0] = img_file_name if isinstance(img_file_name, str) else ""
         box, msg = ib_delete_metadata(img_file_name)
     finally:
         _IB_RUNNING[0] = ""
