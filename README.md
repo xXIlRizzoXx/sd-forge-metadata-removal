@@ -97,8 +97,10 @@ The extension works in **four places**:
    another one; an image in a format it cannot clean (e.g. AVIF) is left as it is, and the
    message says so. One image is cleaned at a time: a click while another image is still
    being cleaned (e.g. a large PNG) starts nothing and says that the selected image was NOT
-   cleaned, also as a pop-up (click again when the message of the other image appears); a
-   click again on the image being cleaned says that it is still being cleaned.
+   cleaned, also as a pop-up; a click again on the image being cleaned says that it is still
+   being cleaned. The message of the image being cleaned appears only in the browser tab where
+   its cleaning was started (not in another tab, nor after the page was reloaded): click again
+   when it appears there, or when the console logs `Image Browser: done`.
 
 4. **"Remove metadata" button in the PNG Info tab**
    Below the *Source* image: cleans the uploaded image and offers it as a **clean
@@ -109,7 +111,9 @@ The extension works in **four places**:
    named `cleaned.png` (`cleaned_1.png`, …), because that web UI does not pass the upload's
    name. Use *Single Image* to keep the original format, every frame of an animation, the
    transparency and the bit depth. The message and the download go when another image is
-   loaded, also when that happens while the previous one is still being cleaned.
+   loaded, also when that happens while the previous one is still being cleaned: a click on
+   the button meanwhile does nothing (the web UI ignores it while the previous clean runs), and
+   the message then says that the new image was not cleaned: click *Remove metadata* again.
 
 ## Where cleaned images are saved (a single setting)
 
@@ -367,7 +371,10 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
   hand, or set through the API) counts as the default.
 - **Dedicated folder name** created in the images root (default `Metadata Removal`). A
   junction or a symlink you put in the images root under that name (e.g. to keep the copies
-  on another disk) is followed, whatever the name. A value that is not text (e.g. a number
+  on another disk) is followed, whatever the name. While it leads nowhere (e.g. that disk is
+  disconnected), *Batch from Directory* and the Image Browser button clean nothing and say so,
+  and *Single Image*, *Batch Process* and the PNG Info button save into a temporary folder and
+  say why. A value that is not text (e.g. a number
   in `config.json` edited by hand, or set through the API) counts as the default. On
   Windows, a name Windows cannot create (with a character such as `:` or `?`, or a device
   name such as `NUL`) falls back to the default, and trailing dots and spaces are dropped.

@@ -75,7 +75,9 @@ What it adds:
      is left as it is and the message says so). The message names the image and goes
      when another image is selected. One image at a time: a click while another image is
      still being cleaned starts nothing and says the selected image was NOT cleaned (also
-     as a pop-up; a click again on that image says it is still being cleaned).
+     as a pop-up; a click again on that image says it is still being cleaned; the message of
+     the image being cleaned appears only in the browser tab that started its cleaning, and
+     the console logs "Image Browser: done" when it ends).
 
   4) A "Remove metadata" button in the PNG Info tab, below the source image: it saves
      an 8-bit PNG of the first frame of the uploaded image as the web UI decoded it (the
@@ -84,7 +86,8 @@ What it adds:
      .png extension (cleaned.png when the web UI does not pass the name, as for an upload on
      AUTOMATIC1111), into the dedicated folder, and offers it for download. Single Image
      keeps the format, every frame, the transparency and the bit depth. The message and the
-     download go when another image is loaded (also the result of a clean still running then).
+     download go when another image is loaded (also the result of a clean still running then,
+     which says that the new image was not cleaned: a click meanwhile is dropped by Gradio).
 
 Where are cleaned images saved? For ON-DISK operations (Batch from Directory and the
 Image Browser button) a single setting in Settings → Metadata Removal chooses one of
@@ -99,12 +102,14 @@ three modes (an unknown value counts as the default):
     button on an image already in the dedicated folder makes no new copy of it (one that
     still holds metadata a cleaning would remove gets a clean copy: see _removable_metadata for
     what is looked at; text hidden inside the compressed image data is not). A junction or
-    symlink the user put in the images root under the folder's name is followed.
+    symlink the user put in the images root under the folder's name is followed; while it
+    leads nowhere (e.g. a disconnected drive) these operations clean nothing and say so, and
+    Single Image, Batch Process and the PNG Info button use a temporary folder and say why.
   - "Save a clean copy in the same folder": the copy has a suffix in its name (a file already
     under that name is replaced only when it can be a clean copy made here: one with metadata
-    of its own, or on Windows one named so in another letter case, is reported as an error and
-    left as it is, and no copy is made). Images whose name ends with the suffix are treated
-    as clean copies (the summary counts them
+    of its own, one that cannot be read, or on Windows one named so in another letter case, is
+    reported as an error and left as it is, and no copy is made). Images whose name ends with
+    the suffix are treated as clean copies (the summary counts them
     and names any that still holds metadata a new cleaning would remove, or that cannot be
     read, without its original next to it; the Image Browser button makes no copy of a clean
     copy, but one that holds such metadata or cannot be read is copied clean or reported as an error; text
@@ -1687,6 +1692,31 @@ def _ensure_output_dir():
         return _FALLBACK_DIR[0]
 
 
+def _dedicated_folder_problem(out_dir):
+    """The dedicated folder exists only as a link (e.g. a junction or symlink the user put in the
+    images root to keep the copies on another disk) to a location that is not there now, such as
+    a disconnected drive: no folder can be created under that name. The HTML to say so, else ""."""
+    try:
+        if not os.path.lexists(out_dir) or os.path.isdir(out_dir):
+            return ""
+    except (OSError, ValueError):
+        return ""
+    return (f"The dedicated folder <code>{html.escape(out_dir)}</code> is not available: it is a link to a "
+            "location that does not exist (e.g. a disconnected drive). Connect it, or change the folder name "
+            "in Settings → Metadata Removal.")
+
+
+def _fallback_note(out_dir):
+    """Single Image / Batch Process / PNG Info: a line saying why their files went to the temporary
+    folder of _ensure_output_dir instead of the dedicated folder ("" when they did not)."""
+    if not (_FALLBACK_DIR and out_dir == _FALLBACK_DIR[0]):
+        return ""
+    ext_dir = _extension_dir()
+    why = (_dedicated_folder_problem(ext_dir)
+           or f"The dedicated folder <code>{html.escape(ext_dir)}</code> could not be created.")
+    return f"<br>{why} A temporary folder was used instead."
+
+
 def _disk_dst(src_path: str, mode: str, suffix: str, used=None) -> str:
     """Destination path on disk based on the mode chosen in Settings.
 
@@ -1734,8 +1764,13 @@ def _copy_taken(dst: str, suffix: str, listed=None):
         except OSError:
             listed = {}
     name = os.path.basename(listed.get(os.path.normcase(dst)) or "")
-    if os.path.splitext(name)[0].endswith(suffix) and _removable_metadata(dst) == []:
-        return None
+    if os.path.splitext(name)[0].endswith(suffix):
+        found = _removable_metadata(dst)
+        if found == []:
+            return None
+        if found is None:  # unknown (e.g. an empty or damaged file), never "nothing to remove"
+            return (f"its clean copy would replace {name}, a file that cannot be read (e.g. empty or "
+                    "damaged), so both are left as they are; remove or rename that file to make the copy")
     return (f"its clean copy would replace {name or os.path.basename(dst)}, an image this extension did not "
             "make (it holds metadata of its own, or its name differs only in letter case), so both are left "
             "as they are; rename that image to make the copy")
@@ -1975,25 +2010,21 @@ class MetadataRemovalScript(scripts.Script):
                 value=False,
                 label="Strip metadata from saved images",
             )
+            # Short: the details are in the README. Wan videos exist only on a host with a videos
+            # setting (Forge Neo; see _video_folder).
+            video = getattr(shared.opts, "outdir_videos", None) is not None
             gr.HTML(
                 "<div style='opacity:.7;font-size:.9em;line-height:1.4'>"
-                "When enabled, every image (and video) generated in this tab is saved without "
-                "prompt, parameters or any other data readable by «PNG Info» "
-                "(the file is cleaned in place). Leave it off to save normally. "
-                "File and folder names are not changed: the default name holds the seed and, with some "
-                "Saving settings (e.g. images not saved to a subdirectory), the prompt's words too. "
-                "A prompt hidden in the pixels themselves (a stealth infotext) cannot be removed: "
-                "such an image is reported below the gallery. "
-                "Copies made later with the gallery's Save and Zip buttons are clean only for the last "
-                f"{_MR_JOBS_MAX} generations made with this on since the web UI started; the log.csv "
-                "those buttons write still holds the prompt, and so does the params.txt the web UI "
-                "rewrites in its own folder at every generation (unless it is launched with "
-                "--no-prompt-history, which only stops it from writing that file: delete the one "
-                "already there). With a Wan video model (Forge Neo) and the save_txt setting on "
-                "(Write infotext to a text file next to every generated image), the .txt written next "
-                "to the video still holds the prompt: it is not removed (named without the video's "
-                "number, for example -1234.txt next to 00005-1234.mp4, when an ascending number is added to "
-                "file names, the default).</div>"
+                "When enabled, every image" + (" and video" if video else "") + " generated in this tab "
+                "is saved without prompt, parameters or other data readable by «PNG Info». Leave it off "
+                "to save normally. File names are not changed (they can hold the seed and the prompt's "
+                "words). A prompt hidden in the pixels (stealth infotext) cannot be removed, only "
+                "reported below the gallery. The gallery's Save and Zip copies are clean only for the "
+                f"last {_MR_JOBS_MAX} generations made with this on; the log.csv they write and "
+                "params.txt keep the prompt. "
+                + ("With save_txt on, the .txt next to a Wan video keeps the prompt: it is not removed. "
+                   if video else "")
+                + "Details: see the README.</div>"
             )
         return [enabled]
 
@@ -2216,6 +2247,14 @@ def _on_before_image_saved(params):
         own.pop("exif", None)
         try:
             params.image.getexif().clear()  # what Pillow already read (e.g. opening a JPEG)
+        except Exception:
+            pass
+    if getattr(params.image, "format", None) == "JPEG" and getattr(params.image, "filename", ""):
+        # A JPEG opened from a file (a gallery's Save copy): the JXL writer rebuilds it from that
+        # file's bytes, EXIF included. A copy (no format) has its pixels encoded instead; both
+        # hosts save params.image.
+        try:
+            params.image = params.image.copy()
         except Exception:
             pass
     # A file already at the target must be replaced by this save, or it is left alone: with
@@ -2626,7 +2665,8 @@ def clean_single(file_path, progress=gr.Progress()):
     _log(f"Single Image: done → {os.path.basename(dst)}")
 
     residual = _residual_metadata(dst)
-    head = f"<b>Done.</b> Saved to <code>{html.escape(out_dir)}</code> (also downloadable below)."
+    head = (f"<b>Done.</b> Saved to <code>{html.escape(out_dir)}</code> (also downloadable below)."
+            + _fallback_note(out_dir))
     shown = _browser_shows(dst)
     if not shown:
         head += "<br>No preview: web browsers cannot show a TIFF image."
@@ -2839,6 +2879,10 @@ def _clean_directory(input_dir, recursive, progress):
     preserve = (mode == MODE_FOLDER) and bool(getattr(shared.opts, "mr_preserve_structure", True))
     ext_dir = _extension_dir()
     input_abs = os.path.abspath(input_dir)
+    offline = _dedicated_folder_problem(ext_dir) if mode == MODE_FOLDER else ""
+    if offline:  # one message, not the same error for every image
+        _log(f"Batch from Directory: the dedicated folder {ext_dir} leads to a location that is not available")
+        return _msg(_folder_line(input_dir) + offline + "<br>Nothing was cleaned.", "err")
 
     used = set()
     listed = {os.path.normcase(p): p for p in files + copies} if mode == MODE_COPY else None  # see _copy_taken
@@ -2969,7 +3013,7 @@ def pnginfo_clean(pil_image, fname=""):
         _log(f"PNG Info: cleaned → {os.path.basename(dst)}")
         residual = _residual_metadata(dst)
         head = (f"<b>Done.</b> Saved to <code>{html.escape(out_dir)}</code> as "
-                f"<code>{html.escape(os.path.basename(dst))}</code> (download below).")
+                f"<code>{html.escape(os.path.basename(dst))}</code> (download below)." + _fallback_note(out_dir))
         return gr.update(value=dst, visible=True), _msg(head + _residual_block(residual), "warn" if residual else "info")
     except Exception as e:  # noqa: BLE001
         return gr.update(visible=False), _msg(f"Error: {html.escape(str(e))}", "err")
@@ -3104,7 +3148,7 @@ def _batch_report(ok, errors, residual, total, out_dir, skipped=()):
     head = (
         f"<b>Done.</b><br>"
         f"Images received: {total} — cleaned: {ok} — errors: {len(errors)}{not_images}.<br>"
-        + (f"Saved to <code>{html.escape(out_dir)}</code> — also downloadable below." if ok
+        + (f"Saved to <code>{html.escape(out_dir)}</code> — also downloadable below." + _fallback_note(out_dir) if ok
            else "Nothing was saved.")
     )
     kind = "err" if errors else ("warn" if residual or skipped else "info")
@@ -3181,13 +3225,20 @@ def _upload_changed(count, shown: int):
     return ((count or 0) + 1,) + _no_result(shown)
 
 
-def _result_if_current(started, count, shown: int):
+def _result_if_current(started, count, shown: int, image=None):
     """The PNG Info button, last step: a clean that was still running when another image was
     loaded (or the image removed) ends with its result about the previous image, which goes
-    again; otherwise nothing changes."""
+    again; otherwise nothing changes. With an image loaded meanwhile, it says that image was not
+    cleaned: both Gradio versions drop a click on the button while the previous clean still runs."""
     if started == count:
         return tuple(gr.update() for _ in range(shown))
+    if image is not None:
+        return (_PNGINFO_CHANGED,) + _no_result(shown)[1:]
     return _no_result(shown)
+
+
+_PNGINFO_CHANGED = _msg("Not cleaned: the image changed while the previous one was still being cleaned. "
+                        "Click «Remove metadata» again.", "warn")
 
 
 # Single Image / Batch Process. In one browser tab the web UI drops a click while the clean of
@@ -3392,6 +3443,11 @@ def ib_delete_metadata(img_file_name):
         reused, linked = False, []
         if mode == MODE_FOLDER:
             ext_dir = _extension_dir()
+            offline = _dedicated_folder_problem(ext_dir)
+            if offline:
+                _log(f"Image Browser: {name} not cleaned: the dedicated folder {ext_dir} leads to a location "
+                     "that is not available")
+                return gr.update(), _msg(f"<code>{html.escape(name)}</code> was NOT cleaned. {offline}", "err")
             if (_in_folder(_canon(os.path.dirname(path)), _canon(ext_dir), _dir_id(ext_dir))
                     and _removable_metadata(path) == []):
                 # Already in the dedicated folder (the Image Browser can list it, e.g. in its Others
@@ -3458,24 +3514,30 @@ def _ib_key(path):
     return os.path.normcase(os.path.abspath(path)) if isinstance(path, str) and path else ""
 
 
+# Also for a click from another browser tab, or after the page was reloaded: the message of the
+# image being cleaned goes only to the page whose click started it (as _DIR_BUSY_TAIL).
+_IB_BUSY_TAIL = ("its message appears only in the browser tab where it was started (the console logs "
+                 "\"Image Browser: done\" when it ends)")
+
+
 def _ib_busy(img_file_name, toast=False):
     """Image Browser button: the message for a click while another image is still being cleaned
     (also as a pop-up with toast, see _toast). A click again on the image being cleaned is told
-    to wait for its message (an image with the same name in another folder is another image)."""
+    where its message appears (an image with the same name in another folder is another image)."""
     name = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
     other = os.path.basename(_IB_RUNNING[0])
     if name and _ib_key(img_file_name) == _ib_key(_IB_RUNNING[0]):
         if toast:
-            _toast("{} is still being cleaned: wait for its message.", name)
-        return _msg(f"<code>{html.escape(name)}</code> is still being cleaned: wait for its message.", "info")
+            _toast("{} is still being cleaned: " + _IB_BUSY_TAIL + ".", name)
+        return _msg(f"<code>{html.escape(name)}</code> is still being cleaned: {_IB_BUSY_TAIL}.", "info")
     if toast:
         _toast(("{} was" if name else "This image was") + " NOT cleaned: another image"
-               + (" ({})" if other else "") + " is still being cleaned. Wait for its message, then "
-               "click again.", *[n for n in (name, other) if n])
+               + (" ({})" if other else "") + " is still being cleaned: " + _IB_BUSY_TAIL
+               + "; click again after that.", *[n for n in (name, other) if n])
     what = f"<code>{html.escape(name)}</code> was" if name else "This image was"
     which = f" (<code>{html.escape(other)}</code>)" if other else ""
-    return _msg(f"{what} NOT cleaned: another image{which} is still being cleaned.<br>Wait for its "
-                "message, then click again.", "warn")
+    return _msg(f"{what} NOT cleaned: another image{which} is still being cleaned.<br>{_IB_BUSY_TAIL[0].upper()}"
+                f"{_IB_BUSY_TAIL[1:]}; click again after that.", "warn")
 
 
 def _ib_start(img_file_name):
@@ -3496,6 +3558,9 @@ def _ib_clean(img_file_name):
     finally:
         _IB_RUNNING[0] = ""
         _IB_LOCK.release()
+        # The line _IB_BUSY_TAIL names, whatever the result.
+        _log("Image Browser: done" + (f" — {os.path.basename(img_file_name)}" if isinstance(img_file_name, str)
+                                      and img_file_name else ""))
     return [img_file_name, box], msg
 
 
@@ -3560,8 +3625,8 @@ def _on_after_component(component, **kwargs):
                 outputs=[mr_download, mr_status, mr_started],
                 **{_JS_ARG: grab_name_js},
             ).then(
-                fn=lambda started, n: _result_if_current(started, n, 2),
-                inputs=[mr_started, mr_loads],
+                fn=lambda started, n, img: _result_if_current(started, n, 2, img),
+                inputs=[mr_started, mr_loads, component],
                 outputs=[mr_status, mr_download],
                 show_progress="hidden",
             )

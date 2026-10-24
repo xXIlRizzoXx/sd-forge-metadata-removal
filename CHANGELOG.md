@@ -15,6 +15,8 @@ versioning follows [SemVer](https://semver.org/).
   since the web UI was started). The text below the checkbox, the README and the description
   at the top of the source file now say so (the 1.0.0 note said every generated image is
   saved without metadata), and that the `log.csv` these buttons write still holds the prompt.
+  The text below the checkbox says it in a few short sentences, the details being in the
+  README; its sentence on the `.txt` next to a Wan video shows only on Forge Neo.
   The *Save* copy of an image made by the hires-fix *Upscale* button is clean when the
   checkbox was on for that click or for the generation it upscaled, and so is the copy of
   every image of a script selected for that click (each cell and the grid of *X/Y/Z plot*,
@@ -28,7 +30,9 @@ versioning follows [SemVer](https://semver.org/).
   as one).
 - **Automatic cleaning** of **AVIF/JXL** outputs: they are saved without the prompt, also
   the gallery's *Save* copy in JXL of an image whose gallery file still holds the prompt in
-  its EXIF (the JXL writer copies the EXIF of the image it is given); a file in a format the
+  its EXIF (the JXL writer copies the EXIF of the image it is given, and rebuilds a JPEG
+  gallery file from that file's bytes, EXIF included: such a copy is now encoded from its
+  pixels); a file in a format the
   extension cannot rewrite that may still hold metadata (also EXIF or XMP the web UI did not
   write) is now reported instead of skipped silently.
 - **Automatic cleaning** with the *number suffix* replace action: the new `-1`, `-2`, …
@@ -345,10 +349,20 @@ versioning follows [SemVer](https://semver.org/).
   now says that the selected image was NOT cleaned, naming the one still being cleaned, also
   as a pop-up (a click again on the image being cleaned says that it is still being cleaned;
   AUTOMATIC1111 shows pop-ups only with its Gradio queue, not when launched with
-  `--no-gradio-queue`). Such a click showed "Cleaning metadata…" but cleaned nothing, and the
+  `--no-gradio-queue`). The message of the image being cleaned appears only in the browser
+  tab where its cleaning was started, as the message of such a click says; the console logs
+  "Image Browser: done" at the end of every cleaning. Such a click showed "Cleaning metadata…" but cleaned nothing, and the
   earlier image's "Done." then stood under the one selected meanwhile, which kept its prompt.
   The **PNG Info** button's message and download go when another image is loaded, also while
-  the previous one is still being cleaned.
+  the previous one is still being cleaned: a click on the button meanwhile does nothing (both
+  Gradio versions drop it), so the message then says that the new image was not cleaned and
+  to click *Remove metadata* again.
+- **Dedicated folder** that is a link (e.g. a junction to another disk) to a location that is
+  not available, such as a disconnected drive: *Batch from Directory* listed the same
+  "file already exists" error for every image and the Image Browser button said only "Error
+  while cleaning (see console)"; both now stop with one message that names the folder and the
+  cause. *Single Image*, *Batch Process* and the PNG Info button, which then save into a
+  temporary folder, now say why.
 - **AUTOMATIC1111** (Gradio 3): the **Metadata Removal** tab was missing (an error at startup)
   and the PNG Info **Remove metadata** button did nothing; both work now, also when
   AUTOMATIC1111 is launched with `--no-gradio-queue` (the tab then has no progress bar).
@@ -428,8 +442,8 @@ versioning follows [SemVer](https://semver.org/).
 - Documentation: the README and the description at the top of the source file now say that
   the web UI removes from the name of an uploaded file every character that is not a letter,
   a digit, `.`, `_`, `-` or a space, so the clean copy of `photo (2).png` is `photo 2.png`.
-- Documentation: the text below the **automatic cleaning** checkbox, the README and the
-  description at the top of the source file now say that the web UI writes the last
+- Documentation: the README and the description at the top of the source file now say (the
+  text below the **automatic cleaning** checkbox in short) that the web UI writes the last
   generation's whole infotext (prompt, negative prompt, seed, model) to `params.txt` in its
   own folder at every generation, for its button that reads the last prompt back, and that
   the extension does not touch it: launching the web UI with `--no-prompt-history` stops it
@@ -484,7 +498,9 @@ versioning follows [SemVer](https://semver.org/).
   the copy's name is always replaced: the clean copy of `photo.jpg` replaced the user's own
   `photo_clean.jpg` (e.g. a retouched version) and, on Windows, `photo_CLEAN.jpg`, which the
   same run had just cleaned as an original, so the user's picture was lost under a report
-  without errors. Such an image is now left as it is and reported as an error. A clean copy
+  without errors. Such an image is now left as it is and reported as an error, and so is a
+  file under that name that cannot be read (e.g. an empty one left by an interrupted copy),
+  with an error that says so. A clean copy
   made earlier is still replaced as before: an image with no metadata under the exact copy
   name is taken for such a copy and still replaced, without an error (e.g. your own picture
   without metadata, saved by a paint program as `photo_clean.jpg`).
@@ -499,8 +515,8 @@ versioning follows [SemVer](https://semver.org/).
   file permissions on Linux/macOS, and a temporary file left behind when the web UI is closed
   during the copy is named `.metadata-removal-….mp4.tmp` (or `.mkv.tmp`), so the Image Browser
   does not list it. The `.txt` the web UI's *save_txt* option writes next to a video is not
-  removed: it still holds the whole infotext, as the text below the checkbox and the
-  description at the top of the source file say (with *Append an ascending number to the
+  removed: it still holds the whole infotext, as the text below the checkbox (on Forge Neo)
+  and the description at the top of the source file say (with *Append an ascending number to the
   filename* on, the default, it is named without the video's number, for example `-1234.txt`
   next to `00005-1234.mp4`, and every later video with the same name after its number writes
   over it).

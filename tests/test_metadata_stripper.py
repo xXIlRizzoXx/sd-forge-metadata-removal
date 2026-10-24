@@ -28,6 +28,7 @@ import threading
 import tracemalloc
 import types
 import unittest
+import warnings
 import zlib
 from unittest import mock
 
@@ -397,6 +398,7 @@ class ForgeSave:
         params = forge_stubs.ImageSaveParams(image, p, path, pnginfo)
         for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
             fn(params)
+        image = params.image  # both hosts save the image the callbacks left there
         geninfo = params.pnginfo.get(section, None)
         stem, ext = os.path.splitext(params.filename)
         written = self.free_name(stem, ext)
@@ -2577,6 +2579,31 @@ class AutoClean(Base):
             self.assertEqual(len(out.getexif()), 0)
         self.assertEqual(forge_stubs.WARNINGS, [])
 
+    def test_real_jxl_save_copy_of_a_jpeg_gallery_file_holds_no_prompt(self):
+        # pillow-jxl-plugin rebuilds a JPEG opened from a file (im.format "JPEG", im.filename) from
+        # that file's bytes, EXIF included: the Save copy in JXL of a JPEG gallery file kept the
+        # prompt (the console said it could not be cleaned). Its compressed Exif box hides the text
+        # from a byte search: it is read back with getexif().
+        self.plugin_or_skip(".jxl", "pillow_jxl")  # Forge Neo
+        im, gallery = self.gallery_image_with_exif("00003-1-x.jpg")
+        path = self.out("log", "images", "00003-1-x.jxl")
+        with contextlib.redirect_stdout(io.StringIO()) as console, warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ForgeSave(self.mr)(im, path, gallery)
+        with Image.open(path) as out:
+            self.assertEqual(dict(out.getexif().get_ifd(0x8769)), {})
+            self.assertEqual(len(out.getexif()), 0)
+        self.assertIn("was saved without metadata", console.getvalue())
+        self.assertEqual(forge_stubs.WARNINGS, [])
+        # The same Save copy in JPEG is still cleaned as before (the copy is an ordinary image).
+        src = self.out("txt2img-images", "00004-1-x.jpg")
+        gradient().save(src, format="JPEG", exif=exif_bytes(), quality=90)
+        path = self.out("log", "images", "00004-1-x.jpg")
+        with Image.open(src) as im2, contextlib.redirect_stdout(io.StringIO()):
+            ForgeSave(self.mr)(im2, path, gallery)
+        self.assertNoSecret(path)
+        self.assertEqual(forge_stubs.WARNINGS, [])
+
     # ---- "number suffix" replace action: params.filename is not the file written
     def check_number_suffix(self, host, action):
         self.opts.save_images_replace_action = action
@@ -3491,6 +3518,76 @@ class BatchFromDirectory(Base):
         with Image.open(os.path.join(folder, "dsc.jpg")) as a, Image.open(os.path.join(folder, "dsc_clean.jpg")) as b:
             self.assertLess(mean_diff(b, a), 20)  # the new picture, not the old copy
         self.assertNoSecret(os.path.join(folder, "dsc_clean.jpg"))
+
+    def test_copy_mode_names_a_copy_that_cannot_be_read_as_such(self):
+        # Copy mode, an empty a_clean.png next to a.png (an interrupted copy, a sync program): it is
+        # left as it is (right), but the reason said it holds metadata of its own or its name
+        # differs only in letter case, both false: the user looked for a prompt that is not there.
+        folder = os.path.dirname(self.path("damaged", "a.png"))
+        noise(seed=1).save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=SECRET))
+        open(os.path.join(folder, "a_clean.png"), "wb").close()
+        # Next to it, a copy with metadata of its own keeps the reason that names them.
+        noise(seed=2).save(os.path.join(folder, "b.png"), pnginfo=png_info(parameters=SECRET))
+        noise(seed=3).save(os.path.join(folder, "b_clean.png"), pnginfo=png_info(Software="an image editor"))
+        before = {n: raw(os.path.join(folder, n)) for n in os.listdir(folder)}
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        with contextlib.redirect_stdout(io.StringIO()):
+            report = self.mr.clean_directory(folder, False)
+            status_a = self.mr.ib_delete_metadata(os.path.join(folder, "a.png"))[1]
+            status_b = self.mr.ib_delete_metadata(os.path.join(folder, "b.png"))[1]
+        self.assertIn("errors: 2", report)
+        rows = report.split("Errors")[1].split("</li>")
+        row_a = next(r for r in rows if "a.png" in r)
+        row_b = next(r for r in rows if "b.png" in r)
+        for text in (row_a, status_a):
+            self.assertIn("a file that cannot be read", text)
+            self.assertNotIn("holds metadata", text)
+        for text in (row_b, status_b):
+            self.assertIn("holds metadata of its own", text)
+            self.assertNotIn("cannot be read", text)
+        self.assertTrue({n: raw(os.path.join(folder, n)) for n in os.listdir(folder)} == before)
+
+    def test_dedicated_folder_that_is_a_link_to_a_missing_location_is_named_once(self):
+        # The README suggests a link in the images root under the dedicated folder's name to keep
+        # the copies on another disk. With that disk disconnected, Batch from Directory listed the
+        # same "[WinError 183] ... file already exists" for every image, the Image Browser said only
+        # "Error while cleaning (see console)", and Single Image saved into a temporary folder
+        # without a word on why.
+        folder = self.make_folder()
+        target = os.path.dirname(self.path("other-disk", "x"))
+        ext_dir = os.path.join(self.root, "Metadata Removal")
+        for kind in ("junction", "symlink") if os.name == "nt" else ("symlink",):
+            with self.subTest(kind=kind):
+                os.makedirs(target, exist_ok=True)
+                dir_link(self, target, ext_dir, kind=kind)
+                os.rmdir(target)  # the drive is disconnected
+                before = {n: raw(os.path.join(folder, n)) for n in ("a.png", "b.jpg")}
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    report = self.mr.clean_directory(folder, True)
+                    status = self.mr.ib_delete_metadata(os.path.join(folder, "a.png"))[1]
+                    single = self.mr.clean_single(os.path.join(folder, "a.png"))[0]
+                    batch = self.mr.clean_batch([os.path.join(folder, "b.jpg")])[0]
+                for text in (report, status):
+                    self.assertEqual(text.count("is not available"), 1, text)
+                    self.assertIn("a link to a location that does not exist", text)
+                    self.assertIn(html.escape(ext_dir), text)
+                    self.assertNotIn("WinError", text)
+                    self.assertNotIn("see console", text)
+                    self.assertIn("#dc2626", text)
+                self.assertIn("Nothing was cleaned", report)
+                self.assertIn("a.png</code> was NOT cleaned", status)
+                for text in (single, batch):  # the temporary folder, and why
+                    self.assertIn("Done.", text)
+                    self.assertIn("is not available: it is a link to a location that does not exist", text)
+                    self.assertIn("A temporary folder was used instead.", text)
+                self.assertEqual({n: raw(os.path.join(folder, n)) for n in ("a.png", "b.jpg")}, before)
+                self.assertFalse(os.path.isdir(ext_dir))
+                remove_link(ext_dir)
+        # With the dedicated folder there again, no such line.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            single = self.mr.clean_single(os.path.join(folder, "a.png"))[0]
+        self.assertNotIn("temporary folder", single)
+        self.assertIn(html.escape(ext_dir), single)
 
     def test_copy_mode_checks_the_copies_without_their_original_without_decoding_them(self):
         # Every run decoded each such copy twice before its progress bar started (about 30 ms for
@@ -6001,7 +6098,7 @@ class UploadsAndButtons(Base):
             return real(path)
 
         with mock.patch.object(self.mr, "ib_delete_metadata", paused), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()) as console, contextlib.redirect_stderr(io.StringIO()):
             run_a = threading.Thread(target=lambda: got.setdefault("a", chain[1]["fn"](src_a)))
             run_a.start()
             try:
@@ -6028,6 +6125,17 @@ class UploadsAndButtons(Base):
         self.assertEqual(len(forge_stubs.WARNINGS), 1)
         self.assertIn("a&amp;a.png was NOT cleaned: another image", forge_stubs.WARNINGS[0])
         self.assertIn(SECRET_B, raw(twin))
+        # True also for a click from another browser tab (or after a reload), where the message of
+        # a&a.png never appears: they said to wait for it. Where it appears, and the console line
+        # that marks the end of every cleaning, whatever its result.
+        for message in same + tuple(toasts) + (first_twin, forge_stubs.WARNINGS[0]):
+            self.assertIn("only in the browser tab where it was started", message)
+            self.assertIn("Image Browser: done", message)
+            self.assertNotIn("wait for its message", message.lower())
+        self.assertIn("Image Browser: done — a&a.png", console.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as console:
+            chain[1]["fn"](os.path.join(self.tmp, "missing.png"))  # nothing cleaned: the same line
+        self.assertIn("Image Browser: done — missing.png", console.getvalue())
 
     def test_pnginfo_message_and_download_go_when_another_image_is_loaded(self):
         # Also when the clean is still running: the change event hid the message and the download
@@ -6069,20 +6177,27 @@ class UploadsAndButtons(Base):
             self.assertEqual(len(changes), 1)
             change = changes[0].calls[0]
             self.assertEqual(change.get("show_progress"), "hidden")
-            for loaded_meanwhile in (False, True):
-                with self.subTest(gradio=version, meanwhile=loaded_meanwhile):
+            # meanwhile: another image loaded (its click on the button is dropped by Gradio while the
+            # clean runs: it is never cleaned, and nothing said so), or the image removed.
+            for meanwhile in (None, "loaded", "removed"):
+                with self.subTest(gradio=version, meanwhile=meanwhile):
                     values, shown = {id(image): gradient()}, {}
                     play(change, values, shown)  # the image loaded before the click
                     self.assertEqual((values[id(status)], shown[id(download)]), ("", False))
                     result = run(chain[clean], values)  # the clean is running...
                     self.assertIn("Done.", result[[id(c) for c in chain[clean]["outputs"]].index(id(status))])
-                    if loaded_meanwhile:  # ...when another image is loaded
-                        values[id(image)] = noise()
+                    if meanwhile:  # ...when another image is loaded (or the image removed)
+                        values[id(image)] = noise() if meanwhile == "loaded" else None
                         play(change, values, shown)
                     play(chain[clean], values, shown, result)  # then it ends
                     for call in chain[clean + 1:]:
                         play(call, values, shown)
-                    if loaded_meanwhile:
+                    if meanwhile == "loaded":
+                        self.assertIn("Not cleaned: the image changed while the previous one was still being "
+                                      "cleaned. Click «Remove metadata» again.", values[id(status)])
+                        self.assertIn("#d97706", values[id(status)])
+                        self.assertFalse(shown[id(download)])
+                    elif meanwhile == "removed":
                         self.assertEqual((values[id(status)], shown[id(download)]), ("", False))
                     else:
                         self.assertIn("Done.", values[id(status)])
@@ -6974,6 +7089,33 @@ class Settings(Base):
                 self.assertEqual(ret, [box])  # the checkbox that process() receives
                 self.assertIs(box.value, False)
 
+    def test_checkbox_help_is_short_and_names_wan_only_with_videos(self):
+        # Owner decision (24/10/2026): the text below the checkbox was one block of about 210 words,
+        # and on AUTOMATIC1111 (no videos) it also spoke of Wan videos and their .txt. A few short
+        # sentences stay, the details are in the README, the video sentence only where videos exist.
+        def help_text():
+            start = len(forge_stubs.COMPONENTS)
+            self.mr.MetadataRemovalScript().ui(False)
+            texts = [a for c in forge_stubs.COMPONENTS[start:] if type(c).__name__ == "HTML"
+                     for a in c.args if isinstance(a, str)]
+            self.assertEqual(len(texts), 1)  # one plain block
+            return " ".join(re.sub(r"<[^>]+>", " ", texts[0]).split())
+
+        self.assertFalse(hasattr(self.opts, "outdir_videos"))  # AUTOMATIC1111
+        plain = help_text()
+        self.assertLess(len(plain.split()), 90, plain)
+        self.assertNotIn("Wan", plain)
+        self.assertNotIn("video", plain)
+        for part in ("names are not changed", "stealth infotext", f"last {self.mr._MR_JOBS_MAX} ", "log.csv",
+                     "params.txt", "README"):
+            self.assertIn(part, plain)
+        self.assertNotRegex(plain, r"\*\*|`|\]\(")  # no inline markdown
+        self.opts.outdir_videos = ""  # Forge Neo: a videos setting, also when left empty
+        wan = help_text()
+        self.assertLess(len(wan.split()), 110, wan)
+        self.assertIn("every image and video", wan)
+        self.assertIn("With save_txt on, the .txt next to a Wan video keeps the prompt: it is not removed.", wan)
+
     def test_mode_strings_stay_stable(self):
         # These strings are stored in the users' config.json: changing them breaks saved settings.
         self.assertEqual(self.mr.MODE_FOLDER, "Save to the «Metadata Removal» folder (in the images root)")
@@ -7618,14 +7760,20 @@ class PublicTexts(Base):
         # (processing.py: unless launched with --no-prompt-history), outside the image callbacks.
         # The places said to keep the prompt named only the log.csv, the API's JSON and a video's
         # .txt, so the list read as complete.
+        # The text below the checkbox is short (owner decision): it names params.txt, and the .txt of
+        # a Wan video only on a host with videos (see test_checkbox_help_is_short_and_names_wan_only_with_videos).
+        self.opts.outdir_videos = ""  # Forge Neo
         start = len(forge_stubs.COMPONENTS)
         self.mr.MetadataRemovalScript().ui(False)
         accordion = " ".join(a for c in forge_stubs.COMPONENTS[start:] for a in c.args if isinstance(a, str))
+        accordion = " ".join(accordion.split())
+        self.assertIn("params.txt", accordion)
+        blocks = [b for b in re.split(r"(?<=[.;])\s", accordion) if "save_txt" in b and "video" in b]
+        self.assertTrue(any("not removed" in b for b in blocks), blocks)
         readme, doc = repo_text("README.md"), self.mr.__doc__
         for name, text in (("README point 1", readme[readme.index("1. **"):readme.index("2. **")]),
                            ("module docstring item 1", doc[doc.index("1)"):doc.index("2)")]),
-                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
-                           ("accordion text", accordion)):
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
             text = " ".join(text.split())
             self.assertIn("params.txt", text, name)
             self.assertIn("--no-prompt-history", text, name)
@@ -7855,15 +8003,12 @@ class PublicTexts(Base):
     def test_params_txt_docs_say_an_existing_file_stays(self):
         # --no-prompt-history only stops the web UI from writing params.txt (processing.py of both
         # hosts; nothing deletes it): a params.txt already there keeps the last prompt. The texts
-        # said only that the option stops the web UI from creating the file.
-        start = len(forge_stubs.COMPONENTS)
-        self.mr.MetadataRemovalScript().ui(False)
-        accordion = " ".join(a for c in forge_stubs.COMPONENTS[start:] for a in c.args if isinstance(a, str))
+        # said only that the option stops the web UI from creating the file. (The short text below
+        # the checkbox leaves this detail to the README.)
         readme, doc = repo_text("README.md"), self.mr.__doc__
         for name, text in (("README point 1", readme[readme.index("1. **"):readme.index("2. **")]),
                            ("module docstring item 1", doc[doc.index("1)"):doc.index("2)")]),
-                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
-                           ("accordion text", accordion)):
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
             text = " ".join(text.split())
             at = text.index("--no-prompt-history")
             near = text[max(0, at - 300):at + 300]
