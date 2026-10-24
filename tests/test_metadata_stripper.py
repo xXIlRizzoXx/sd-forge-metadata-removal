@@ -1594,6 +1594,34 @@ class CoreCleaning(Base):
                 with Image.open(dst) as out:
                     out.load()
 
+    def test_16bit_colour_png_drops_text_put_after_its_header_or_colour_key(self):
+        # Pillow reads only the first 13 bytes of IHDR and the first 6 of an RGB tRNS: the 16-bit
+        # rewrite copied both chunks whole, so a prompt put after them stayed in the clean file,
+        # also in place, and the residual check found nothing.
+        rows = png16_rows(4, 2, 6, 0, random.Random(11))
+        ihdr = struct.pack(">IIBBBBB", 4, 2, 16, 2, 0, 0, 0)
+        key = struct.pack(">3H", 1000, 0, 300)
+        for name, head, trns in (("trns.png", ihdr, key + SECRET_B), ("ihdr.png", ihdr + SECRET_B, None)):
+            src = self.path("in", name)
+            with open(src, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", head)
+                         + (png_chunk(b"tRNS", trns) if trns else b"")
+                         + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+            with Image.open(src) as im:
+                self.assertEqual((im.mode, im.size), ("RGB", (4, 2)), name)
+                self.assertEqual(im.info.get("transparency"), (1000, 0, 300) if name == "trns.png" else None, name)
+            for dst in (self.path("out", name), src):  # a copy, then in place
+                with self.subTest(name=name, dst=dst):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    chunks = png_chunks(dst)
+                    self.assertEqual(chunks[0], (b"IHDR", ihdr))
+                    self.assertEqual([d for k, d in chunks if k == b"tRNS"], [key] if name == "trns.png" else [])
+                    self.assertTrue(zlib.decompress(b"".join(d for k, d in chunks if k == b"IDAT")) == rows)
+                    with Image.open(dst) as out:
+                        out.load()
+                        self.assertEqual(out.info.get("transparency"), (1000, 0, 300) if name == "trns.png" else None)
+
     def test_16bit_apng_is_left_as_it_is(self):
         # The frames of an animation are rebuilt as 8-bit RGBA: a 16-bit APNG (e.g. written by
         # ffmpeg with -pix_fmt rgb48be) lost the low byte of every sample under a report saying it
@@ -6084,6 +6112,40 @@ class UploadsAndButtons(Base):
         self.assertEqual(chain[2]["fn"](src, result), "")
         self.assertEqual(chain[2]["fn"](src, None), {"__type__": "update"})
 
+    def test_image_browser_additional_info_box_follows_the_clean(self):
+        # With the Image Browser's "Show Additional Generation Info" on, its HTML box below Delete
+        # (filled from the file when an image is selected) kept the whole old prompt after "Done.
+        # Metadata removed ... (original overwritten)", while «Generation Info» was emptied.
+        gr = forge_stubs.gradio
+        self.mr._on_after_component(gr.Button("Delete", elem_id="t_image_browser_del_img_btn"))
+        for component in (gr.HTML("<h3>Additional Generation Info</h3>"), gr.HTML()):
+            self.mr._on_after_component(component)
+        add = component
+        info, name = gr.Textbox(label="Generation Info"), gr.Textbox(label="File Name")
+        for component in (info, name):
+            self.mr._on_after_component(component)
+        chain = self.mr._IB["pending"]["t"]["button"].events[0].calls
+        self.assertEqual(chain[2]["inputs"][0], name)
+        self.assertEqual(chain[2]["outputs"], [info, add])
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        src, other = self.path("lib", "a.png"), self.path("lib", "other.png")
+        for path in (src, other):
+            gradient().save(path, pnginfo=png_info(parameters=SECRET))
+        result, status = chain[1]["fn"](src)
+        self.assertIn("Done.", status)
+        box, html_box = chain[2]["fn"](src, result)
+        self.assertEqual(box, "")
+        self.assertNotIn(SECRET, html_box)
+        self.assertIn("Nothing found in the image.", html_box)
+        update = {"__type__": "update"}
+        self.assertEqual(chain[2]["fn"](other, result), (update, update))  # another image selected
+        self.assertEqual(chain[2]["fn"](src, None), (update, update))
+        # Copy mode: the selected original keeps its prompt, so its boxes stay as they are.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        result, status = chain[1]["fn"](other)
+        self.assertIn("Done.", status)
+        self.assertEqual(chain[2]["fn"](other, result), (update, update))
+
     def test_image_browser_click_while_another_image_is_being_cleaned(self):
         # Image A being cleaned (a large PNG: seconds), image B selected and the button clicked
         # again: both Gradio versions drop the cleaning step of that click without a word, its first
@@ -7171,7 +7233,7 @@ class Settings(Base):
         self.assertLess(len(plain.split()), 90, plain)
         self.assertNotIn("Wan", plain)
         self.assertNotIn("video", plain)
-        for part in ("names are not changed", "stealth infotext", f"last {self.mr._MR_JOBS_MAX} ", "log.csv",
+        for part in ("File and folder names are not changed", "stealth infotext", f"last {self.mr._MR_JOBS_MAX} ", "log.csv",
                      "params.txt", "README"):
             self.assertIn(part, plain)
         self.assertNotRegex(plain, r"\*\*|`|\]\(")  # no inline markdown
@@ -7482,6 +7544,38 @@ class PublicTexts(Base):
                     self.assertIn("AUTOMATIC1111", block, name)
         self.assertEqual(found, 3)
 
+    def test_docs_say_where_the_batch_tab_with_a_script_reports_later_inputs(self):
+        # The img2img Batch tab shows the result of its first input image; a script that builds
+        # its own result (Loopback, Prompts from file, SD upscale) makes it from p's comments
+        # before the later inputs run, so their failure notice never reaches the gallery
+        # (see test_failure_notice_reaches_results_that_scripts_build_themselves; the console
+        # lists them, AUTOMATIC1111 also shows the pop-up): the docs said the warning
+        # appears below the gallery for the Batch tab and those scripts alike.
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        for name, text in texts:
+            blocks = [" ".join(b.replace("*", "").split()) for b in text_blocks(text)]
+            hits = [b for b in blocks if re.search(r"Batch tab and a script that builds its own result", b)]
+            self.assertEqual(len(hits), 1, name)
+            for part in ("Loopback", "Prompts from file", "SD upscale", "later input images", "console"):
+                self.assertIn(part, hits[0], f"{name}: {part}")
+
+    def test_docs_say_palette_images_are_rewritten_in_full_colour(self):
+        # A palette PNG (e.g. made smaller with pngquant), an 8-bit BMP or a palette TIFF is
+        # rebuilt as RGB/RGBA (see _build_clean_static): the pixels stay the same but the file
+        # grew about two (PNG) to three (BMP) times, for good in overwrite mode, while the docs
+        # spoke of growth only for JPEG, WEBP and GIF.
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        for name, text in texts:
+            blocks = [" ".join(b.split()) for b in text_blocks(text)]
+            hits = [b for b in blocks if re.search(r"palette[^.]*full colour", b)]
+            self.assertTrue(hits, name)
+            for part in ("PNG", "BMP", "TIFF", "grow", "three times", "overwrite"):
+                self.assertTrue(any(part in b for b in hits), f"{name}: {part}")
+
     def test_size_limit_docs_name_the_image_library_limit(self):
         # The README said images are refused over about 268 megapixels "whatever other extensions
         # set", the CHANGELOG that the limit "no longer depends on other extensions": unless the
@@ -7713,7 +7807,7 @@ class PublicTexts(Base):
                  ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))))
         for name, text in texts:
             text = " ".join(re.sub(r"(?m)^\s*>", "", text).split())
-            self.assertRegex(text, r"names are not changed\b.{0,300}\bseed\b.{0,300}prompt's words", name)
+            self.assertRegex(text, r"folder names are not changed\b.{0,300}\bseed\b.{0,300}prompt's words", name)
         for name, text in texts[1:2] + texts[3:4]:  # the settings that put the prompt in a name
             text = " ".join(text.split())
             for setting in ("Save images to a subdirectory", "[prompt_words]", "folder name pattern"):

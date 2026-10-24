@@ -64,7 +64,7 @@ class Component:
         self.args, self.kw = args, kw
         self.label = kw.get("label")
         self.elem_id = kw.get("elem_id")
-        self.value = kw.get("value")
+        self.value = kw.get("value", args[0] if args else None)  # as Gradio: the first argument is the value
         self.events: list = []
         COMPONENTS.append(self)
 

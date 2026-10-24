@@ -50,8 +50,11 @@ versioning follows [SemVer](https://semver.org/).
   pop-up never appeared there). It covers the files saved after the generation itself or apart
   from it (the final image of the *SD upscale* script, also with *Save to Extras folder
   instead*, PiD results, the *X/Y/Z plot* and *Prompt matrix* grids) and the scripts that
-  build their own result (*Loopback*, *Prompts from file*, the img2img *Batch* tab). The
-  *X/Y/Z plot*'s warning for its images after the first cell comes with its grid save (with
+  build their own result (*Loopback*, *Prompts from file*, the img2img *Batch* tab). With the
+  img2img *Batch* tab and a script that builds its own result (*Loopback*, *Prompts from
+  file*, *SD upscale*, the outpainting scripts), the result shown is the first input image's,
+  made before the later input images run: their files that could not be cleaned are listed
+  only in the console (AUTOMATIC1111 also shows the pop-up). The *X/Y/Z plot*'s warning for its images after the first cell comes with its grid save (with
   the img2img *Batch* tab, also for the later input images): with *Always save all generated
   image grids* (Forge Neo: *Automatically save every generated image grid*, on by default)
   turned off, they are listed only in the console (AUTOMATIC1111 also shows the pop-up,
@@ -117,7 +120,9 @@ versioning follows [SemVer](https://semver.org/).
   in 1-, 2- and 4-bit greyscale files) and the alpha channel of 32-bit BMP files are kept
   (the transparent areas became opaque).
 - **16-bit colour PNG** files (RGB, RGBA, grey + alpha) keep their 16 bits per sample:
-  they were reduced to 8 bits, although the PNG rewrite is lossless.
+  they were reduced to 8 bits, although the PNG rewrite is lossless. Only the image size and
+  depth, a transparent colour and the pixels are written again, so text placed after the
+  header or the transparent colour of such a file (e.g. a prompt) does not stay either.
 - An animated **GIF that plays once** no longer becomes an endless loop.
 - **Animated GIF** files without transparency whose frames each show at most 256 colours
   (e.g. made with Pillow, as most Stable Diffusion tools make them) keep their exact colours:
@@ -343,6 +348,10 @@ versioning follows [SemVer](https://semver.org/).
   the selected file was not rewritten (dedicated-folder or copy mode, an error, an unsupported
   image): a JPEG, WEBP or GIF original that still held its prompt looked clean, and the box is
   what the Image Browser's *Send to* buttons paste.
+- The Image Browser **Delete metadata** button in overwrite mode now also refreshes the
+  *Additional Generation Info* box (shown with the Image Browser's *Show Additional Generation
+  Info* setting): it kept showing the whole old prompt after "Done. Metadata removed … (original
+  overwritten)." until the image was selected again.
 - The Image Browser **Delete metadata** button on an image in a format it does not clean (e.g.
   AVIF, SVG, a video) now says the image was NOT cleaned: it answered "Select a supported image
   first.", as if nothing were selected. Its message now names the image in every case and goes
@@ -486,6 +495,11 @@ versioning follows [SemVer](https://semver.org/).
   about 268 million pixels summed over all their frames or pages (e.g. a 1024x1024 GIF of
   more than 256 frames, or a 17-page scan of 4000x4000 pixels), are refused and left as they
   are. The refusal now says "frames or pages" instead of "Animated image", also for a TIFF.
+- Documentation: the README and the description at the top of the source file now say that
+  a **palette** image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
+  TIFF, is rewritten in full colour (RGB, or RGBA with transparency): its pixels stay the
+  same, but the file may grow (a PNG up to about twice its size, a TIFF about 2.6 times, an
+  8-bit BMP about three times), and in overwrite mode its smaller palette form is lost.
 
 ### Changed
 

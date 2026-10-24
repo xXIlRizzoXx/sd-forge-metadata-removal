@@ -92,7 +92,9 @@ The extension works in **four places**:
    Next to the *Delete* button of the
    [images-browser](https://github.com/AlUlkesh/stable-diffusion-webui-images-browser)
    extension: cleans the currently selected image while you browse your library. Its
-   *Generation Info* box is emptied only when the selected file itself was overwritten clean.
+   *Generation Info* box is emptied only when the selected file itself was overwritten clean,
+   and then the *Additional Generation Info* box (shown with the Image Browser's setting of
+   that name) says "Nothing found in the image." instead of the old prompt.
    The message below the button names the image it refers to and goes when you select
    another one; an image in a format it cannot clean (e.g. AVIF) is left as it is, and the
    message says so. One image is cleaned at a time: a click while another image is still
@@ -281,7 +283,11 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   is **lossless**. A 16-bit colour TIFF (e.g. a photo exported from a raw converter) and a
   16-bit animated PNG (e.g. exported by a video tool) are the exceptions: they cannot be
   rewritten without losing their bit depth, so they are listed as an error and left as they
-  are. JPEG is re-encoded with its **original quality settings** (quantization tables and
+  are. A palette image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
+  TIFF, is rewritten in full colour (RGB, or RGBA when it has transparency): its pixels stay
+  the same, but the file may grow (a PNG up to about twice its size, a TIFF about 2.6 times,
+  an 8-bit BMP about three times), and in overwrite mode its smaller palette form is lost, so
+  clean such files into the dedicated folder or as a copy to keep it. JPEG is re-encoded with its **original quality settings** (quantization tables and
   chroma subsampling), with coding tables made for the image and,
   if it was progressive, still progressive, so it keeps about its size (a chroma subsampling
   the encoder cannot write, 4:4:0 or 4:1:1, and a 4:2:2 photo turned upright by its
@@ -471,8 +477,12 @@ publication) and includes several protections:
   contain metadata. This also covers files saved after the generation itself or apart from
   it (e.g. the final image of the *SD upscale* script, also with *Save to Extras
   folder instead*, PiD results, the *X/Y/Z plot* and *Prompt matrix* grids) and scripts that
-  run several generations (*Loopback*, *Prompts from file*, the img2img *Batch* tab). The
-  warning for the *X/Y/Z plot*'s images after the first cell (with the img2img *Batch* tab,
+  run several generations (*Loopback*, *Prompts from file*, the img2img *Batch* tab). With
+  the img2img *Batch* tab and a script that builds its own result (*Loopback*, *Prompts from
+  file*, *SD upscale*, the outpainting scripts), the gallery shows the result of the first
+  input image, made before the later input images run: a file of the later input images that
+  could not be cleaned is listed only in the console (AUTOMATIC1111 also shows the pop-up,
+  except when launched with `--no-gradio-queue`). The warning for the *X/Y/Z plot*'s images after the first cell (with the img2img *Batch* tab,
   also those of the later input images) reaches the gallery when its grid is saved: with
   *Always save all generated image grids* off (Forge Neo: *Automatically save every generated
   image grid*) they are listed only in the console (AUTOMATIC1111 also shows the pop-up,

@@ -37,7 +37,9 @@ What it adds:
      be cleaned is reported below the image gallery
      (and in the console; only there for the X/Y/Z plot's images after the first cell, with the img2img Batch tab also those
      of the later input images, when grids are not saved automatically: their notice
-     reaches the result shown through the grid's save).
+     reaches the result shown through the grid's save; and, with the img2img Batch tab and a
+     script that builds its own result, such as Loopback, Prompts from file or SD upscale,
+     for the later input images, since the result shown is made before they run).
      File and folder names are not changed: they follow the web UI's naming settings,
      so the default image name holds the seed, and the names hold the prompt's words
      too with "Save images to a subdirectory" off (and an empty file name pattern),
@@ -177,7 +179,10 @@ its depth):
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
     is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, and a 16-bit
     animated PNG, whose frames are rebuilt with 8, are reported as an error and left as they
-    are); JPEG keeps its own quality settings
+    are; a palette PNG, BMP or TIFF, such as a PNG made smaller with pngquant or an 8-bit BMP,
+    is rewritten in full colour, RGB or RGBA, with the same pixels, so it may grow: a PNG up to
+    about twice, a TIFF about 2.6 times, an 8-bit BMP about three times, and in overwrite mode
+    its palette form is lost); JPEG keeps its own quality settings
     (quantization tables, subsampling) and its progressive layout, with coding tables made
     for the image (about its size; a subsampling Pillow cannot write, 4:4:0 or 4:1:1, and a
     4:2:2 photo turned upright by its orientation get every colour sample, 4:4:4, and may
@@ -341,6 +346,7 @@ def _build_clean_static(src: Image.Image) -> Image.Image:
     Palette ('P', and 'PA' with an alpha channel, e.g. a TIFF) images are converted to RGB/RGBA:
     this preserves the appearance (and any transparency) while avoiding palette-handling
     differences across Pillow versions (a new 'PA' image would not get the palette).
+    The pixels stay the same, but the file grows (documented in "What is kept").
     """
     work = src
     if work.mode in ("P", "PA"):
@@ -893,10 +899,12 @@ def _save_png16(src_path: str, tmp: str, header) -> None:
         body = data[pos + 8:pos + 8 + length]
         if len(body) < length:
             raise ValueError("truncated PNG chunk")
+        # Only the bytes Pillow reads (13 of IHDR, the 6 of an RGB colour key): text put after
+        # them stayed in the clean file.
         if kind == b"IHDR":
-            ihdr = body
+            ihdr = body[:13]
         elif kind == b"tRNS" and ctype == 2:
-            trns = body
+            trns = body[:6] if len(body) >= 6 else None
         elif kind == b"IDAT":
             idat.append(body)
         elif kind == b"IEND":
@@ -2029,8 +2037,8 @@ class MetadataRemovalScript(scripts.Script):
                 "<div style='opacity:.7;font-size:.9em;line-height:1.4'>"
                 "When enabled, every image" + (" and video" if video else "") + " generated in this tab "
                 "is saved without prompt, parameters or other data readable by «PNG Info». Leave it off "
-                "to save normally. File names are not changed (they can hold the seed and the prompt's "
-                "words). A prompt hidden in the pixels (stealth infotext) cannot be removed, only "
+                "to save normally. File and folder names are not changed (they can hold the seed and the "
+                "prompt's words). A prompt hidden in the pixels (stealth infotext) cannot be removed, only "
                 "reported below the gallery. The gallery's Save and Zip copies are clean only for the "
                 f"last {_MR_JOBS_MAX} generations made with this on; the log.csv they write and "
                 "params.txt keep the prompt. "
@@ -3585,6 +3593,18 @@ def _ib_show_info(current, result):
     return gr.update()
 
 
+def _ib_show_info_add(current, result):
+    """_ib_show_info, plus the Image Browser's «Additional Generation Info» HTML box (filled from
+    the file when an image is selected, see its option image_browser_info_add): after an
+    overwrite it shows what the new «Generation Info» holds, as the Image Browser writes it."""
+    box = _ib_show_info(current, result)
+    if not isinstance(box, str):
+        return box, gr.update()
+    if not box:
+        return box, "<div><p>Nothing found in the image.<p></div>"
+    return box, f"<div><p><b>parameters</b></p><p>{html.escape(box).replace(chr(10), '<br>')}</p></div>"
+
+
 # State to hook the Image Browser components as they are created.
 _IB = {"last_base": None, "pending": {}}
 _DEL_SUFFIX = "_image_browser_del_img_btn"
@@ -3594,10 +3614,10 @@ def _on_after_component(component, **kwargs):
     """Inject the "Delete metadata" button next to the Image Browser's "Delete".
 
     For each of its tabs the Image Browser creates, in this order: the Delete button
-    (elem_id "<base>_image_browser_del_img_btn"), then the "Generation Info" Textbox,
-    then the "File Name" Textbox (which holds the path). We capture these three
-    components and wire the click. Everything in try/except: if something doesn't match,
-    the Image Browser stays intact.
+    (elem_id "<base>_image_browser_del_img_btn"), the "Additional Generation Info" HTML box,
+    the "Generation Info" Textbox, then the "File Name" Textbox (which holds the path). We
+    capture these components (the HTML box only when it is there) and wire the click.
+    Everything in try/except: if something doesn't match, the Image Browser stays intact.
     """
     try:
         eid = getattr(component, "elem_id", None) or ""
@@ -3652,7 +3672,8 @@ def _on_after_component(component, **kwargs):
             base = eid[: -len(_DEL_SUFFIX)]
             btn = gr.Button("Delete metadata", elem_id=f"{base}_metadata_removal_btn")
             status = gr.HTML()  # visual confirmation below the button
-            _IB["pending"][base] = {"button": btn, "status": status, "info": None}
+            _IB["pending"][base] = {"button": btn, "status": status, "info": None, "info_add": None,
+                                    "add_next": False}
             _IB["last_base"] = base
             return
 
@@ -3664,7 +3685,14 @@ def _on_after_component(component, **kwargs):
             return
 
         label = getattr(component, "label", None)
-        if isinstance(component, gr.Textbox) and label == "Generation Info" and entry["info"] is None:
+        if isinstance(component, gr.HTML) and entry["info"] is None and entry["info_add"] is None:
+            # Between Delete and «Generation Info»: the heading "Additional Generation Info", then
+            # the HTML box it names (shown with the Image Browser's option image_browser_info_add).
+            if entry["add_next"]:
+                entry["info_add"], entry["add_next"] = component, False
+            elif "Additional Generation Info" in str(getattr(component, "value", None) or ""):
+                entry["add_next"] = True
+        elif isinstance(component, gr.Textbox) and label == "Generation Info" and entry["info"] is None:
             entry["info"] = component
         elif isinstance(component, gr.Textbox) and label == "File Name":
             # "File Name" is the last of the three: now we wire the button.
@@ -3683,9 +3711,9 @@ def _on_after_component(component, **kwargs):
                     outputs=[result, entry["status"]],
                 ).then(
                     # Reads «File Name» again: the user may have selected another image meanwhile.
-                    fn=_ib_show_info,
+                    fn=_ib_show_info_add if entry["info_add"] is not None else _ib_show_info,
                     inputs=[component, result],
-                    outputs=[entry["info"]],
+                    outputs=[entry["info"]] + ([entry["info_add"]] if entry["info_add"] is not None else []),
                 )
                 # Another image selected: the message about the previous one goes.
                 component.change(fn=lambda: "", outputs=[entry["status"]], show_progress="hidden")
