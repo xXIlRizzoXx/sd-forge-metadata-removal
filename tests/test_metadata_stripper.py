@@ -1024,8 +1024,11 @@ class CoreCleaning(Base):
             self.assertEqual(im.n_frames, 3)
         try:
             self.mr.strip_file(src, src)  # in place, as the overwrite mode
-        except struct.error:  # Pillow 9.5: left as it is (listed as an error)
+        except ValueError as exc:  # Pillow 9.5: left as it is (listed as an error)
             self.assertTrue(raw(src) == data)
+            # The reason shown in the report is plain, not Pillow's "'H' format requires ...".
+            self.assertEqual(str(exc), self.mr._APNG_DURATION_ERROR)
+            self.assertIn("65.5 seconds", str(exc))
         else:
             self.assertNoSecret(src)
             with Image.open(src) as out:

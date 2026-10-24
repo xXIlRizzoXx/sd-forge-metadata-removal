@@ -441,6 +441,8 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng:
 _APNG_ALPHA_ERROR = ("animation whose transparency changes where its colours do not: the image library "
                      "of this web UI (Pillow 9.5, e.g. on AUTOMATIC1111) would lose that change when "
                      "writing it as an APNG, so it is left as it is")
+_APNG_DURATION_ERROR = ("an APNG frame shown for 65.5 seconds or more cannot be written by the image "
+                        "library of this web UI (Pillow 9.5, e.g. on AUTOMATIC1111), so it is left as it is")
 _apng_alpha_writer = []  # the probe's result, once it has run
 
 
@@ -1221,11 +1223,16 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 raise ValueError(_APNG_ALPHA_ERROR)
             try:
                 first_frame.save(tmp, format=out_format, **anim_kwargs)
-            except Exception:
+            except Exception as exc:
                 # Robust fallback for a GIF only: if the GIF encoder still fails, save a single
                 # CLEAN frame (what matters is removing the metadata). An APNG or WebP (e.g. an
                 # APNG frame of 65.5 s or more, which Pillow 9.5 cannot write) is not flattened
                 # in silence: the error keeps the original untouched, as for a TIFF.
+                if (out_format == "PNG" and isinstance(exc, struct.error)
+                        and any((d or 0) > 65535 for d in durations)):
+                    # Pillow 9.5 stores an APNG delay in 16 bits of milliseconds: its own message
+                    # ("'H' format requires 0 <= number <= 65535") says nothing to the user.
+                    raise ValueError(_APNG_DURATION_ERROR) from None
                 if out_format != "GIF":
                     raise
                 _save_static(frames[0], tmp, out_format, save_kwargs)
