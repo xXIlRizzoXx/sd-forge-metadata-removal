@@ -4056,6 +4056,34 @@ class BatchFromDirectory(Base):
         self.assertEqual(raw(card), before)
         self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal")))
 
+    @unittest.skipUnless(os.name == "nt", "drive letters exist on Windows only")
+    def test_drive_letter_with_a_folder_name_is_read_from_the_drive_root(self):
+        # "F:photos" names "photos" inside the process's current folder on drive F: (for the web
+        # UI's own drive, its install folder), so it is read from the drive root: the folder
+        # "photos" right below the root of F:.
+        target = self.path("album", "a.png")
+        old_cwd = os.getcwd()
+        install = os.path.dirname(self.path("install", "x"))
+        os.chdir(install)  # the web UI runs from its install folder, on the same drive
+        self.addCleanup(os.chdir, old_cwd)  # before the temp folder is removed
+        drive, rest = os.path.splitdrive(os.path.dirname(target))
+        rest = rest.lstrip("\\/")  # "F:<folder>" without a backslash after the drive letter
+        # The same name read from the current folder: a different folder, with its own prompt.
+        decoy = os.path.join(install, rest, "a.png")
+        os.makedirs(os.path.dirname(decoy))
+        gradient().save(decoy, pnginfo=png_info(parameters=SECRET))
+        before = raw(decoy)
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        for typed in (drive + rest, drive.lower() + rest, drive + rest.replace("\\", "/")):
+            for recursive in (False, True):
+                with self.subTest(typed=typed, recursive=recursive):
+                    gradient().save(target, pnginfo=png_info(parameters=SECRET))
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        report = self.mr.clean_directory(typed, recursive)
+                    self.assertIn("cleaned: 1", report)
+                    self.assertNoSecret(target)
+                    self.assertEqual(raw(decoy), before)
+
     @unittest.skipUnless(os.name == "nt", "UNC paths exist on Windows only")
     def test_network_share_root_with_the_long_path_prefix_is_refused(self):
         # Python 3.10 (AUTOMATIC1111) keeps "\\?\UNC" as the drive of "\\?\UNC\server\share\", so
