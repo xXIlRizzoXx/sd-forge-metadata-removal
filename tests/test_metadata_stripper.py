@@ -1005,36 +1005,41 @@ class CoreCleaning(Base):
         def rows(colour):
             return zlib.compress((b"\x00" + bytes(colour) * 4) * 4)
 
-        data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 6, 0, 0, 0))
-                + png_chunk(b"acTL", struct.pack(">II", 3, 0)) + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B))
-        seq = 0
-        for i, (colour, delay) in enumerate(zip(((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255)), (1, 70, 1))):
-            data += png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, 4, 4, 0, 0, delay, 1, 0, 0))  # delay/1 s
-            seq += 1
-            if i:
-                data += png_chunk(b"fdAT", struct.pack(">I", seq) + rows(colour))
+        red, green, blue = (255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255)
+        # A 70 s slide; then two identical 40 s slides, which Pillow 9.5 merges into one 80 s frame.
+        for name, slides in (("slides.png", ((red, 1), (green, 70), (blue, 1))),
+                             ("merged.png", ((red, 1), (green, 40), (green, 40)))):
+            data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 6, 0, 0, 0))
+                    + png_chunk(b"acTL", struct.pack(">II", 3, 0)) + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B))
+            seq = 0
+            for i, (colour, delay) in enumerate(slides):
+                data += png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, 4, 4, 0, 0, delay, 1, 0, 0))  # delay/1 s
                 seq += 1
+                if i:
+                    data += png_chunk(b"fdAT", struct.pack(">I", seq) + rows(colour))
+                    seq += 1
+                else:
+                    data += png_chunk(b"IDAT", rows(colour))
+            data += png_chunk(b"IEND", b"")
+            src = self.path("in", name)
+            with open(src, "wb") as fh:
+                fh.write(data)
+            with Image.open(src) as im:
+                self.assertEqual(im.n_frames, 3)
+            try:
+                self.mr.strip_file(src, src)  # in place, as the overwrite mode
+            except ValueError as exc:  # Pillow 9.5: left as it is (listed as an error)
+                self.assertTrue(raw(src) == data, name)
+                # The reason shown in the report is plain, not Pillow's "'H' format requires ...".
+                self.assertEqual(str(exc), self.mr._APNG_DURATION_ERROR, name)
+                self.assertIn("65.5 seconds", str(exc))
             else:
-                data += png_chunk(b"IDAT", rows(colour))
-        data += png_chunk(b"IEND", b"")
-        src = self.path("in", "slides.png")
-        with open(src, "wb") as fh:
-            fh.write(data)
-        with Image.open(src) as im:
-            self.assertEqual(im.n_frames, 3)
-        try:
-            self.mr.strip_file(src, src)  # in place, as the overwrite mode
-        except ValueError as exc:  # Pillow 9.5: left as it is (listed as an error)
-            self.assertTrue(raw(src) == data)
-            # The reason shown in the report is plain, not Pillow's "'H' format requires ...".
-            self.assertEqual(str(exc), self.mr._APNG_DURATION_ERROR)
-            self.assertIn("65.5 seconds", str(exc))
-        else:
-            self.assertNoSecret(src)
-            with Image.open(src) as out:
-                self.assertEqual(out.n_frames, 3)
-                out.seek(1)
-                self.assertEqual(out.info.get("duration"), 70000)
+                self.assertNoSecret(src)
+                if name == "slides.png":
+                    with Image.open(src) as out:
+                        self.assertEqual(out.n_frames, 3)
+                        out.seek(1)
+                        self.assertEqual(out.info.get("duration"), 70000)
         # Any animation the encoder cannot write, on every host.
         def cannot_write(*args, **kwargs):
             raise struct.error("the animation cannot be written")
