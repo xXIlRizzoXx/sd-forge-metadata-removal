@@ -27,7 +27,8 @@ versioning follows [SemVer](https://semver.org/).
   to write no infotext at all when the checkbox is on. The JPG copy of a large img2img input
   image saved by *Save a copy of the init image before img2img* no longer keeps that image's
   own comment either (a JPEG or GIF comment, which may hold a prompt and which PNG Info reads
-  as one).
+  as one), and that copy saved as HEIF (Forge Neo) or AVIF (AUTOMATIC1111) no longer keeps
+  the input image's own XMP, which those writers copied into the file.
 - **Automatic cleaning** of **AVIF/JXL** outputs: they are saved without the prompt, also
   the gallery's *Save* copy in JXL of an image whose gallery file still holds the prompt in
   its EXIF (the JXL writer copies the EXIF of the image it is given, and rebuilds a JPEG
@@ -96,9 +97,10 @@ versioning follows [SemVer](https://semver.org/).
   the orientation tag is removed with the rest of the metadata, so
   it is now applied to the pixels (the cleaned image displayed sideways or upside down). A
   16-bit colour PNG is kept bit for bit instead: its tag is removed but its pixels are not
-  turned, so it displays as it is stored. On AUTOMATIC1111 an AVIF whose rotation is stored
-  only as a rotation box (as Forge Neo writes it) is cleaned as it is stored too, so it may
-  display sideways: the AVIF plugin there does not read that box.
+  turned, so it displays as it is stored, and so does an animation (APNG, animated WEBP),
+  whose frames are kept as stored: it may display sideways. On AUTOMATIC1111 an AVIF whose
+  rotation is stored only as a rotation box (as Forge Neo writes it) is cleaned as it is
+  stored too, so it may display sideways: the AVIF plugin there does not read that box.
 - An **uncompressed TIFF** (grayscale, palette, RGBA, CMYK or 16-bit grayscale) that its
   EXIF orientation turns sideways keeps its picture on Forge Neo: a single-page one was
   rewritten with scrambled pixels (the Pillow version of Forge Neo misreads such a file when
@@ -220,8 +222,8 @@ versioning follows [SemVer](https://semver.org/).
   holds no metadata a cleaning would remove, says so and makes no new copy: it made one more
   copy there on every click (`x_1.png`, `x_2.png`, …). One that still holds such metadata
   (text, EXIF, XMP, IPTC, C2PA, an ICC profile, any PNG chunk or JPEG segment besides the
-  image's own, bytes after what a PNG's header, colour key or palette needs, a GIF comment or
-  application block, the text and metadata tags of each TIFF
+  image's own, bytes after what a PNG's header, colour key, palette or animation chunks
+  need, a GIF comment or application block, the text and metadata tags of each TIFF
   page, data after the end of a PNG, JPEG, WEBP, GIF or BMP) still gets a clean copy; other
   TIFF tags and text hidden inside the compressed image data itself are not looked for.
 - In the default dedicated-folder mode, **Batch from Directory** on a folder that contains
@@ -291,7 +293,10 @@ versioning follows [SemVer](https://semver.org/).
   run saved in and whether it kept the subfolder structure, as read when the run started. The
   folder name changed in Settings (or *Recreate the source subfolder structure* turned off)
   during a long run made the summary name the new folder, where nothing had been saved, and
-  the Image Browser button did the same for a click made meanwhile.
+  the Image Browser button did the same for a click made meanwhile. The run also saves in
+  that folder when the name is changed while the folder is still being scanned: it saved in
+  the new one, and when that was an older dedicated folder inside the chosen folder, it
+  copied that folder's clean copies again, into itself.
 - **Overwrite mode** (*Batch from Directory* and the Image Browser button): a `.txt` file
   next to an image that still holds the prompt (written by the web UI's *save_txt* option) is
   now listed with a warning; the summary said the job was done while the prompt stayed in
@@ -330,7 +335,11 @@ versioning follows [SemVer](https://semver.org/).
   with a note that says so.
 - A **copy suffix** with a path separator or another character file names cannot hold (e.g.
   `\..\x`, `/x`, `:x`) now falls back to `_clean`: the copies were written into another
-  folder, even outside the images root, all onto the same file.
+  folder, even outside the images root, all onto the same file. So does a copy suffix longer
+  than 100 characters (e.g. a prompt pasted into the box by mistake): every copy failed with
+  the system's own error (on Windows "[WinError 123] ..."). An image whose copy name would
+  still be longer than a file name can be (255 characters) is not copied, with a message
+  that says so.
 - A **dedicated folder name** Windows cannot create (e.g. `AI:clean`, `clean?`, `NUL`), or that
   no system can create (longer than 255 characters, e.g. a prompt pasted into the box by
   mistake, or the name of a file already in the images root, e.g. `params.txt`), now
@@ -360,7 +369,9 @@ versioning follows [SemVer](https://semver.org/).
   until then (the Image Browser then shows "parameters" and "None" for the clean image).
 - The Image Browser **Delete metadata** button on an image in a format it does not clean (e.g.
   AVIF, SVG, a video) now says the image was NOT cleaned: it answered "Select a supported image
-  first.", as if nothing were selected. Its message now names the image in every case and goes
+  first.", as if nothing were selected. So does a click on an image the Image Browser still
+  shows that is not there any more (moved or deleted outside it, on a disconnected drive),
+  naming it. Its message now names the image in every case and goes
   when another image is selected: "Metadata removed (original overwritten)." and "Error while
   cleaning (see console)." named none and stayed under every image selected afterwards, so
   they read as the result of an image that had not been cleaned. A result that arrives after

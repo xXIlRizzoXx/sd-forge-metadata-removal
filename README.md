@@ -162,8 +162,8 @@ modes**:
   `.png`, is decoded by the image library's JPEG XL plugin as soon as it is opened): text
   fields, EXIF, XMP, IPTC, C2PA and ICC profiles,
   every PNG chunk and JPEG segment besides the image's own (and bytes after what a PNG's
-  header, colour key or palette needs), the comment and application blocks of a GIF, the text
-  and metadata tags of each TIFF page (e.g. its description, document or page
+  header, colour key, palette or animation chunks need), the comment and application blocks
+  of a GIF, the text and metadata tags of each TIFF page (e.g. its description, document or page
   name), and data after the end of a PNG, JPEG, WEBP, GIF or BMP. Other TIFF tags and text
   hidden inside the compressed image data itself are not looked for: to have such a file
   cleaned, rename it (so that its name does not end with the suffix) or move it out of
@@ -332,7 +332,9 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   `.jpg`): the EXIF orientation is removed with
   the rest of the metadata, so it is applied to the pixels and the image stays upright. The
   exception is a 16-bit colour PNG, which is kept bit for bit: its orientation tag is removed
-  too, but its pixels are not turned, so it displays as it is stored. On AUTOMATIC1111 an
+  too, but its pixels are not turned, so it displays as it is stored. So does an animation
+  (APNG, animated WEBP): its orientation tag is removed, but its frames are kept as they
+  are stored, so it may display sideways. On AUTOMATIC1111 an
   AVIF image named `.jpg`, `.png` or `.webp` whose rotation is stored only as a rotation box
   (as Forge Neo writes it) is also cleaned as it is stored, so it may display sideways: the
   AVIF plugin there does not read that box (a rotation in the AVIF's EXIF is applied).
@@ -408,7 +410,9 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
   the dedicated folder.
 - **Suffix** for clean copies (default `_clean`): a plain part of the file name; a value
   with a path separator (`\`, `/`) or another character file names cannot hold
-  (`: * ? " < > |`) falls back to `_clean`.
+  (`: * ? " < > |`) falls back to `_clean`, and so does one longer than 100 characters
+  (e.g. a prompt pasted into the box by mistake). An image whose copy name would still be
+  longer than a file name can be (255 characters) is not copied, and the message says so.
 - Also delete the sidecar `.txt` parameters file during automatic cleaning: only the one
   the web UI writes for that image (*save_txt*); any other `.txt` with the same name, such
   as a caption in a training dataset, is never deleted. If off, the `.txt` is still written

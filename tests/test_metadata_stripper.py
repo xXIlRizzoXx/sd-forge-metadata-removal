@@ -1303,6 +1303,27 @@ class CoreCleaning(Base):
         with Image.open(dst) as out:
             self.assertTrue(out.convert("RGB").tobytes() == stored.transpose(turns[6]).tobytes())
 
+    def test_animation_with_an_exif_orientation_keeps_its_frames_as_stored(self):
+        # An APNG or animated WEBP with an EXIF Orientation: the tag goes with the rest of the
+        # metadata, but its frames are not turned (the docs say so, see
+        # test_orientation_docs_name_the_animation_exception).
+        frames = [gradient(size=(40, 20)), noise(size=(40, 20)), gradient(size=(40, 20)).transpose(
+            getattr(Image, "Transpose", Image).FLIP_LEFT_RIGHT)]
+        for ext, kwargs in ((".png", {}), (".webp", {"lossless": True})):
+            exif = Image.Exif()
+            exif[0x0112] = 6
+            exif[0x010E] = SECRET
+            src = self.path("in", f"anim{ext}")
+            frames[0].save(src, save_all=True, append_images=frames[1:], duration=100, loop=0,
+                           exif=exif.tobytes(), **kwargs)
+            dst = self.path("out", f"anim{ext}")
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            with Image.open(dst) as out:
+                self.assertEqual(out.n_frames, 3, ext)
+                self.assertNotIn(0x0112, out.getexif(), ext)
+                self.assertEqual(out.size, (40, 20), ext)
+
     def test_avif_rotation_is_applied_to_the_pixels(self):
         # An AVIF photo stored sideways with a rotation box (irot), which browsers always apply,
         # named .jpg/.png/.webp: Pillow's AVIF plugin reports the rotation as the EXIF Orientation
@@ -2873,6 +2894,43 @@ class AutoClean(Base):
             else:
                 self.assertIn(SECRET_B, raw(copy))
             self.end_job()
+
+    def test_copy_of_an_input_image_in_heif_or_avif_drops_its_xmp(self):
+        # save_init_img with Image Format heif (Forge Neo, pillow_heif) or avif (AUTOMATIC1111,
+        # pillow_avif): those writers copy the XMP of the image they are given (im.info "xmp" or
+        # "XML:com.adobe.xmp", e.g. of a PNG or JPEG input image) into the file, which the
+        # extension cannot rewrite: the copy kept it and was reported "could NOT clean".
+        def heif_like_save(image, path):
+            meta = PngImagePlugin.PngInfo()  # a file Pillow reads back, holding what the writer copied
+            xmp = image.info.get("xmp") or image.info.get("XML:com.adobe.xmp")
+            if xmp:
+                meta.add_itxt("XML:com.adobe.xmp", xmp.decode() if isinstance(xmp, bytes) else xmp)
+            image.save(path, format="PNG", pnginfo=meta)
+
+        xmp = f'<x:xmpmeta><rdf:Description dc:description="{SECRET}"/></x:xmpmeta>'
+        for n, (key, enabled) in enumerate((("xmp", True), ("XML:com.adobe.xmp", True), ("xmp", False))):
+            with self.subTest(key=key, enabled=enabled):
+                forge_stubs.WARNINGS.clear()
+                self.start_job(ts=self.TS[:-1] + str(n))
+                self.make_p(enabled)
+                image = gradient()
+                image.info[key] = xmp.encode() if key == "xmp" else xmp
+                path = self.out("init-images", f"hash{n}.heif")
+                params = forge_stubs.ImageSaveParams(image, None, path, image.info)  # existing_info=img.info
+                for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
+                    fn(params)
+                heif_like_save(params.image, path)
+                with contextlib.redirect_stdout(io.StringIO()) as console:
+                    for fn in forge_stubs.REGISTERED.get("on_image_saved", []):
+                        fn(params)
+                if enabled:
+                    self.assertNotIn(SECRET_B, raw(path))
+                    self.assertNotIn("could NOT clean", console.getvalue())
+                    self.assertIn("was saved without metadata", console.getvalue())
+                else:
+                    self.assertIn(SECRET_B, raw(path))
+                self.end_job()
+                self.assertEqual(forge_stubs.WARNINGS, [])
 
     # ---- images handed back in memory (gallery previews of unsaved images, API base64)
     def returned_images(self):
@@ -4582,6 +4640,32 @@ class BatchFromDirectory(Base):
         self.assertIn(f"Cleaned copy saved in <code>{html.escape(out)}</code> as <code>0.png</code>", status)
         self.assertNoSecret(os.path.join(out, "0.png"))
 
+    def test_folder_renamed_during_the_scan_gets_no_copies_of_its_copies(self):
+        # The dedicated folder skipped by the scan was read before it, the one written into after
+        # it: renamed in Settings while a large folder was scanned, to an older dedicated folder
+        # inside the chosen one, the run copied that folder's clean copies into itself
+        # ("Old copies/Old copies/...", "a_1.png"). The structure setting is read at the start too.
+        gradient().save(os.path.join(os.path.dirname(self.path("outputs", "txt2img-images", "x")), "a.png"),
+                        pnginfo=png_info(parameters=SECRET))
+        old = os.path.dirname(self.path("outputs", "Old copies", "txt2img-images", "x"))
+        gradient().save(os.path.join(old, "a.png"))
+        before = files_in(os.path.join(self.root, "Old copies"))
+        real_collect = self.mr._collect_folder_files
+
+        def collect_then_change_settings(*args, **kwargs):
+            found = real_collect(*args, **kwargs)
+            self.opts.mr_folder_name = "Old copies"  # Settings applied while the folder is scanned
+            self.opts.mr_preserve_structure = False
+            return found
+
+        out = os.path.join(self.root, "Metadata Removal")
+        with mock.patch.object(self.mr, "_collect_folder_files", collect_then_change_settings):
+            report = self.mr.clean_directory(self.root, True)
+        self.assertEqual(files_in(os.path.join(self.root, "Old copies")), before)
+        self.assertEqual(files_in(out), ["Old copies/txt2img-images/a.png", "txt2img-images/a.png"])
+        self.assertNoSecret(os.path.join(out, "txt2img-images", "a.png"))
+        self.assertIn(f"Saved in <code>{html.escape(out)}</code> (subfolder structure preserved).", report)
+
     def test_copy_made_by_the_image_browser_during_a_run_is_not_called_an_image_of_the_user(self):
         # Copy mode: an Image Browser click on an image of the folder while Batch from Directory
         # cleans it made a correct clean copy, then the run reported for that image "its clean
@@ -5008,6 +5092,31 @@ class BatchFromDirectory(Base):
         self.assertEqual(self.mr._output_settings()[1], "-no meta")
         self.mr.clean_directory(folder, False)
         self.assertNoSecret(os.path.join(folder, "a-no meta.png"))
+
+    def test_copy_suffix_too_long_for_a_file_name_falls_back_to_the_default(self):
+        # A prompt pasted into the suffix box by mistake: every copy failed with the system's own
+        # "[WinError 123] ..." (the Image Browser: "Error while cleaning ... (see console)"),
+        # while a dedicated folder name that long falls back to the default.
+        folder = self.make_folder()
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        pasted = "_masterpiece, best quality, " + "a red fox in the snow, " * 12
+        for suffix, kept in ((pasted, False), ("x" * 101, False), ("x" * 100, True), ("é" * 100, True)):
+            with self.subTest(length=len(suffix)):
+                self.opts.mr_copy_suffix = suffix
+                with contextlib.redirect_stdout(io.StringIO()) as console:
+                    self.assertEqual(self.mr._output_settings()[1], suffix if kept else "_clean")
+                self.assertEqual("too long" in console.getvalue(), not kept)
+        self.opts.mr_copy_suffix = pasted
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("cleaned: 2 — errors: 0", report)
+        self.assertEqual(sorted(os.listdir(folder)), ["a.png", "a_clean.png", "b.jpg", "b_clean.jpg", "sub"])
+        self.assertNoSecret(os.path.join(folder, "a_clean.png"))
+        # A copy name that is still too long (a long image name): a clear reason, not the system's.
+        long_copy = os.path.join(folder, "n" * 250 + "_clean.png")
+        taken = self.mr._copy_taken(long_copy, "_clean")
+        self.assertIn("longer than a file name can be", taken)
+        self.assertIn("shorten the copy suffix", taken)
+        self.assertIsNone(self.mr._copy_taken(os.path.join(folder, "n" * 245 + "_clean.png"), "_clean"))
 
 
 class UploadTabPlayer:
@@ -5616,11 +5725,20 @@ class UploadsAndButtons(Base):
         status = self.mr.ib_delete_metadata(odd)[1]
         self.assertIn("<code>.a&amp;b</code>", status)
         self.assertIn("<code>x.a&amp;b</code>", status)
-        # Nothing selected, or a file that is gone: still asked to select an image.
-        for selected in ("", None, self.path("lib", "gone.png")):
+        # Nothing selected: asked to select an image.
+        for selected in ("", None):
             box, status = self.mr.ib_delete_metadata(selected)
             self.assertEqual(box, {"__type__": "update"})
             self.assertIn("Select a supported image first.", status)
+        # A file the Image Browser still shows that is gone (moved or deleted outside it, a
+        # drive disconnected) is named: it was also told to select an image.
+        for name, shown in (("gone.png", "gone.png"), ("a&b.png", "a&amp;b.png")):
+            box, status = self.mr.ib_delete_metadata(self.path("lib", name))
+            self.assertEqual(box, {"__type__": "update"})
+            self.assertNotIn("Select", status)
+            self.assertIn(f"<code>{shown}</code> was NOT cleaned", status)
+            self.assertIn("not there any more", status)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal")))
 
     def test_image_browser_error_message_names_the_image(self):
         # "Error while cleaning (see console)." named no image: arriving after another image was
@@ -6164,9 +6282,31 @@ class UploadsAndButtons(Base):
             return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + chunks
                     + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
 
+        def apng_with_tail(kind):  # an APNG Pillow writes, with a prompt after its acTL or first fcTL
+            buf = io.BytesIO()
+            gradient("RGBA", (4, 4)).save(buf, "PNG", save_all=True, append_images=[noise("RGBA", (4, 4))],
+                                          duration=[100, 200])
+            data, pos, out, done = buf.getvalue(), 8, b"\x89PNG\r\n\x1a\n", False
+            while pos + 8 <= len(data):
+                length, name = struct.unpack(">I4s", data[pos:pos + 8])
+                body = data[pos + 8:pos + 8 + length]
+                if kind is not None and name == kind and not done:
+                    body, done = body + SECRET_B, True
+                out += png_chunk(name, body)
+                pos += 12 + length
+            return out
+
+        # A palette image's PLTE holds at most 2 ** bit depth entries (and 256), of 3 bytes each:
+        # Pillow reads no more, the rest (e.g. a prompt) is dropped by a cleaning.
         grey, rgb, rgba = b"\0\0\1\0\1\0", (b"\0" + bytes(6)) * 2, (b"\0" + bytes(8)) * 2
         plte = png_chunk(b"PLTE", bytes((255, 0, 0, 0, 255, 0)))
-        dirty = {"ihdr.png": png(2, 8, rgb, ihdr_tail=SECRET_B),
+        bits = b"\0\x40" * 2  # 2x2 pixels, 1 byte a row at 1 or 2 bits
+        dirty = {"pal1-plte.png": png(3, 1, bits, png_chunk(b"PLTE", bytes(6) + SECRET_B + b"\0")),
+                 "pal2-plte.png": png(3, 2, bits, png_chunk(b"PLTE", bytes(12) + SECRET_B + b"\0")),
+                 "pal-plte-not3.png": png(3, 8, grey, png_chunk(b"PLTE", bytes(6) + SECRET_B)),
+                 "actl.png": apng_with_tail(b"acTL"),
+                 "fctl.png": apng_with_tail(b"fcTL"),
+                 "ihdr.png": png(2, 8, rgb, ihdr_tail=SECRET_B),
                  "ihdr16.png": png(2, 16, (b"\0" + bytes(12)) * 2, ihdr_tail=SECRET_B),
                  "trns.png": png(2, 8, rgb, png_chunk(b"tRNS", struct.pack(">3H", 1, 2, 3) + SECRET_B)),
                  "grey-trns.png": png(0, 8, grey, png_chunk(b"tRNS", b"\0\1" + SECRET_B)),
@@ -6179,9 +6319,25 @@ class UploadsAndButtons(Base):
                  "grey16-key.png": png(0, 16, b"\0" + bytes(4) + b"\0" + bytes(4), png_chunk(b"tRNS", b"\1\2")),
                  "pal-short.png": png(3, 8, grey, plte + png_chunk(b"tRNS", b"\x80")),
                  "pal-full.png": png(3, 8, grey, plte + png_chunk(b"tRNS", b"\x80\0")),
-                 "pal.png": png(3, 8, grey, plte)}
+                 "pal.png": png(3, 8, grey, plte),
+                 "pal1.png": png(3, 1, bits, plte),
+                 "pal2-short.png": png(3, 2, bits, png_chunk(b"PLTE", bytes(9))),
+                 "pal2-full.png": png(3, 2, bits, png_chunk(b"PLTE", bytes(12))),
+                 "pal8-256.png": png(3, 8, grey, png_chunk(b"PLTE", bytes(768))),
+                 "apng.png": apng_with_tail(None)}
+        for colours in (2, 4, 16, 256):  # palette PNGs as Pillow writes them (1, 2, 4 and 8 bits)
+            buf = io.BytesIO()
+            noise("L", (8, 8)).quantize(colours).save(buf, "PNG")
+            clean[f"pillow-p{colours}.png"] = buf.getvalue()
         out = self.mr._extension_dir()
         os.makedirs(out)
+        # More than 256 entries: Pillow cannot even open it ("invalid palette size"); never "clean".
+        big = os.path.join(out, "pal-over256.png")
+        with open(big, "wb") as fh:
+            fh.write(png(3, 8, grey, png_chunk(b"PLTE", bytes(768) + SECRET_B + b"\0")))
+        self.assertNotIn(self.mr._removable_metadata(big), ([], None))
+        self.assertNotIn("already in the dedicated folder", self.mr.ib_delete_metadata(big)[1])
+        os.remove(big)
         folder = os.path.dirname(self.path("lib", "x"))
         for name, data in {**dirty, **clean}.items():
             stem, ext = os.path.splitext(name)
@@ -7623,6 +7779,25 @@ class PublicTexts(Base):
                 if applied.search(block):
                     found += 1
                     self.assertTrue("16-bit colour PNG" in " ".join(block.split()), f"{name}: {' '.join(block.split())[:100]}")
+        self.assertEqual(found, 3)
+
+    def test_orientation_docs_name_the_animation_exception(self):
+        # The docs promised every image with an EXIF orientation stays upright, with only the
+        # 16-bit PNG and the AUTOMATIC1111 AVIF exceptions: an APNG or animated WEBP has its tag
+        # removed but its frames kept as stored (see
+        # test_animation_with_an_exif_orientation_keeps_its_frames_as_stored).
+        applied = re.compile(r"orientation.*applied to the pixels", re.I | re.S)
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        found = 0
+        for name, text in texts:
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if applied.search(block):
+                    found += 1
+                    self.assertIn("animated WEBP", block, f"{name}: {block[:100]}")
+                    self.assertIn("APNG", block, f"{name}: {block[:100]}")
         self.assertEqual(found, 3)
 
     def test_avif_rotation_docs_name_the_automatic1111_exception(self):

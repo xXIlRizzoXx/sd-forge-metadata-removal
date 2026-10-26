@@ -215,8 +215,10 @@ its depth):
   - The orientation of photos (also the rotation of an AVIF named .jpg): the EXIF
     Orientation is removed with the rest, so
     it is applied to the pixels (not in a 16-bit colour PNG, kept bit for bit: it
-    displays as it is stored; nor, on AUTOMATIC1111, in an AVIF whose rotation is only
-    a rotation box, as Forge Neo writes it: the AVIF plugin there does not read it).
+    displays as it is stored; nor in an animation, APNG or animated WEBP, whose frames are
+    kept as stored: it may display sideways; nor, on AUTOMATIC1111, in an AVIF whose
+    rotation is only a rotation box, as Forge Neo writes it: the AVIF plugin there does not
+    read it).
   - Every frame of an animation (with its timings and loop; APNG frames as a browser draws
     them, on a canvas that starts clear; in a GIF with transparency, also on AUTOMATIC1111,
     opaque pixels of the colour its see-through ones have, e.g. a black outline, and the
@@ -1373,14 +1375,16 @@ def _png_text_keys(path: str):
     removes (e.g. C2PA "caBX", an ICC profile "iCCP") is named "png:<type>", and anything after
     the image's end (IEND), where Pillow stops reading (chunks or other bytes), "png:after end".
     So are an IHDR longer than its 13 bytes, a tRNS longer than its colour type needs (2 bytes
-    for grey, 6 for RGB, one per palette entry; none with an alpha channel) and a PLTE outside
-    a palette image: Pillow reads only those bytes, the rest (e.g. a prompt) is dropped."""
+    for grey, 6 for RGB, one per palette entry; none with an alpha channel), a PLTE outside
+    a palette image or, in one, longer than the whole entries its bit depth allows (2 ** bit
+    depth, at most 256, of 3 bytes each), and an APNG's acTL longer than 8 bytes or fcTL longer
+    than 26: Pillow reads only those bytes, the rest (e.g. a prompt) is dropped."""
     keys = []
     try:
         with open(path, "rb") as fh:
             if fh.read(8) != _PNG_SIGNATURE:
                 return keys
-            pos, ctype, colours = 8, None, None
+            pos, ctype, depth, colours = 8, None, 8, None
             while True:
                 head = fh.read(8)
                 if len(head) < 8:
@@ -1389,12 +1393,17 @@ def _png_text_keys(path: str):
                 if kind == b"IHDR":
                     header = fh.read(13)
                     ctype = header[9] if len(header) == 13 else None
+                    depth = header[8] if len(header) == 13 and header[8] < 9 else 8
                     if length > 13:
                         keys.append("png:IHDR")
                 elif kind == b"PLTE":
                     colours = length // 3
                     if ctype is not None and ctype != 3:  # a suggested palette, not part of the image
                         keys.append("png:PLTE")
+                    elif ctype == 3 and (length % 3 or colours > min(256, 1 << depth)):
+                        keys.append("png:PLTE")  # more than whole entries the bit depth allows
+                elif (kind == b"acTL" and length > 8) or (kind == b"fcTL" and length > 26):
+                    keys.append("png:" + kind.decode("latin-1"))  # an APNG control chunk with bytes after its own
                 elif kind == b"tRNS":
                     need = {0: 2, 2: 6, 3: colours}.get(ctype, 0)
                     if ctype is not None and need is not None and length > need:
@@ -1421,8 +1430,8 @@ def _removable_metadata(path: str):
     """The metadata a new cleaning of the file would remove, found without decoding the image
     (quick enough for every clean copy of a folder, checked before its progress bar starts): what
     Pillow reads when it opens the file (also an ICC profile); for a PNG every chunk besides the
-    image's own ones, also after the pixels (text, EXIF, C2PA, ...), the bytes of IHDR, PLTE and
-    tRNS the image does not use (see _png_text_keys), and anything after its end;
+    image's own ones, also after the pixels (text, EXIF, C2PA, ...), the bytes of IHDR, PLTE,
+    tRNS, acTL and fcTL the image does not use (see _png_text_keys), and anything after its end;
     for a JPEG or WebP every segment or chunk besides the image and its JFIF or Adobe header (also
     those Pillow keeps out of its info: IPTC, C2PA, and XMP on Pillow 9.5) and any data after the
     image's end; for a GIF every comment, text or application block (the loop count aside) and
@@ -1654,7 +1663,25 @@ def _output_settings():
     if not isinstance(suffix, str) or any(c in '\\/:*?"<>|' or ord(c) < 32 for c in suffix):
         _log(f"Invalid copy suffix {suffix!a} in Settings (it must be a plain name part): using '_clean'.")
         suffix = "_clean"
+    elif _name_units(suffix) > _MAX_SUFFIX:
+        # e.g. a prompt pasted into the box by mistake: no copy name could hold it (see _copy_taken).
+        _log(f"Copy suffix in Settings too long (over {_MAX_SUFFIX} characters): using '_clean'.")
+        suffix = "_clean"
     return mode, suffix
+
+
+_MAX_SUFFIX = 100  # characters of a copy suffix (a file name holds at most 255)
+
+
+def _name_units(name: str) -> int:
+    """The length of a file or folder name as the system limits it (255): UTF-16 units on
+    Windows, bytes elsewhere."""
+    if os.name == "nt":
+        return len(name.encode("utf-16-le", "surrogatepass")) // 2
+    try:  # an undecodable byte of a name read from the disk counts as that one byte
+        return len(name.encode("utf-8", "surrogateescape"))
+    except UnicodeError:  # a lone surrogate (half an emoji pasted, the API): 3 bytes, no error
+        return len(name.encode("utf-8", "surrogatepass"))
 
 
 def _images_root():
@@ -1707,14 +1734,7 @@ def _extension_dir():
     # Longer than a folder name can be (255 UTF-16 units on Windows, 255 bytes elsewhere), e.g. a
     # prompt pasted into the box by mistake, or the name of a FILE already in the images root
     # («params.txt»): no folder can be created under it either.
-    if os.name == "nt":
-        units = len(name.encode("utf-16-le", "surrogatepass")) // 2
-    else:
-        try:  # an undecodable byte of a name read from the disk counts as that one byte
-            units = len(name.encode("utf-8", "surrogateescape"))
-        except UnicodeError:  # a lone surrogate (half an emoji pasted, the API): 3 bytes, no error
-            units = len(name.encode("utf-8", "surrogatepass"))
-    if units > 255 or os.path.isfile(os.path.join(_images_root(), name)):
+    if _name_units(name) > 255 or os.path.isfile(os.path.join(_images_root(), name)):
         name = TAB_TITLE
     # A single segment: always a folder right inside the images root. A link the user put there
     # under that name (e.g. the folder moved to another disk) is followed, whatever the name.
@@ -1800,7 +1820,11 @@ def _copy_taken(dst: str, suffix: str, listed=None):
     ends with the suffix (on Windows dst also names photo_CLEAN.png, an image cleaned as an
     original) and it holds no metadata a cleaning would remove (a copy made here holds none).
     listed: normcase(path) -> path of the images of dst's folder as on disk (else it is listed; so
-    is a file not in it: one made after the scan, e.g. by an Image Browser click meanwhile)."""
+    is a file not in it: one made after the scan, e.g. by an Image Browser click meanwhile).
+    Also why no copy can be written at dst: its name is longer than a file name can be."""
+    if _name_units(os.path.basename(dst)) > 255:  # else the system's own error, e.g. "[WinError 123] ..."
+        return ("its clean copy's name would be longer than a file name can be (255 characters): "
+                "shorten the copy suffix in Settings → Metadata Removal, or the image's name")
     if not os.path.lexists(dst):
         return None
     folder = os.path.dirname(dst) or "."
@@ -2288,9 +2312,12 @@ def _on_before_image_saved(params):
         # Pillow's JPEG writer copies the image's own comment (e.g. of an img2img input image
         # saved by "Save a copy of the init image") into the JPG copy of large images; the JXL
         # writer (pillow-jxl-plugin), given exif=None, writes im.getexif(): the EXIF of the file a
-        # gallery's Save copy was opened from.
+        # gallery's Save copy was opened from. The HEIF writer (pillow_heif) and AUTOMATIC1111's
+        # AVIF writer (pillow_avif) copy the image's own XMP (e.g. of such an input image).
         own.pop("comment", None)
         own.pop("exif", None)
+        own.pop("xmp", None)
+        own.pop("XML:com.adobe.xmp", None)
         try:
             params.image.getexif().clear()  # what Pillow already read (e.g. opening a JPEG)
         except Exception:
@@ -2889,7 +2916,12 @@ def _clean_directory(input_dir, recursive, progress):
                 "specific folder, or turn off «Include subfolders».", "err")
 
     skip_suffix = suffix if mode == MODE_COPY else None
+    # Read once, before the scan: the folder skipped is the one written into, also when the
+    # Settings change while a large folder is scanned.
     skip_dir = _extension_dir() if mode == MODE_FOLDER else None
+    # In dedicated-folder mode, if requested, recreate the source subfolder structure
+    # inside the dedicated folder (instead of flattening everything).
+    preserve = (mode == MODE_FOLDER) and bool(getattr(shared.opts, "mr_preserve_structure", True))
 
     skipped, unreadable, copies = [], [], []
     try:
@@ -2941,10 +2973,7 @@ def _clean_directory(input_dir, recursive, progress):
                     + _skipped_block(skipped, input_dir)
                     + _unreadable_block(unreadable, input_dir), "warn")
 
-    # In dedicated-folder mode, if requested, recreate the source subfolder structure
-    # inside the dedicated folder (instead of flattening everything).
-    preserve = (mode == MODE_FOLDER) and bool(getattr(shared.opts, "mr_preserve_structure", True))
-    ext_dir = _extension_dir()
+    ext_dir = skip_dir if mode == MODE_FOLDER else _extension_dir()
     input_abs = os.path.abspath(input_dir)
     offline = _dedicated_folder_problem(ext_dir) if mode == MODE_FOLDER else ""
     if offline:  # one message, not the same error for every image
@@ -3486,8 +3515,15 @@ def ib_delete_metadata(img_file_name):
     intact (e.g. dedicated-folder mode)."""
     try:
         path = img_file_name
-        if not path or not os.path.isfile(path):
+        if not path:
             return gr.update(), _msg("Select a supported image first.", "warn")
+        if not os.path.isfile(path):
+            # Still shown by the Image Browser, but moved or deleted outside it (or on a drive
+            # that is not connected now).
+            _log(f"Image Browser: {path} not cleaned: the file is not there any more")
+            return gr.update(), _msg(f"<code>{html.escape(os.path.basename(path))}</code> was NOT cleaned: the "
+                                     "file is not there any more (moved, deleted or on a disconnected drive).",
+                                     "warn")
         if not _is_supported(path):
             # The Image Browser also lists formats this extension does not rewrite (AVIF, SVG, videos).
             ext = os.path.splitext(path)[1] or "(none)"
