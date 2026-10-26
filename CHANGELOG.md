@@ -240,7 +240,8 @@ versioning follows [SemVer](https://semver.org/).
   (AVIF and JXL, which Forge Neo can save with the prompt inside, and HEIF) and the
   **videos** it finds (`.mp4`, `.mkv`: Forge Neo's Wan videos keep the prompt in their
   metadata, and only automatic cleaning cleans them): they were skipped without a word and
-  the summary looked complete.
+  the summary looked complete. On AUTOMATIC1111, whose automatic cleaning cleans no video, the
+  summary says videos are not cleaned there instead of pointing to automatic cleaning.
 - **Batch from Directory** and the upload boxes clean JPEG files named `.jfif` or `.jpe` (as
   web browsers on Windows often save them) and animated PNG files named `.apng`: *Batch from
   Directory* skipped them without a word ("No supported images found" when they were alone)
@@ -538,7 +539,10 @@ versioning follows [SemVer](https://semver.org/).
   before, and likewise return only that message.
 - **Batch from Directory** is disabled when the web UI is launched with
   `--hide-ui-dir-config`, like the web UI's own batch-from-directory features: it could copy
-  or rewrite the images of any folder the server can reach.
+  or rewrite the images of any folder the server can reach. Under this flag the **Image
+  Browser** button likewise cleans only images in the web UI's output folders (the images
+  root and the output folders set in Settings): it took any path the browser sent as the
+  selected image.
 - **Copy mode** no longer replaces an image under the copy's name that holds metadata of its
   own, or whose name differs only in letter case, although the 1.0.0 README said a file under
   the copy's name is always replaced: the clean copy of `photo.jpg` replaced the user's own

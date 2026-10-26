@@ -73,8 +73,8 @@ The extension works in **four places**:
      `.apng` (with a progress bar; *Include subfolders* option, which also enters subfolders
      reached through a junction or a symlink, each folder once; a link to a folder above the
      scanned one is listed among the folders not scanned, never followed). Images in a format it
-     cannot clean (AVIF, JXL, HEIF), videos (only automatic cleaning cleans them) and
-     folders it cannot read are listed in the summary;
+     cannot clean (AVIF, JXL, HEIF), videos (only automatic cleaning cleans one, and only a
+     Wan video on Forge Neo) and folders it cannot read are listed in the summary;
      every file the summary names (e.g. an image that could not be cleaned or that still holds
      metadata) is named with its subfolder, and the console lists all of them. The summary,
      and every other final message of a run (e.g. "No supported images found"), names the
@@ -105,6 +105,8 @@ The extension works in **four places**:
    being cleaned. The message of the image being cleaned appears only in the browser tab where
    its cleaning was started (not in another tab, nor after the page was reloaded): click again
    when it appears there, or when the console logs `Image Browser: done`.
+   When the web UI is launched with `--hide-ui-dir-config`, it cleans only images in the web
+   UI's output folders (the images root and the output folders set in *Settings*).
 
 4. **"Remove metadata" button in the PNG Info tab**
    Below the *Source* image: cleans the uploaded image and offers it as a **clean
@@ -441,7 +443,8 @@ web UI whose PNG Info reads a prompt hidden in the pixels, such an image still s
 extension also runs an automatic check and reports in the summary (and below the Image
 Browser button) any files where metadata might have remained, including a prompt hidden in
 the pixels. *Batch from Directory* also lists the images it cannot clean (AVIF, JXL, HEIF),
-the videos (only automatic cleaning cleans them) and any folder it could not read; *Batch
+the videos (only automatic cleaning cleans one, and only a Wan video on Forge Neo) and any
+folder it could not read; *Batch
 Process* names the uploads it cannot clean. In
 overwrite mode, the summary and the Image Browser button also list the `.txt` files next to
 the images that still hold the prompt, and the images whose other names (hard links) still
@@ -476,7 +479,9 @@ publication) and includes several protections:
   **in all modes**, also through a link, and a link to a whole drive inside the folder, or
   to a folder above the scanned one, is not followed. When the web UI is launched with
   `--hide-ui-dir-config`, *Batch from Directory* is disabled, like the web UI's own
-  batch-from-directory features.
+  batch-from-directory features, and the Image Browser button cleans only images in the web
+  UI's output folders (the Image Browser's own *Others* tab can still show images of any
+  folder: this flag does not limit it).
 - **No accidental overwrites**: in the dedicated folder, names that already exist
   automatically get a numeric suffix, without deleting pre-existing files, also when
   several operations run at the same time; in the same-folder copy mode an image under the

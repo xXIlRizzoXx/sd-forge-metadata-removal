@@ -4996,6 +4996,25 @@ class BatchFromDirectory(Base):
             fh.write(b"never opened")
         self.assertIn("<code>00002-1.mp4</code>", self.mr.clean_directory(only, False))
 
+    def test_video_note_names_automatic_cleaning_only_on_a_host_with_videos(self):
+        # AUTOMATIC1111 has no videos setting and its automatic cleaning cleans no video (e.g. an
+        # AnimateDiff .mp4), yet the summary said a video is cleaned only by automatic cleaning.
+        folder = os.path.dirname(self.path("anim", "00001-123.mp4"))
+        with open(os.path.join(folder, "00001-123.mp4"), "wb") as fh:
+            fh.write(b"never opened description=" + SECRET_B)
+        self.mr = forge_stubs.load_extension(self.root, gradio_version="3.41.2")
+        self.assertIsNone(getattr(self.opts, "outdir_videos", None))
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("<code>00001-123.mp4</code>", report)
+        self.assertNotIn("automatic cleaning", report)
+        self.assertIn("videos are not cleaned on this web UI", report)
+        # Forge Neo (a videos setting): automatic cleaning cleans its Wan videos.
+        self.mr = forge_stubs.load_extension(self.root)
+        self.opts.outdir_videos = ""
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("<code>00001-123.mp4</code>", report)
+        self.assertIn("a Wan video is cleaned only by automatic cleaning", report)
+
     # --hide-ui-dir-config: the web UI refuses to work on server folders from the UI.
     def test_refused_when_the_web_ui_hides_folder_settings(self):
         # The web UI's own batch-from-directory features refuse under this flag; this one copied
@@ -5739,6 +5758,43 @@ class UploadsAndButtons(Base):
             self.assertIn(f"<code>{shown}</code> was NOT cleaned", status)
             self.assertIn("not there any more", status)
         self.assertFalse(os.path.exists(os.path.join(self.root, "Metadata Removal")))
+
+    def test_image_browser_button_keeps_to_the_output_folders_under_hide_ui_dir_config(self):
+        # --hide-ui-dir-config forbids working on the server's folders from the UI (Batch from
+        # Directory refuses), but the button took any path the browser sent as the selected file:
+        # it copied (dedicated folder) or rewrote (overwrite) an image in any folder of the server.
+        src = self.path("private", "holiday.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        before = raw(src)
+        forge_stubs.CMD_OPTS.hide_ui_dir_config = True
+        for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER, self.mr.MODE_COPY):
+            self.opts.mr_output_mode = mode
+            for path in (src, self.path("private", "nope.png")):  # no hint whether a file exists
+                with self.subTest(mode=mode, path=os.path.basename(path)):
+                    (_, box), status = self.mr._ib_clean(path)  # the button's cleaning step
+                    self.assertEqual(box, {"__type__": "update"})
+                    self.assertIn(f"<code>{os.path.basename(path)}</code> was NOT cleaned", status)
+                    self.assertIn("--hide-ui-dir-config", status)
+                    self.assertNotIn("not there any more", status)
+        self.assertEqual(raw(src), before)
+        self.assertEqual(os.listdir(os.path.dirname(src)), ["holiday.png"])
+        self.assertEqual(os.listdir(self.root), [])
+        # An image in the web UI's output folders is still cleaned: in the images root, and in the
+        # folder of another output setting (here the Save button's, outside the images root).
+        self.opts.mr_output_mode = self.mr.MODE_FOLDER
+        inside = os.path.join(self.root, "txt2img-images", "a.png")
+        os.makedirs(os.path.dirname(inside))
+        saved = self.path("log", "images", "b.png")
+        self.opts.outdir_save = os.path.join(self.tmp, "log", "images")
+        for path in (inside, saved):
+            gradient().save(path, pnginfo=png_info(parameters=SECRET))
+            status = self.mr.ib_delete_metadata(path)[1]
+            self.assertIn("<b>Done.</b>", status)
+            self.assertNoSecret(os.path.join(self.root, "Metadata Removal", os.path.basename(path)))
+        # Without the flag the button cleans the selected image wherever it is, as before.
+        forge_stubs.CMD_OPTS.hide_ui_dir_config = False
+        self.assertIn("<b>Done.</b>", self.mr.ib_delete_metadata(src)[1])
+        self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "holiday.png"))
 
     def test_image_browser_error_message_names_the_image(self):
         # "Error while cleaning (see console)." named no image: arriving after another image was

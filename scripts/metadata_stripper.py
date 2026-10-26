@@ -61,8 +61,8 @@ What it adds:
          named .jfif or .jpe and animated PNG files named .apng (with subfolders: also those
          reached through a junction or a symlink, each folder once; a link to a folder above
          the scanned one is listed, not followed). Images in a format it cannot clean
-         (AVIF, JXL, HEIF), videos (cleaned by auto-clean only) and folders it cannot read
-         are listed in the summary; every file the summary names (e.g. an image that failed or still
+         (AVIF, JXL, HEIF), videos (only auto-clean cleans one: a Wan video, on Forge Neo)
+         and folders it cannot read are listed in the summary; every file the summary names (e.g. an image that failed or still
          holds metadata) is named with its subfolder (all of them in the console). The
          summary and every other final message name the folder; one folder at a time (a
          click while a folder is still being cleaned starts nothing and says so, also as a
@@ -79,7 +79,8 @@ What it adds:
      still being cleaned starts nothing and says the selected image was NOT cleaned (also
      as a pop-up; a click again on that image says it is still being cleaned; the message of
      the image being cleaned appears only in the browser tab that started its cleaning, and
-     the console logs "Image Browser: done" when it ends).
+     the console logs "Image Browser: done" when it ends). With --hide-ui-dir-config it
+     cleans only images in the web UI's output folders.
 
   4) A "Remove metadata" button in the PNG Info tab, below the source image: it saves
      an 8-bit PNG of the first frame of the uploaded image as the web UI decoded it (the
@@ -3172,10 +3173,16 @@ def _residual_block(residual, top=None):
 _UPLOAD_SKIPPED = "not an image in a supported format (PNG, JPEG, WEBP, BMP, TIFF, GIF)"
 
 
-def _skipped_block(skipped, top=None, why="format not supported here (AVIF, JXL, HEIF; a video is "
-                                           "cleaned only by automatic cleaning)"):
+def _skipped_block(skipped, top=None, why=None):
     if not skipped:
         return ""
+    if why is None:
+        # Only a host with a videos setting (Forge Neo, Wan models; see _video_folder) cleans a
+        # video, in automatic cleaning.
+        video = getattr(shared.opts, "outdir_videos", None) is not None
+        why = ("format not supported here (AVIF, JXL, HEIF; "
+               + ("a Wan video is cleaned only by automatic cleaning)" if video
+                  else "videos are not cleaned on this web UI)"))
     rows = "".join(f"<li><code>{html.escape(_shown(p, top))}</code></li>" for p in skipped[:20])
     extra = _more(skipped, top)
     return (
@@ -3504,6 +3511,30 @@ def on_ui_tabs():
 # 3) Image Browser integration (AlUlkesh): "Delete metadata" button
 #    injected next to the "Delete" button, without modifying that extension.
 # ===========================================================================
+# The web UI's output folder settings (a host lacks some of them: hires and videos are Forge Neo's).
+_OUTDIR_KEYS = ("outdir_samples", "outdir_txt2img_samples", "outdir_hires_samples", "outdir_img2img_samples",
+                "outdir_extras_samples", "outdir_videos", "outdir_grids", "outdir_txt2img_grids",
+                "outdir_img2img_grids", "outdir_save", "outdir_init_images")
+
+
+def _in_output_folders(path):
+    """True if the file path lies in the images root or in the folder of an output setting of the
+    web UI (also typed through a junction, a symlink or in another letter case: see _canon)."""
+    folders = [_images_root()] + [getattr(shared.opts, key, "") for key in _OUTDIR_KEYS]
+    try:
+        canon = _canon(path)
+    except (OSError, ValueError):
+        return False
+    for folder in folders:
+        if isinstance(folder, str) and folder.strip():
+            try:
+                if _is_within(canon, _canon(folder.strip())):
+                    return True
+            except (OSError, ValueError):
+                pass
+    return False
+
+
 def ib_delete_metadata(img_file_name):
     """Clean the image selected in the Image Browser according to the Settings.
 
@@ -3517,6 +3548,16 @@ def ib_delete_metadata(img_file_name):
         path = img_file_name
         if not path:
             return gr.update(), _msg("Select a supported image first.", "warn")
+        if (getattr(getattr(shared, "cmd_opts", None), "hide_ui_dir_config", False)
+                and not _in_output_folders(path)):
+            # As Batch from Directory: the web UI forbids working on the server's folders from the
+            # UI, and the path is the value the browser sends as the selected file (also through the
+            # API). Checked before the file, so that not even its existence can be probed.
+            _log(f"Image Browser: {path} not cleaned: outside the web UI's output folders "
+                 "(--hide-ui-dir-config)")
+            return gr.update(), _msg(f"<code>{html.escape(os.path.basename(path))}</code> was NOT cleaned: the "
+                                     "web UI was launched with <code>--hide-ui-dir-config</code>, only images in "
+                                     "its output folders can be cleaned.", "err")
         if not os.path.isfile(path):
             # Still shown by the Image Browser, but moved or deleted outside it (or on a drive
             # that is not connected now).
