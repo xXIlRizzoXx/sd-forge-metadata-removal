@@ -169,8 +169,7 @@ versioning follows [SemVer](https://semver.org/).
   report saying the file was cleaned. The text at the top of the tab names these AUTOMATIC1111
   cases next to the 16-bit files that are left as they are. For a frame of 65.5 seconds or
   more (also identical frames in a row that add up to that, which the image library there
-  merges into one) the report and the console now give that reason in plain words, instead of
-  the image library's own message ("'H' format requires 0 <= number <= 65535").
+  merges into one) the report and the console give that reason in plain words.
 - An **animated WEBP** whose first frame is an opaque rectangle on a transparent background
   (e.g. a banner or a clip with transparent margins) keeps its transparency: the WebP encoder
   wrote it without its alpha flag, so the web UI and other programs showed the transparent
@@ -209,9 +208,7 @@ versioning follows [SemVer](https://semver.org/).
 - Two operations running **at the same time** (e.g. an Image Browser click during a *Batch
   from Directory* run, or a *PNG Info* click and an upload) no longer pick the same free name
   in the dedicated folder: one clean copy replaced the other, and a message could name a file
-  holding the other picture. In the same-folder copy mode, the clean copy an Image Browser click
-  makes during a *Batch from Directory* run on that folder is no longer reported by the run as
-  "an image this extension did not make".
+  holding the other picture.
 - Cleaning the **same image again** into the same place of the dedicated folder (re-running
   *Batch from Directory* on the same folder, the Image Browser button, *Single Image*, *Batch
   Process*, the PNG Info button) keeps the identical clean copy already there instead of

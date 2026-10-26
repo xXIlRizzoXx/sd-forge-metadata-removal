@@ -8276,7 +8276,10 @@ class PublicTexts(Base):
         # twice (the checkbox text, the hard-link report, the video's temporary file, the failure
         # notice) and told as the "before" states that existed only between unpublished commits
         # (a checkbox text naming only the log.csv, a video temporary file ending in .mp4, while
-        # 1.0.0 had neither). Each change is now one bullet under Fixed, Changed or Added.
+        # 1.0.0 had neither; a copy-mode run calling a clean copy "an image this extension did not
+        # make" and the image library's raw message for a long APNG frame, while 1.0.0 always
+        # replaced the copy and saved such an APNG as its first frame without a word). Each
+        # change is now one bullet under Fixed, Changed or Added.
         notes = unreleased(repo_text("CHANGELOG.md"))
         self.assertEqual(re.findall(r"(?m)^### (\w+)", notes), ["Fixed", "Changed", "Added"])
         blocks = [" ".join(b.split()) for b in text_blocks(notes)]
@@ -8290,7 +8293,8 @@ class PublicTexts(Base):
                        "followed only the generation that was upscaled", "an AVIF holding PNG data",
                        "written 4:2:2 again", "every video but the last", "copied unscaled",
                        "would refuse to start the web UI", "only the console listed them",
-                       "and named only the cut to 200 bytes"):
+                       "and named only the cut to 200 bytes", "did not make\".",
+                       "the image library's own message", "'H' format requires"):
             self.assertNotIn(phrase, text)
 
     def test_changelog_gives_no_before_state_to_files_1_0_0_never_wrote(self):
