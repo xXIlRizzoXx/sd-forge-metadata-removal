@@ -94,7 +94,9 @@ The extension works in **four places**:
    extension: cleans the currently selected image while you browse your library. Its
    *Generation Info* box is emptied only when the selected file itself was overwritten clean,
    and then the *Additional Generation Info* box (shown with the Image Browser's setting of
-   that name) says "Nothing found in the image." instead of the old prompt.
+   that name) says "Nothing found in the image." instead of the old prompt, until the image
+   is selected again (the Image Browser then shows its own text for a clean image,
+   "parameters" and "None").
    The message below the button names the image it refers to and goes when you select
    another one; an image in a format it cannot clean (e.g. AVIF) is left as it is, and the
    message says so. One image is cleaned at a time: a click while another image is still
@@ -132,7 +134,8 @@ modes**:
   automatically to wherever each user saves images (Stability Matrix *junctions* are
   resolved too). When *Batch from Directory* scans a folder that contains it (e.g. the
   images root), the dedicated folder itself is skipped, however the path is written
-  (letter case, junction or symlink, the Windows long-path prefix `\\?\`). Pointed at the
+  (letter case, junction or symlink, the Windows long-path prefix `\\?\`, a network path to
+  this PC such as `\\localhost\C$\...` or one of its shared folders). Pointed at the
   dedicated folder itself (or a folder inside it), *Batch from Directory* cleans nothing and
   says so: use the overwrite mode to clean the files there in place. The Image Browser
   button on an image already in the dedicated folder (e.g. shown in its *Others* tab) says
@@ -158,8 +161,9 @@ modes**:
   the file without decoding the picture (on Forge Neo, a JPEG XL image under another name, e.g.
   `.png`, is decoded by the image library's JPEG XL plugin as soon as it is opened): text
   fields, EXIF, XMP, IPTC, C2PA and ICC profiles,
-  every PNG chunk and JPEG segment besides the image's own, the comment and application blocks
-  of a GIF, the text and metadata tags of each TIFF page (e.g. its description, document or page
+  every PNG chunk and JPEG segment besides the image's own (and bytes after what a PNG's
+  header, colour key or palette needs), the comment and application blocks of a GIF, the text
+  and metadata tags of each TIFF page (e.g. its description, document or page
   name), and data after the end of a PNG, JPEG, WEBP, GIF or BMP. Other TIFF tags and text
   hidden inside the compressed image data itself are not looked for: to have such a file
   cleaned, rename it (so that its name does not end with the suffix) or move it out of

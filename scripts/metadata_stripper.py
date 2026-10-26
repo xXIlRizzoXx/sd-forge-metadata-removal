@@ -1367,19 +1367,35 @@ def _png_text_keys(path: str):
     """The keys of the text chunks of a PNG file ("exif" for an EXIF chunk), also after the
     pixels, read from its list of chunks: nothing is decoded. Every other chunk a cleaning
     removes (e.g. C2PA "caBX", an ICC profile "iCCP") is named "png:<type>", and anything after
-    the image's end (IEND), where Pillow stops reading (chunks or other bytes), "png:after end"."""
+    the image's end (IEND), where Pillow stops reading (chunks or other bytes), "png:after end".
+    So are an IHDR longer than its 13 bytes, a tRNS longer than its colour type needs (2 bytes
+    for grey, 6 for RGB, one per palette entry; none with an alpha channel) and a PLTE outside
+    a palette image: Pillow reads only those bytes, the rest (e.g. a prompt) is dropped."""
     keys = []
     try:
         with open(path, "rb") as fh:
             if fh.read(8) != _PNG_SIGNATURE:
                 return keys
-            pos = 8
+            pos, ctype, colours = 8, None, None
             while True:
                 head = fh.read(8)
                 if len(head) < 8:
                     break
                 length, kind = struct.unpack(">I4s", head)
-                if kind in (b"tEXt", b"zTXt", b"iTXt"):
+                if kind == b"IHDR":
+                    header = fh.read(13)
+                    ctype = header[9] if len(header) == 13 else None
+                    if length > 13:
+                        keys.append("png:IHDR")
+                elif kind == b"PLTE":
+                    colours = length // 3
+                    if ctype is not None and ctype != 3:  # a suggested palette, not part of the image
+                        keys.append("png:PLTE")
+                elif kind == b"tRNS":
+                    need = {0: 2, 2: 6, 3: colours}.get(ctype, 0)
+                    if ctype is not None and need is not None and length > need:
+                        keys.append("png:tRNS")
+                elif kind in (b"tEXt", b"zTXt", b"iTXt"):
                     keys.append(fh.read(min(length, 80)).partition(b"\0")[0].decode("latin-1"))
                 elif kind == b"eXIf":
                     keys.append("exif")
@@ -1401,7 +1417,8 @@ def _removable_metadata(path: str):
     """The metadata a new cleaning of the file would remove, found without decoding the image
     (quick enough for every clean copy of a folder, checked before its progress bar starts): what
     Pillow reads when it opens the file (also an ICC profile); for a PNG every chunk besides the
-    image's own ones, also after the pixels (text, EXIF, C2PA, ...), and anything after its end;
+    image's own ones, also after the pixels (text, EXIF, C2PA, ...), the bytes of IHDR, PLTE and
+    tRNS the image does not use (see _png_text_keys), and anything after its end;
     for a JPEG or WebP every segment or chunk besides the image and its JFIF or Adobe header (also
     those Pillow keeps out of its info: IPTC, C2PA, and XMP on Pillow 9.5) and any data after the
     image's end; for a GIF every comment, text or application block (the loop count aside) and
@@ -1778,11 +1795,12 @@ def _copy_taken(dst: str, suffix: str, listed=None):
     A file there is replaced only when it can be a clean copy made here: its name as it is on disk
     ends with the suffix (on Windows dst also names photo_CLEAN.png, an image cleaned as an
     original) and it holds no metadata a cleaning would remove (a copy made here holds none).
-    listed: normcase(path) -> path of the images of dst's folder as on disk (else it is listed)."""
+    listed: normcase(path) -> path of the images of dst's folder as on disk (else it is listed; so
+    is a file not in it: one made after the scan, e.g. by an Image Browser click meanwhile)."""
     if not os.path.lexists(dst):
         return None
     folder = os.path.dirname(dst) or "."
-    if listed is None:
+    if listed is None or os.path.normcase(dst) not in listed:
         try:
             listed = {os.path.normcase(os.path.join(folder, e)): os.path.join(folder, e) for e in os.listdir(folder)}
         except OSError:
@@ -2426,6 +2444,22 @@ def _in_folder(canon_path: str, canon_folder: str, folder_id) -> bool:
             and _dir_id(os.sep.join(parts[:depth])) == folder_id)
 
 
+def _inside_by_id(path: str, folder_id) -> bool:
+    """True if the folder path, or a folder above it, is the folder on disk whose _dir_id is
+    folder_id: the same folder typed as a path _canon does not resolve to the local one, e.g. a
+    network path to this PC (\\\\localhost\\C$\\..., \\\\PC-NAME\\share\\...)."""
+    if folder_id is None:
+        return False
+    path = os.path.abspath(path)
+    while True:
+        if _dir_id(path) == folder_id:
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+
+
 def _dangling_folder_link(path: str) -> bool:
     """True for a symlink whose target is missing (a removed folder, a drive that is not
     connected): os.walk lists it among the files. On Windows a link to a missing file is not
@@ -2456,7 +2490,7 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
     skip_c = _canon(skip_dir) if skip_dir else None
     skip_id = _dir_id(skip_dir) if skip_dir else None
     top_c = _canon(folder)
-    if skip_c and _in_folder(top_c, skip_c, skip_id):
+    if skip_c and (_in_folder(top_c, skip_c, skip_id) or _inside_by_id(folder, skip_id)):
         return found
     seen = {top_c}  # resolved paths of the folders listed so far
     pending = {}  # subfolder path -> its resolved path, until os.walk lists it
@@ -2489,12 +2523,16 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
             except (OSError, ValueError) as e:
                 not_listed(sub, str(e))
                 continue
-            if (skip_c and _in_folder(sub_c, skip_c, skip_id)) or sub_c in seen:
+            sub_id = _dir_id(sub)
+            # (also by its id: the output folder reached by a path that resolves elsewhere, e.g. a
+            # network path to this PC)
+            if (skip_c and (_in_folder(sub_c, skip_c, skip_id) or (skip_id is not None and sub_id == skip_id))
+                    or sub_c in seen):
                 continue  # the output folder, or a folder already listed (loop, second link)
             if os.path.dirname(sub_c) == sub_c:
                 not_listed(sub, "a link to a whole drive")
                 continue
-            if _in_folder(top_c, sub_c, _dir_id(sub)):  # a link up: the folders around the chosen one
+            if _in_folder(top_c, sub_c, sub_id):  # a link up: the folders around the chosen one
                 not_listed(sub, "a link to a folder that contains the scanned one")
                 continue
             # Seen only once listed: a link that cannot be listed (e.g. the "Application Data"
@@ -2859,7 +2897,7 @@ def _clean_directory(input_dir, recursive, progress):
         return _msg(
             _folder_line(input_dir) + "Cannot read the directory (permissions or unavailable path):"
             f"<br><code>{html.escape(str(e))}</code>", "err")
-    if skip_c and _in_folder(input_c, skip_c, _dir_id(skip_dir)):
+    if skip_c and (_in_folder(input_c, skip_c, _dir_id(skip_dir)) or _inside_by_id(input_dir, _dir_id(skip_dir))):
         return _msg(
             _folder_line(input_dir) + f"This folder is inside the dedicated folder <code>{html.escape(skip_dir)}</code>, where the "
             "clean copies are saved: its images are not cleaned again (that would only add more copies). "
@@ -2891,7 +2929,8 @@ def _clean_directory(input_dir, recursive, progress):
         else:
             head = "No supported images found in this directory."
             if (skip_c and bool(recursive) and os.path.isdir(skip_dir)
-                    and _in_folder(skip_c, input_c, _dir_id(input_dir))):
+                    and (_in_folder(skip_c, input_c, _dir_id(input_dir))
+                         or _inside_by_id(skip_dir, _dir_id(input_dir)))):
                 head += (f" The dedicated folder <code>{html.escape(skip_dir)}</code> inside it is skipped: "
                          "it holds the clean copies.")
         return _msg(_folder_line(input_dir) + head + _copies_block(dirty, suffix, input_dir, damaged)
@@ -3472,7 +3511,8 @@ def ib_delete_metadata(img_file_name):
                 _log(f"Image Browser: {name} not cleaned: the dedicated folder {ext_dir} leads to a location "
                      "that is not available")
                 return gr.update(), _msg(f"<code>{html.escape(name)}</code> was NOT cleaned. {offline}", "err")
-            if (_in_folder(_canon(os.path.dirname(path)), _canon(ext_dir), _dir_id(ext_dir))
+            if ((_in_folder(_canon(os.path.dirname(path)), _canon(ext_dir), _dir_id(ext_dir))
+                    or _inside_by_id(os.path.dirname(path), _dir_id(ext_dir)))
                     and _removable_metadata(path) == []):
                 # Already in the dedicated folder (the Image Browser can list it, e.g. in its Others
                 # tab): cleaning it into that folder again would only add x_1.webp, a JPEG or WEBP
@@ -3600,7 +3640,10 @@ def _ib_show_info(current, result):
 def _ib_show_info_add(current, result):
     """_ib_show_info, plus the Image Browser's «Additional Generation Info» HTML box (filled from
     the file when an image is selected, see its option image_browser_info_add): after an
-    overwrite it shows what the new «Generation Info» holds, as the Image Browser writes it."""
+    overwrite it shows what the new «Generation Info» holds, in a text of this extension
+    ("Nothing found in the image." for a clean image). When the image is selected again the
+    Image Browser fills the box itself (with modules.extras.run_pnginfo, which always lists the
+    "parameters" key: "parameters" and "None" for a clean image)."""
     box = _ib_show_info(current, result)
     if not isinstance(box, str):
         return box, gr.update()

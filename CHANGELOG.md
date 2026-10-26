@@ -207,7 +207,9 @@ versioning follows [SemVer](https://semver.org/).
 - Two operations running **at the same time** (e.g. an Image Browser click during a *Batch
   from Directory* run, or a *PNG Info* click and an upload) no longer pick the same free name
   in the dedicated folder: one clean copy replaced the other, and a message could name a file
-  holding the other picture.
+  holding the other picture. In the same-folder copy mode, the clean copy an Image Browser click
+  makes during a *Batch from Directory* run on that folder is no longer reported by the run as
+  "an image this extension did not make".
 - Cleaning the **same image again** into the same place of the dedicated folder (re-running
   *Batch from Directory* on the same folder, the Image Browser button, *Single Image*, *Batch
   Process*, the PNG Info button) keeps the identical clean copy already there instead of
@@ -218,13 +220,15 @@ versioning follows [SemVer](https://semver.org/).
   holds no metadata a cleaning would remove, says so and makes no new copy: it made one more
   copy there on every click (`x_1.png`, `x_2.png`, …). One that still holds such metadata
   (text, EXIF, XMP, IPTC, C2PA, an ICC profile, any PNG chunk or JPEG segment besides the
-  image's own, a GIF comment or application block, the text and metadata tags of each TIFF
+  image's own, bytes after what a PNG's header, colour key or palette needs, a GIF comment or
+  application block, the text and metadata tags of each TIFF
   page, data after the end of a PNG, JPEG, WEBP, GIF or BMP) still gets a clean copy; other
   TIFF tags and text hidden inside the compressed image data itself are not looked for.
 - In the default dedicated-folder mode, **Batch from Directory** on a folder that contains
   the dedicated folder (e.g. the images root) skips it also when the path is typed another
   way (a lowercase drive letter, through a junction or a symlink, with the Windows long-path
-  prefix `\\?\`, and on **macOS**, whose usual volume ignores letter case, another letter
+  prefix `\\?\`, as a network path to this PC such as `\\localhost\C$\...` or one of its
+  shared folders, and on **macOS**, whose usual volume ignores letter case, another letter
   case for the images root, the scanned folder or the folder name in Settings): every run
   cleaned the earlier copies again. Pointed at the dedicated folder itself (or a folder
   inside it), it now explains why nothing is cleaned there. In the copy and overwrite modes
@@ -352,7 +356,8 @@ versioning follows [SemVer](https://semver.org/).
 - The Image Browser **Delete metadata** button in overwrite mode now also refreshes the
   *Additional Generation Info* box (shown with the Image Browser's *Show Additional Generation
   Info* setting): it kept showing the whole old prompt after "Done. Metadata removed … (original
-  overwritten)." until the image was selected again.
+  overwritten)." until the image was selected again. It now says "Nothing found in the image."
+  until then (the Image Browser then shows "parameters" and "None" for the clean image).
 - The Image Browser **Delete metadata** button on an image in a format it does not clean (e.g.
   AVIF, SVG, a video) now says the image was NOT cleaned: it answered "Select a supported image
   first.", as if nothing were selected. Its message now names the image in every case and goes

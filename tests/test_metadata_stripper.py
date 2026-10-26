@@ -1613,6 +1613,8 @@ class CoreCleaning(Base):
             with Image.open(src) as im:
                 self.assertEqual((im.mode, im.size), ("RGB", (4, 2)), name)
                 self.assertEqual(im.info.get("transparency"), (1000, 0, 300) if name == "trns.png" else None, name)
+            # The quick check of a file already in the dedicated folder or named as a copy sees it too.
+            self.assertNotEqual(self.mr._removable_metadata(src), [], name)
             for dst in (self.path("out", name), src):  # a copy, then in place
                 with self.subTest(name=name, dst=dst):
                     self.mr.strip_file(src, dst)
@@ -4510,6 +4512,46 @@ class BatchFromDirectory(Base):
         with mock.patch.object(os.path, "realpath", lambda path, *a, **k: path):
             self.assertEqual(self.mr._canon("\\\\?\\UNC\\server\\share\\Images"), "\\\\server\\share\\images")
 
+    def check_root_typed_as_another_path(self, typed):
+        """`typed` leads to the images root by a path that does not resolve to the local one."""
+        out = os.path.join(self.root, "Metadata Removal")
+        reports = [self.rerun_through(typed), self.mr.clean_directory(typed, True)]
+        for report in reports:
+            self.assertIn("Images found: 1 —", report)
+        self.assertEqual(files_in(out), ["txt2img-images/a.png"])
+        self.assertIn("inside the dedicated folder", self.mr.clean_directory(os.path.join(typed, "Metadata Removal"), True))
+        _, status = self.mr.ib_delete_metadata(os.path.join(typed, "Metadata Removal", "txt2img-images", "a.png"))
+        self.assertIn("already in the dedicated folder", status)
+        self.assertEqual(files_in(out), ["txt2img-images/a.png"])
+        os.remove(self.path("outputs", "txt2img-images", "a.png"))
+        self.assertIn("inside it is skipped", self.mr.clean_directory(typed, True))
+
+    def test_dedicated_folder_skipped_when_the_root_is_typed_as_a_path_resolved_elsewhere(self):
+        # A network path to this PC (\\localhost\C$\..., \\PC-NAME\share\...) is not resolved to
+        # the local path: the dedicated folder was not skipped and every run copied the earlier
+        # copies once more, one "Metadata Removal" level deeper (1, 2, 3, ... images found), and
+        # it was not seen as the dedicated folder either. Here the alias is a path _canon gives
+        # another value for, as it does for such a network path; the folder on disk is the same.
+        real_canon, mark = self.mr._canon, os.sep + "." + os.sep
+        typed = os.path.join(os.path.dirname(self.root), ".", os.path.basename(self.root))
+
+        def network_canon(path):
+            return (os.sep * 2 + "host" + os.sep + "share" + real_canon(path)) if mark in path else real_canon(path)
+
+        with mock.patch.object(self.mr, "_canon", network_canon):
+            self.assertNotEqual(network_canon(typed), real_canon(self.root))
+            self.check_root_typed_as_another_path(typed)
+
+    @unittest.skipUnless(os.name == "nt", "UNC paths exist on Windows only")
+    def test_dedicated_folder_skipped_when_the_root_is_typed_as_a_network_path_to_this_pc(self):
+        real = os.path.realpath(self.root)
+        drive, rest = os.path.splitdrive(real)
+        typed = "\\\\localhost\\" + drive[:1] + "$" + rest
+        if not os.path.isdir(typed):
+            self.skipTest("the drive's administrative share is not reachable here")
+        self.assertNotEqual(self.mr._canon(typed), self.mr._canon(real))
+        self.check_root_typed_as_another_path(typed)
+
     def test_summary_names_the_folder_and_structure_the_run_used(self):
         # The summary read the Settings again when the run ended: the dedicated folder renamed (or
         # the subfolder structure turned off) during a long run named a folder that did not exist,
@@ -4539,6 +4581,46 @@ class BatchFromDirectory(Base):
             _, status = self.mr.ib_delete_metadata(os.path.join(album, "0.png"))
         self.assertIn(f"Cleaned copy saved in <code>{html.escape(out)}</code> as <code>0.png</code>", status)
         self.assertNoSecret(os.path.join(out, "0.png"))
+
+    def test_copy_made_by_the_image_browser_during_a_run_is_not_called_an_image_of_the_user(self):
+        # Copy mode: an Image Browser click on an image of the folder while Batch from Directory
+        # cleans it made a correct clean copy, then the run reported for that image "its clean
+        # copy would replace b_clean.png, an image this extension did not make": the copy was
+        # born after the folder was scanned, so its name was not known. A file born so that
+        # holds metadata of its own is still left as it is.
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        folder = os.path.dirname(self.path("album", "x"))
+        for case in ("ib", "user"):
+            with self.subTest(case=case):
+                for name in os.listdir(folder):
+                    os.remove(os.path.join(folder, name))
+                for name in ("a.png", "b.png"):
+                    gradient().save(os.path.join(folder, name), pnginfo=png_info(parameters=SECRET))
+                real_strip, calls = self.mr.strip_file, []
+
+                def strip_then_click(src, *args, **kwargs):
+                    calls.append(src)
+                    if len(calls) == 1:  # meanwhile, on the image the run has not reached yet
+                        other = os.path.join(folder, "b.png" if os.path.basename(src) == "a.png" else "a.png")
+                        if case == "ib":
+                            self.assertIn("Clean copy saved", self.mr.ib_delete_metadata(other)[1])
+                        else:  # the user's own image put there under that name
+                            stem, ext = os.path.splitext(other)
+                            shutil.copyfile(other, f"{stem}_clean{ext}")
+                    return real_strip(src, *args, **kwargs)
+
+                with mock.patch.object(self.mr, "strip_file", strip_then_click):
+                    report = self.mr.clean_directory(folder, False)
+                if case == "ib":
+                    self.assertIn("cleaned: 2 — errors: 0", report)
+                    self.assertNotIn("did not make", report)
+                    for name in ("a_clean.png", "b_clean.png"):
+                        self.assertNoSecret(os.path.join(folder, name))
+                else:
+                    self.assertIn("cleaned: 1 — errors: 1", report)
+                    self.assertIn("did not make", report)
+                    late = [n for n in os.listdir(folder) if n.endswith("_clean.png") and SECRET_B in raw(os.path.join(folder, n))]
+                    self.assertEqual(len(late), 1)  # left as it is
 
     # Re-running Batch from Directory must not pile up identical copies.
     def test_dedicated_folder_rerun_keeps_one_copy_of_each_image(self):
@@ -6071,6 +6153,60 @@ class UploadsAndButtons(Base):
             for words in ("GIF", "BMP", "each TIFF page", "Other TIFF tags" if name == "README.md" else "other TIFF tags"):
                 self.assertIn(words, blocks[0], name)
 
+    def test_png_with_text_after_its_header_colour_key_or_palette_is_never_called_clean(self):
+        # The quick check skipped IHDR, PLTE and tRNS whatever their length: a PNG with a prompt
+        # after the 13 bytes of its header, after the bytes its colour key needs, or in a palette
+        # its colour type does not use (a cleaning removes all of them) put by hand into the
+        # dedicated folder was "already in the dedicated folder ... no new copy was made", and a
+        # copy-named one "already a clean copy": the prompt stayed. Ordinary PNGs stay clean.
+        def png(ctype, depth, rows, chunks=b"", ihdr_tail=b""):
+            ihdr = struct.pack(">IIBBBBB", 2, 2, depth, ctype, 0, 0, 0) + ihdr_tail
+            return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + chunks
+                    + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+
+        grey, rgb, rgba = b"\0\0\1\0\1\0", (b"\0" + bytes(6)) * 2, (b"\0" + bytes(8)) * 2
+        plte = png_chunk(b"PLTE", bytes((255, 0, 0, 0, 255, 0)))
+        dirty = {"ihdr.png": png(2, 8, rgb, ihdr_tail=SECRET_B),
+                 "ihdr16.png": png(2, 16, (b"\0" + bytes(12)) * 2, ihdr_tail=SECRET_B),
+                 "trns.png": png(2, 8, rgb, png_chunk(b"tRNS", struct.pack(">3H", 1, 2, 3) + SECRET_B)),
+                 "grey-trns.png": png(0, 8, grey, png_chunk(b"tRNS", b"\0\1" + SECRET_B)),
+                 "pal-trns.png": png(3, 8, grey, plte + png_chunk(b"tRNS", b"\x80\xff" + SECRET_B)),
+                 "rgba-trns.png": png(6, 8, rgba, png_chunk(b"tRNS", SECRET_B)),
+                 "rgb-plte.png": png(2, 8, rgb, png_chunk(b"PLTE", SECRET_B + b"\0")),
+                 "grey-plte.png": png(0, 8, grey, png_chunk(b"PLTE", SECRET_B + b"\0"))}
+        clean = {"key.png": png(2, 8, rgb, png_chunk(b"tRNS", struct.pack(">3H", 1, 2, 3))),
+                 "grey-key.png": png(0, 8, grey, png_chunk(b"tRNS", b"\0\1")),
+                 "grey16-key.png": png(0, 16, b"\0" + bytes(4) + b"\0" + bytes(4), png_chunk(b"tRNS", b"\1\2")),
+                 "pal-short.png": png(3, 8, grey, plte + png_chunk(b"tRNS", b"\x80")),
+                 "pal-full.png": png(3, 8, grey, plte + png_chunk(b"tRNS", b"\x80\0")),
+                 "pal.png": png(3, 8, grey, plte)}
+        out = self.mr._extension_dir()
+        os.makedirs(out)
+        folder = os.path.dirname(self.path("lib", "x"))
+        for name, data in {**dirty, **clean}.items():
+            stem, ext = os.path.splitext(name)
+            for path in (os.path.join(out, name), os.path.join(folder, f"{stem}_clean{ext}")):
+                with open(path, "wb") as fh:
+                    fh.write(data)
+            with Image.open(os.path.join(out, name)) as im:
+                im.load()  # an image the web UI lists and opens
+        for name in clean:
+            self.assertEqual(self.mr._removable_metadata(os.path.join(out, name)), [], name)
+            self.assertIn("already in the dedicated folder", self.mr.ib_delete_metadata(os.path.join(out, name))[1])
+        for name in dirty:
+            stem, ext = os.path.splitext(name)
+            self.assertNotEqual(self.mr._removable_metadata(os.path.join(out, name)), [], name)
+            _, status = self.mr.ib_delete_metadata(os.path.join(out, name))
+            self.assertNotIn("already in the dedicated folder", status, name)
+            self.assertNoSecret(os.path.join(out, f"{stem}_1{ext}"))
+            self.assertEqual(self.mr._removable_metadata(os.path.join(out, f"{stem}_1{ext}")), [], name)
+        self.opts.mr_output_mode = self.mr.MODE_COPY
+        for name in dirty:
+            stem, ext = os.path.splitext(name)
+            _, status = self.mr.ib_delete_metadata(os.path.join(folder, f"{stem}_clean{ext}"))
+            self.assertNotIn("already a clean copy", status, name)
+            self.assertNoSecret(os.path.join(folder, f"{stem}_clean_clean{ext}"))
+
     def image_browser_tab(self):
         """The components the Image Browser creates for one of its tabs, in its order, handed to
         the extension's after_component hook: (Delete metadata button, its status, Generation
@@ -6140,6 +6276,14 @@ class UploadsAndButtons(Base):
         self.assertEqual(box, "")
         self.assertNotIn(SECRET, html_box)
         self.assertIn("Nothing found in the image.", html_box)
+        # That text is the extension's: selected again, the Image Browser fills the box itself
+        # (with "parameters" and "None" for a clean image). The description said "as the Image
+        # Browser writes it".
+        doc = " ".join(self.mr._ib_show_info_add.__doc__.split())
+        self.assertNotIn("as the Image Browser writes it", doc)
+        self.assertIn("selected again", doc)
+        readme = " ".join(repo_text("README.md").split())
+        self.assertIn('says "Nothing found in the image." instead of the old prompt, until the image is selected again', readme)
         update = {"__type__": "update"}
         self.assertEqual(chain[2]["fn"](other, result), (update, update))  # another image selected
         self.assertEqual(chain[2]["fn"](src, None), (update, update))
