@@ -137,11 +137,13 @@ into the dedicated folder, under the name the web UI gave the upload. The web UI
 uploaded file, metadata included, in its temporary upload folder (GRADIO_TEMP_DIR, by
 default the "gradio" folder inside the system TEMP folder) and does not remove it, not even
 after a restart (on Forge Neo also the image given to PNG Info). It also copies there,
-metadata included, every image shown in the Image Browser's gallery (unless its "Use
-optimized images in the thumbnail interface" setting is on, off by default), and "Delete
-metadata" does not touch those copies, not even in overwrite mode: delete the content of
-that folder if the originals must not stay on this PC, also after cleaning images from the
-Image Browser. The web UI keeps only letters, digits,
+metadata included, every image shown in the Image Browser's gallery and every image selected
+in it (with its "Use optimized images in the thumbnail interface" setting on, off by default,
+the gallery shows thumbnails without metadata, but the image selected with a click, the one
+"Delete metadata" cleans, is still copied), and "Delete metadata" does not touch those
+copies, not even in overwrite mode: delete the content of that folder if the originals must
+not stay on this PC, also after cleaning images from the Image Browser. The web UI keeps only
+letters, digits,
 ".", "_", "-" and spaces in the name of an upload (the copy of "photo (2).png" is
 "photo 2.png"; a name with nothing left before the extension, e.g. one made only of emoji,
 gives "cleaned.png", "cleaned.jpg", ...). An upload whose name the web UI cut to 200 bytes
@@ -184,9 +186,11 @@ its depth):
     is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, and a 16-bit
     animated PNG, whose frames are rebuilt with 8, are reported as an error and left as they
     are; a palette PNG, BMP or TIFF, such as a PNG made smaller with pngquant or an 8-bit BMP,
-    is rewritten in full colour, RGB or RGBA, with the same pixels, so it may grow: a PNG up to
-    about twice, a TIFF about 2.6 times, an 8-bit BMP about three times, and in overwrite mode
-    its palette form is lost); JPEG keeps its own quality settings
+    is rewritten in full colour, RGB or RGBA, with the same pixels, so it may grow: a PNG often
+    about twice, much more for one with few colours or very varied pixels; a TIFF, rewritten
+    with LZW compression, may grow many times over or get smaller, depending on how it was
+    compressed; an 8-bit BMP about three times; and in overwrite mode its palette form
+    is lost); JPEG keeps its own quality settings
     (quantization tables, subsampling) and its progressive layout, with coding tables made
     for the image (about its size; a subsampling Pillow cannot write, 4:4:0 or 4:1:1, and a
     4:2:2 photo turned upright by its orientation get every colour sample, 4:4:4, and may

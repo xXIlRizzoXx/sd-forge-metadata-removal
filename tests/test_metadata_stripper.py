@@ -7722,6 +7722,11 @@ class PublicTexts(Base):
             self.assertTrue(hits, name)
             for part in ("PNG", "BMP", "TIFF", "grow", "three times", "overwrite"):
                 self.assertTrue(any(part in b for b in hits), f"{name}: {part}")
+            # Not a ceiling: a noisy 4-bit palette PNG grew about three times, a 1-bit one more
+            # than four; a TIFF is rewritten with LZW, so it may grow several times or get smaller.
+            for part in ("up to about twice", "2.6 times"):
+                self.assertFalse(any(part in b for b in blocks), f"{name}: {part}")
+            self.assertTrue(any("LZW" in b and "smaller" in b for b in hits), name)
 
     def test_size_limit_docs_name_the_image_library_limit(self):
         # The README said images are refused over about 268 megapixels "whatever other extensions
@@ -8273,6 +8278,12 @@ class PublicTexts(Base):
                                                      "Use optimized images in the thumbnail interface",
                                                      "Delete metadata"))
                                 for b in blocks), name)
+            # Even with that setting on, the image selected with a click (the one Delete metadata
+            # cleans) is put back in the gallery as the original and copied there, prompt included.
+            self.assertTrue(any("Use optimized images in the thumbnail interface" in b
+                                and "selected with a click" in b and "still copied" in b
+                                for b in blocks), name)
+            self.assertFalse(any("unless its" in b for b in blocks), name)
         # The overwrite mode, where the README says the Image Browser's index forgets the old
         # parameters, points to that folder too.
         block = next(" ".join(b.split()) for b in text_blocks(readme) if "own index (its *EXIF keyword" in b)

@@ -225,10 +225,12 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > temporary upload folder (`GRADIO_TEMP_DIR`, by default the `gradio` folder inside the
 > system TEMP folder) and does not remove it, not even after a restart; on Forge Neo this
 > also holds for the image given to PNG Info. It also copies there, metadata included, every
-> image shown in the Image Browser's gallery (unless its *Use optimized images in the
-> thumbnail interface* setting is on, which is off by default), and *Delete metadata* does
-> not touch those copies, not even in overwrite mode. Delete the content of that folder if the
-> originals must not stay on this PC, also after cleaning images from the Image Browser. The
+> image shown in the Image Browser's gallery and every image selected in it (with its *Use
+> optimized images in the thumbnail interface* setting on, off by default, the gallery shows
+> thumbnails without metadata, but the image selected with a click, the one *Delete
+> metadata* cleans, is still copied), and *Delete metadata* does not touch those copies, not
+> even in overwrite mode. Delete the content of that folder if the originals must not stay
+> on this PC, also after cleaning images from the Image Browser. The
 > web UI removes from the name of an uploaded file
 > every character that is not a letter, a digit, `.`, `_`, `-` or a space, so the clean copy of
 > `photo (2).png` is `photo 2.png` and that of `a, (b).png` is `a b.png` (a name with nothing
@@ -294,8 +296,10 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   rewritten without losing their bit depth, so they are listed as an error and left as they
   are. A palette image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
   TIFF, is rewritten in full colour (RGB, or RGBA when it has transparency): its pixels stay
-  the same, but the file may grow (a PNG up to about twice its size, a TIFF about 2.6 times,
-  an 8-bit BMP about three times), and in overwrite mode its smaller palette form is lost, so
+  the same, but the file may grow (a PNG often about twice its size, much more for one with
+  few colours or very varied pixels; a TIFF, rewritten with LZW compression, may grow many
+  times over or get smaller, depending on how it was compressed; an 8-bit BMP about three
+  times), and in overwrite mode its smaller palette form is lost, so
   clean such files into the dedicated folder or as a copy to keep it. JPEG is re-encoded with its **original quality settings** (quantization tables and
   chroma subsampling), with coding tables made for the image and,
   if it was progressive, still progressive, so it keeps about its size (a chroma subsampling

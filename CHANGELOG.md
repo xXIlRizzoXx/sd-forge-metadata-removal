@@ -477,10 +477,12 @@ versioning follows [SemVer](https://semver.org/).
   originals must not stay on the PC.
 - Documentation: the README and the description at the top of the source file now say that
   the web UI also copies into that folder (`GRADIO_TEMP_DIR`), metadata included, every image
-  shown in the **Image Browser**'s gallery (unless its *Use optimized images in the thumbnail
-  interface* setting is on, which is off by default), and that *Delete metadata* does not
-  touch those copies, not even in overwrite mode: the folder has to be emptied by hand also
-  after cleaning images from the Image Browser.
+  shown in the **Image Browser**'s gallery and every image selected in it (with its *Use
+  optimized images in the thumbnail interface* setting on, off by default, the gallery shows
+  thumbnails without metadata, but the image selected with a click, the one *Delete metadata*
+  cleans, is still copied), and that *Delete metadata* does not touch those copies, not even
+  in overwrite mode: the folder has to be emptied by hand also after cleaning images from the
+  Image Browser.
 - Documentation: the README, the description at the top of the source file and the text at
   the top of the tab now say that the **colour profile** is removed too: the ICC profile of
   PNG, JPEG, WEBP and TIFF files and, for a PNG, its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change,
@@ -510,8 +512,10 @@ versioning follows [SemVer](https://semver.org/).
 - Documentation: the README and the description at the top of the source file now say that
   a **palette** image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
   TIFF, is rewritten in full colour (RGB, or RGBA with transparency): its pixels stay the
-  same, but the file may grow (a PNG up to about twice its size, a TIFF about 2.6 times, an
-  8-bit BMP about three times), and in overwrite mode its smaller palette form is lost.
+  same, but the file may grow (a PNG often about twice its size, much more for one with few
+  colours or very varied pixels; a TIFF, rewritten with LZW compression, may grow many times
+  over or get smaller, depending on how it was compressed; an 8-bit BMP about three times),
+  and in overwrite mode its smaller palette form is lost.
 
 ### Changed
 
