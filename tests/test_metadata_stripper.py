@@ -2424,8 +2424,10 @@ class AutoClean(Base):
         # Text put where a decoder stops reading the image data (before a JPEG marker, at the end
         # of a WebP image chunk whose size is grown) leaves a file that still decodes and has no
         # metadata segment or chunk: it counted as bare, so the overwrite mode left the text in
-        # place under a report without errors.
+        # place under a report without errors. A real prompt has spaces and commas up to its end.
         bare = self.mr._bare_jpeg_or_webp
+        spaced = b"masterpiece, best quality, a red fox in the snow"
+        self.assertIn(b" ", spaced[-16:])
         img = noise("RGB", (32, 32))
         folder = os.path.dirname(self.path("hidden", "x"))
 
@@ -2436,11 +2438,11 @@ class AutoClean(Base):
                 i += 1
             return i
 
-        def grown(data, pos, parents=()):
-            """data with SECRET_B added at the end of the RIFF chunk at pos (inside the chunks at
+        def grown(data, pos, parents=(), text=SECRET_B):
+            """data with text added at the end of the RIFF chunk at pos (inside the chunks at
             parents), every size fixed."""
             size = struct.unpack("<I", data[pos + 4:pos + 8])[0]
-            body = data[pos + 8:pos + 8 + size] + SECRET_B
+            body = data[pos + 8:pos + 8 + size] + text
             chunk = data[pos:pos + 4] + struct.pack("<I", len(body)) + body + b"\0" * (len(body) & 1)
             delta = len(chunk) - 8 - size - (size & 1)
             data = bytearray(data[:pos] + chunk + data[pos + 8 + size + (size & 1):])
@@ -2453,9 +2455,11 @@ class AutoClean(Base):
             img.save(os.path.join(folder, "src-" + name), **kwargs)
             data = raw(os.path.join(folder, "src-" + name))
             files["end-" + name] = data[:-2] + SECRET_B + data[-2:]  # before the end of the image
+            files["spaced-end-" + name] = data[:-2] + spaced + data[-2:]
             if "prog" in name:  # between two scans
                 i = end_of_first_scan(data)
                 files["scan-" + name] = data[:i] + SECRET_B + data[i:]
+                files["spaced-scan-" + name] = data[:i] + spaced + data[i:]
         rgba = noise("RGBA", (32, 32), seed=2)
         rgba.putalpha(Image.new("L", (32, 32), 128))
         for name, image, kwargs in (("vp8.webp", img, {"quality": 80}), ("vp8l.webp", img, {"lossless": True}),
@@ -2469,7 +2473,9 @@ class AutoClean(Base):
                 if pos != -1:
                     frame = data.rfind(b"ANMF", 12, pos)
                     files[f"{kind.decode().strip().lower()}-{name}"] = grown(data, pos, [frame] if frame != -1 else [])
-        self.assertEqual(len(files), 9, sorted(files))
+                    if name in ("vp8.webp", "vp8l.webp"):
+                        files[f"spaced-{kind.decode().strip().lower()}-{name}"] = grown(data, pos, text=spaced)
+        self.assertEqual(len(files), 14, sorted(files))
         for name in os.listdir(folder):
             os.remove(os.path.join(folder, name))
         for name, data in files.items():
@@ -2486,6 +2492,7 @@ class AutoClean(Base):
         self.assertIn("errors: 0", summary)
         for name in files:
             self.assertNoSecret(os.path.join(folder, name))
+            self.assertFalse(spaced in raw(os.path.join(folder, name)), f"prompt bytes still inside {name}")
 
     def test_ordinary_jpeg_and_webp_files_count_as_bare(self):
         # What the web UI and strip_file write stays bare: printable bytes can run on for 64 bytes
