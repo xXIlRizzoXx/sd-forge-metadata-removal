@@ -3861,6 +3861,7 @@ class BatchFromDirectory(Base):
         # same "[WinError 183] ... file already exists" for every image, the Image Browser said only
         # "Error while cleaning (see console)", and Single Image saved into a temporary folder
         # without a word on why.
+        temp = self.system_temp()
         folder = self.make_folder()
         target = os.path.dirname(self.path("other-disk", "x"))
         ext_dir = os.path.join(self.root, "Metadata Removal")
@@ -3888,6 +3889,8 @@ class BatchFromDirectory(Base):
                     self.assertIn("Done.", text)
                     self.assertIn("is not available: it is a link to a location that does not exist", text)
                     self.assertIn("A temporary folder was used instead.", text)
+                # ... a temporary folder of this test, not one left behind in the system temp
+                self.assertEqual(os.path.dirname(self.mr._FALLBACK_DIR[0]), temp)
                 self.assertEqual({n: raw(os.path.join(folder, n)) for n in ("a.png", "b.jpg")}, before)
                 self.assertFalse(os.path.isdir(ext_dir))
                 remove_link(ext_dir)
