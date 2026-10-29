@@ -1747,7 +1747,7 @@ def _extension_dir():
         name = TAB_TITLE
     # Longer than a folder name can be (255 UTF-16 units on Windows, 255 bytes elsewhere), e.g. a
     # prompt pasted into the box by mistake, or the name of a FILE already in the images root
-    # («params.txt»): no folder can be created under it either.
+    # (e.g. «notes.txt»): no folder can be created under it either.
     if _name_units(name) > 255 or os.path.isfile(os.path.join(_images_root(), name)):
         name = TAB_TITLE
     # A single segment: always a folder right inside the images root. A link the user put there

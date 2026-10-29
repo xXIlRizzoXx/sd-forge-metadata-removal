@@ -343,7 +343,7 @@ versioning follows [SemVer](https://semver.org/).
   that says so.
 - A **dedicated folder name** Windows cannot create (e.g. `AI:clean`, `clean?`, `NUL`), or that
   no system can create (longer than 255 characters, e.g. a prompt pasted into the box by
-  mistake, or the name of a file already in the images root, e.g. `params.txt`), now
+  mistake, or the name of a file already in the images root, e.g. one you put there), now
   falls back to `Metadata Removal`, and a space left before a trailing `/` is dropped: every
   *Batch from Directory* file and Image Browser click failed, and each upload went to a new
   temporary folder outside the images root. When the dedicated folder really cannot be
@@ -535,8 +535,8 @@ versioning follows [SemVer](https://semver.org/).
   `/clean_batch` (Gradio names an event after its function) no longer return the result
   (message, preview, download): they return only the message *Preparing the result… please
   wait.*, and the result goes to the next step of the button, which shows it. The images are
-  still cleaned and saved as before. On AUTOMATIC1111 these steps stay unnamed endpoints, as
-  before, and likewise return only that message.
+  still cleaned and saved as before. On AUTOMATIC1111 (where the tab now loads, see Fixed)
+  these steps are unnamed endpoints and likewise return only that message.
 - **Batch from Directory** is disabled when the web UI is launched with
   `--hide-ui-dir-config`, like the web UI's own batch-from-directory features: it could copy
   or rewrite the images of any folder the server can reach. Under this flag the **Image

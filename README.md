@@ -407,7 +407,7 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
   Windows, a name Windows cannot create (with a character such as `:` or `?`, or a device
   name such as `NUL`) falls back to the default, and trailing dots and spaces are dropped.
   On every system, so does a name longer than 255 characters (e.g. a prompt pasted into the
-  box by mistake) or the name of a file already in the images root (e.g. `params.txt`).
+  box by mistake) or the name of a file already in the images root (e.g. `notes.txt`).
 - **Recreate the source subfolder structure** (default **on**): in dedicated-folder mode,
   *Batch from Directory* recreates inside «Metadata Removal» the same folder structure as
   the source (e.g. `2026-05-28/keep/photo.png`). If off, all cleaned images go "flat" into

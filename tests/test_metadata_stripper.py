@@ -4489,20 +4489,21 @@ class BatchFromDirectory(Base):
 
     def test_folder_name_too_long_or_taken_by_a_file_falls_back_to_the_default(self):
         # A name longer than a folder name can be (e.g. a prompt pasted into the box by mistake),
-        # or the name of a file already in the images root ("params.txt"), made every Batch from
-        # Directory file and Image Browser click fail, and sent every upload to a temporary folder.
+        # or the name of a file already in the images root (e.g. a "notes.txt" the user put there),
+        # made every Batch from Directory file and Image Browser click fail, and sent every upload
+        # to a temporary folder.
         temp = self.system_temp()
-        with open(os.path.join(self.root, "params.txt"), "w", encoding="utf8") as fh:
+        with open(os.path.join(self.root, "notes.txt"), "w", encoding="utf8") as fh:
             fh.write("Steps: 20")
-        for name in ("x" * 256, "a prompt, " * 30, "😀" * 128, "params.txt"):
+        for name in ("x" * 256, "a prompt, " * 30, "😀" * 128, "notes.txt"):
             with self.subTest(name=name[:12]):
                 self.opts.mr_folder_name = name
                 self.assertEqual(os.path.basename(self.mr._extension_dir()), "Metadata Removal")
-        for name in ("x" * 255, "😀" * 63, "params"):  # a name that fits stays as it is
+        for name in ("x" * 255, "😀" * 63, "notes"):  # a name that fits stays as it is
             self.opts.mr_folder_name = name
             self.assertEqual(os.path.basename(self.mr._extension_dir()), name)
         out = os.path.join(self.root, "Metadata Removal")
-        for name in ("x" * 300, "params.txt"):
+        for name in ("x" * 300, "notes.txt"):
             with self.subTest(name=name[:12]):
                 self.opts.mr_folder_name = name
                 upload = self.path("upload", "photo.png")
@@ -4518,7 +4519,7 @@ class BatchFromDirectory(Base):
                 shutil.rmtree(out)
                 shutil.rmtree(os.path.dirname(upload))
                 shutil.rmtree(folder)
-        self.assertEqual(sorted(os.listdir(self.root)), ["params.txt"])
+        self.assertEqual(sorted(os.listdir(self.root)), ["notes.txt"])
 
     def test_folder_name_length_off_windows_is_counted_without_an_error(self):
         # Linux and macOS count the name in UTF-8 bytes. A lone surrogate in it (half an emoji
@@ -8379,7 +8380,8 @@ class PublicTexts(Base):
                        "written 4:2:2 again", "every video but the last", "copied unscaled",
                        "would refuse to start the web UI", "only the console listed them",
                        "and named only the cut to 200 bytes", "did not make\".",
-                       "the image library's own message", "'H' format requires"):
+                       "the image library's own message", "'H' format requires",
+                       "stay unnamed endpoints, as before"):
             self.assertNotIn(phrase, text)
 
     def test_changelog_gives_no_before_state_to_files_1_0_0_never_wrote(self):
@@ -8406,6 +8408,18 @@ class PublicTexts(Base):
             self.assertEqual(len(found), 1, topic)
             self.assertIn(also, found[0], topic)
             self.assertFalse(found[0].startswith("- Documentation:"), topic)
+
+    def test_folder_name_docs_give_no_params_txt_as_a_file_in_the_images_root(self):
+        # Both hosts write params.txt to the web UI's own folder (processing.py), not to the images
+        # root (its "output"/"outputs" subfolder): a dedicated folder named "params.txt" is created
+        # as usual. The README and the release notes gave it as the example of a name taken by a
+        # file already in the images root, against README point 1.
+        for name, text in (("README.md", repo_text("README.md")),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
+            blocks = [" ".join(b.split()) for b in text_blocks(text)]
+            found = [b for b in blocks if "already in the images root" in b]
+            self.assertEqual(len(found), 1, name)
+            self.assertNotIn("params.txt", found[0], name)
 
     def test_auto_clean_docs_name_the_params_txt_of_the_web_ui(self):
         # Both hosts write the last generation's whole infotext to params.txt in their own folder
