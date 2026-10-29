@@ -4,8 +4,7 @@ imported and exercised by the tests without starting the web UI.
 
 Only what scripts/metadata_stripper.py touches is modelled: settings (`shared.opts`
 + `OptionInfo`), the job state (`shared.state`), the command-line flags
-(`shared.cmd_opts`) and the settings `--hide-ui-dir-config` locks (`shared.restricted_opts`),
-the `Script` base class, callback
+(`shared.cmd_opts`), the `Script` base class, callback
 registration, the modules of the loaded extension scripts
 (`script_loading.loaded_scripts`, empty: a test adds the ones it needs), the file name
 patterns of the web UI's saves (`images.FilenameGenerator`), and the
@@ -188,12 +187,6 @@ class FilenameGenerator:
 OPTS = Options(_infos={})
 STATE = types.SimpleNamespace(job="", job_timestamp="0", job_count=0, time_start=None)
 CMD_OPTS = types.SimpleNamespace(hide_ui_dir_config=False, no_gradio_queue=False)  # command-line flags (shared.cmd_opts)
-# The settings --hide-ui-dir-config locks (shared.restricted_opts, the same on both hosts): the
-# other output folder settings (img2img grids, Forge Neo's hires and videos) can still be set.
-RESTRICTED_OPTS = frozenset({
-    "samples_filename_pattern", "directories_filename_pattern", "outdir_samples", "outdir_txt2img_samples",
-    "outdir_img2img_samples", "outdir_extras_samples", "outdir_grids", "outdir_txt2img_grids", "outdir_save",
-    "outdir_init_images", "temp_dir", "clean_temp_dir_at_start"})
 modules = types.ModuleType("modules")
 shared = types.ModuleType("modules.shared")
 scripts = types.ModuleType("modules.scripts")
@@ -203,7 +196,6 @@ images = types.ModuleType("modules.images")
 images.FilenameGenerator = FilenameGenerator
 script_loading.loaded_scripts = {}  # script path -> module of every script the web UI loaded
 shared.opts, shared.OptionInfo, shared.state, shared.cmd_opts = OPTS, OptionInfo, STATE, CMD_OPTS
-shared.restricted_opts = RESTRICTED_OPTS
 scripts.Script, scripts.AlwaysVisible = Script, object()
 script_callbacks.ImageSaveParams = ImageSaveParams
 for _cb in ("on_image_saved", "on_before_image_saved", "on_ui_tabs", "on_ui_settings",
@@ -232,7 +224,7 @@ def load_extension(images_root: str, gradio_version: str = "4.40.0"):
             delattr(OPTS, key)
     OPTS._infos.clear()
     STATE.job, STATE.job_timestamp, STATE.job_count, STATE.time_start = "", "0", 0, None
-    shared.cmd_opts, shared.restricted_opts = CMD_OPTS, RESTRICTED_OPTS
+    shared.cmd_opts = CMD_OPTS
     CMD_OPTS.hide_ui_dir_config = CMD_OPTS.no_gradio_queue = False
     gradio.__version__ = gradio_version
     script_loading.loaded_scripts.clear()

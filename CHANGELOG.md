@@ -47,8 +47,8 @@ versioning follows [SemVer](https://semver.org/).
 - Images handed back without a file (gallery previews when saving is off, API images)
   no longer carry the prompt when the checkbox is on.
 - The warning for a file **automatic cleaning could not clean** now reaches the UI on
-  Forge Neo too: it is shown below the image gallery, once, also with ADetailer enabled (the
-  pop-up never appeared there). It covers the files saved after the generation itself or apart
+  Forge Neo too: it is shown below the image gallery, once, also with ADetailer enabled, with
+  its *Apply only selected scripts* setting on or off (the pop-up never appeared there). It covers the files saved after the generation itself or apart
   from it (the final image of the *SD upscale* script, also with *Save to Extras folder
   instead*, PiD results, the *X/Y/Z plot* and *Prompt matrix* grids) and the scripts that
   build their own result (*Loopback*, *Prompts from file*, the img2img *Batch* tab). With the
@@ -541,9 +541,8 @@ versioning follows [SemVer](https://semver.org/).
   `--hide-ui-dir-config`, like the web UI's own batch-from-directory features: it could copy
   or rewrite the images of any folder the server can reach. Under this flag the **Image
   Browser** button likewise cleans only images in the web UI's output folders (the images
-  root and the output folders that flag locks in Settings; not the img2img grids folder, nor
-  Forge Neo's hires and videos folders, which can still be changed under that flag): it took
-  any path the browser sent as the selected image.
+  root and the output folders set in Settings): it took any path the browser sent as the
+  selected image.
 - **Copy mode** no longer replaces an image under the copy's name that holds metadata of its
   own, or whose name differs only in letter case, although the 1.0.0 README said a file under
   the copy's name is always replaced: the clean copy of `photo.jpg` replaced the user's own
@@ -562,7 +561,10 @@ versioning follows [SemVer](https://semver.org/).
   checkbox on writes keeps the prompt in its container metadata (as its `description`); it is
   now rewritten without it by a lossless stream copy with the web UI's own `ffmpeg`, also when
   it is written over an older video with the same name (*Append an ascending number to the
-  filename* off), and a video that cannot be cleaned is reported (the notice now counts
+  filename* off); with a *Batch count* of 2 or more each video is rewritten as soon as the
+  next batch starts (the last one when the generation ends), so a generation that stops with
+  an error (e.g. out of video memory) does not leave the videos of its earlier batches with
+  the prompt. A video that cannot be cleaned is reported (the notice now counts
   *files*, not images: `1 file(s) could NOT be cleaned`). The rewritten video keeps its
   file permissions on Linux/macOS, and a temporary file left behind when the web UI is closed
   during the copy is named `.metadata-removal-….mp4.tmp` (or `.mkv.tmp`), so the Image Browser

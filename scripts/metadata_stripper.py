@@ -29,7 +29,9 @@ What it adds:
      include that .txt). The videos of Wan models
      (Forge Neo) are rewritten without their metadata by a stream copy with the
      web UI's own ffmpeg (also one written over an older video with the same name, when
-     "Append an ascending number to the filename" is off); the .txt the web UI's
+     "Append an ascending number to the filename" is off), each one as soon as the next
+     batch starts (the last one at the end: a generation that stops with an error does not
+     reach it); the .txt the web UI's
      "save_txt" option writes next to a video still holds the whole infotext and is not
      removed (with "Append an ascending number to the filename" on, the default, it is named
      without the video's number, for example -1234.txt next to 00005-1234.mp4, and every
@@ -80,9 +82,7 @@ What it adds:
      as a pop-up; a click again on that image says it is still being cleaned; the message of
      the image being cleaned appears only in the browser tab that started its cleaning, and
      the console logs "Image Browser: done" when it ends). With --hide-ui-dir-config it
-     cleans only images in the web UI's output folders: the images root and the output
-     folders that flag locks (not the img2img grids folder, nor Forge Neo's hires and videos
-     folders: they can still be changed under that flag).
+     cleans only images in the web UI's output folders.
 
   4) A "Remove metadata" button in the PNG Info tab, below the source image: it saves
      an 8-bit PNG of the first frame of the uploaded image as the web UI decoded it (the
@@ -2115,8 +2115,10 @@ class MetadataRemovalScript(scripts.Script):
     def process(self, p, enabled):
         # ADetailer runs process() again on a copy of the p this job already set up (and
         # postprocess() on another copy, see there): such a copy never takes p's place as the
-        # job's p, where saves made without a p report their failures.
-        copy_of_job = getattr(p, "_mr_owner", id(p)) != id(p)
+        # job's p, where saves made without a p report their failures. Nor does the new img2img
+        # object ADetailer runs every script on for each face, with its "Apply only selected
+        # scripts" off (marked _ad_inner; _ad_disabled is set on the job's own p too).
+        copy_of_job = getattr(p, "_mr_owner", id(p)) != id(p) or bool(getattr(p, "_ad_inner", False))
         p._mr_owner = id(p)
         # Read by the global callbacks _on_before_image_saved / _on_image_saved.
         p._mr_enabled = bool(enabled)
@@ -2126,8 +2128,16 @@ class MetadataRemovalScript(scripts.Script):
         folder = _video_folder() if p._mr_enabled else None
         videos = _video_files(folder) if folder else None
         p._mr_videos = (folder, videos) if videos is not None else None
+        p._mr_videos_done = {}  # see _clean_job_videos
         if not copy_of_job:
             _remember_job(p._mr_enabled, p)
+
+    def before_process_batch(self, p, *args, **kwargs):
+        # The web UI writes a video at the end of every batch, but calls postprocess only after
+        # the last one: a job that stops with an error (e.g. out of video memory) never gets
+        # there, so the videos of the batches done so far are cleaned before the next one.
+        if getattr(p, "_mr_enabled", False) and getattr(p, "_mr_owner", None) == id(p):
+            _clean_job_videos(p, None)
 
     def postprocess(self, p, processed, enabled):
         if not getattr(p, "_mr_enabled", False):
@@ -2164,13 +2174,8 @@ class MetadataRemovalScript(scripts.Script):
 
         # Videos (Forge Neo, Wan models) never reach the image callbacks and carry the
         # infotext in their "description" tag.
-        for video in (_job_videos(p, processed) if own else ()):
-            try:
-                _strip_video(video)
-            except Exception as e:
-                _auto_clean_failed(p, video, f"error: {e}")
-            else:
-                _log(f"auto-clean: stripped metadata from {os.path.basename(video)}")
+        if own:
+            _clean_job_videos(p, processed)
 
         if getattr(p, "_mr_result", None) is None:
             p._mr_result = processed  # not reset by process(): the first result made with this p
@@ -2202,6 +2207,25 @@ class MetadataRemovalScript(scripts.Script):
                 except Exception:
                     pass
         p._mr_done = True
+
+
+def _clean_job_videos(p, processed) -> None:
+    """Clean the videos the job of p wrote so far (see _job_videos), each one once: one cleaned
+    (or that failed) before a batch is skipped later, unless the web UI wrote it again since."""
+    done = getattr(p, "_mr_videos_done", None)
+    if done is None:
+        done = p._mr_videos_done = {}
+    for video in _job_videos(p, processed):
+        key = os.path.normcase(os.path.abspath(video))
+        if key in done and done[key] == _file_sig(video):
+            continue
+        try:
+            _strip_video(video)
+        except Exception as e:
+            _auto_clean_failed(p, video, f"error: {e}")
+        else:
+            _log(f"auto-clean: stripped metadata from {os.path.basename(video)}")
+        done[key] = _file_sig(video)
 
 
 def _failed_notice(n=None) -> str:
@@ -3345,7 +3369,8 @@ def _result_if_current(started, count, shown: int, image=None):
     """The PNG Info button, last step: a clean that was still running when another image was
     loaded (or the image removed) ends with its result about the previous image, which goes
     again; otherwise nothing changes. With an image loaded meanwhile, it says that image was not
-    cleaned: both Gradio versions drop a click on the button while the previous clean still runs."""
+    cleaned: both Gradio versions drop the cleaning step of a click on the button while the
+    previous clean still runs (see the wiring in _on_after_component)."""
     if started == count:
         return tuple(gr.update() for _ in range(shown))
     if image is not None:
@@ -3528,20 +3553,14 @@ def on_ui_tabs():
 _OUTDIR_KEYS = ("outdir_samples", "outdir_txt2img_samples", "outdir_hires_samples", "outdir_img2img_samples",
                 "outdir_extras_samples", "outdir_videos", "outdir_grids", "outdir_txt2img_grids",
                 "outdir_img2img_grids", "outdir_save", "outdir_init_images")
-# Those --hide-ui-dir-config locks on both hosts (their restricted_opts), for a host that does not
-# give its list: the img2img grids folder, and Forge Neo's hires and videos ones, can still be set.
-_LOCKED_OUTDIR_KEYS = ("outdir_samples", "outdir_txt2img_samples", "outdir_img2img_samples",
-                       "outdir_extras_samples", "outdir_grids", "outdir_txt2img_grids", "outdir_save",
-                       "outdir_init_images")
 
 
 def _in_output_folders(path):
     """True if the file path lies in the images root or in the folder of an output setting of the
-    web UI that --hide-ui-dir-config locks (also typed through a junction, a symlink or in another
-    letter case: see _canon). The other output settings can still be changed under that flag (from
-    the API, or a hand-made Settings request), so they could point anywhere."""
-    locked = getattr(shared, "restricted_opts", None) or _LOCKED_OUTDIR_KEYS
-    folders = [_images_root()] + [getattr(shared.opts, key, "") for key in _OUTDIR_KEYS if key in locked]
+    web UI (also typed through a junction, a symlink or in another letter case: see _canon).
+    --hide-ui-dir-config locks all of them on both hosts (their components are hidden, and
+    modules/options.py refuses to set such a setting), so none can be pointed elsewhere."""
+    folders = [_images_root()] + [getattr(shared.opts, key, "") for key in _OUTDIR_KEYS]
     try:
         canon = _canon(path)
     except (OSError, ValueError):
@@ -3781,7 +3800,7 @@ def _on_after_component(component, **kwargs):
             # loses it). We recover it from the frontend by reading the URL of the image
             # shown in the PNG Info tab (Gradio keeps the name in the file path, without the
             # characters it drops from an upload's name, see _upload_name).
-            grab_name_js = r"""(img, fname, n) => {
+            grab_name_js = r"""(fname) => {
               try {
                 const root = document.querySelector('#pnginfo_image');
                 let name = '';
@@ -3795,16 +3814,24 @@ def _on_after_component(component, **kwargs):
                     }
                   }
                 }
-                return [img, name, n];
-              } catch (e) { return [img, '', n]; }
+                return [name];
+              } catch (e) { return ['']; }
             }"""
             mr_loads = gr.State(value=0)  # how many times the image changed
             mr_started = gr.State(value=0)  # that count when the last clean started
+            # The name is read in a step of its own: Gradio 4 runs a step with a page script on
+            # every click, also while it still runs for the click before, and drops only a step
+            # without one (Gradio 3 drops both). So a click while the previous clean runs cleans
+            # nothing on both, and the last step says the image loaded meanwhile was not cleaned.
             mr_btn.click(
+                fn=lambda fname: fname,
+                inputs=[mr_fname],
+                outputs=[mr_fname],
+                **{_JS_ARG: grab_name_js},
+            ).then(
                 fn=lambda img, fname, n: tuple(pnginfo_clean(img, fname)) + (n,),
                 inputs=[component, mr_fname, mr_loads],
                 outputs=[mr_download, mr_status, mr_started],
-                **{_JS_ARG: grab_name_js},
             ).then(
                 fn=lambda started, n, img: _result_if_current(started, n, 2, img),
                 inputs=[mr_started, mr_loads, component],

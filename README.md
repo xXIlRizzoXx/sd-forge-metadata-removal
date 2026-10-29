@@ -45,7 +45,10 @@ The extension works in **four places**:
      With a **Wan** video model (Forge Neo) the generated **video** is rewritten without its
      metadata too, by a lossless stream copy with the web UI's own `ffmpeg` (also a video
      written over an older one with the same name, when *Append an ascending number to the
-     filename* is off); the `.txt` the web UI's *save_txt* option writes next to a video is
+     filename* is off), each one as soon as the next batch of the *Batch count* starts (the
+     last one when the generation ends), so a generation that stops with an error (e.g. out
+     of video memory) does not leave the videos of its earlier batches with the prompt; the
+     `.txt` the web UI's *save_txt* option writes next to a video is
      not removed (with *Append an ascending number to the filename* on, the default, it is
      named without the video's number, for example `-1234.txt` next to `00005-1234.mp4`, and
      every later video with the same name after its number writes over it).
@@ -106,9 +109,7 @@ The extension works in **four places**:
    its cleaning was started (not in another tab, nor after the page was reloaded): click again
    when it appears there, or when the console logs `Image Browser: done`.
    When the web UI is launched with `--hide-ui-dir-config`, it cleans only images in the web
-   UI's output folders: the images root and the output folders that flag locks in *Settings*
-   (not the img2img grids folder, nor Forge Neo's hires and videos folders: they can still be
-   changed under that flag).
+   UI's output folders (the images root and the output folders set in *Settings*).
 
 4. **"Remove metadata" button in the PNG Info tab**
    Below the *Source* image: cleans the uploaded image and offers it as a **clean

@@ -3202,6 +3202,76 @@ class AutoClean(Base):
                 self.assertIn(SECRET_B, raw(video))
         self.assertEqual(calls, [])
 
+    def test_videos_are_cleaned_before_the_next_batch(self):
+        # The web UI writes a video at the end of every batch (Batch count) and calls postprocess
+        # only after the last one: a job that stopped with an error in a later batch (e.g. out of
+        # video memory) left the earlier videos with the prompt, and nothing said so.
+        self.opts.outdir_videos = ""
+        p, script = self.make_p(True)
+        calls = []
+        with self.fake_ffmpeg(calls), contextlib.redirect_stdout(io.StringIO()) as console:
+            script.before_process_batch(p, True, batch_number=0)  # no video yet
+            self.assertEqual(calls, [])
+            first = self.write_video("00001-1.mp4")
+            script.before_process_batch(p, True, batch_number=1)
+            self.assertEqual(raw(first), b"video--frames")
+            self.assertEqual(len(calls), 1)
+            self.assertIn("00001-1.mp4", console.getvalue())
+            # The job goes on: each video is cleaned once, also when postprocess comes.
+            second = self.write_video("00002-1.mp4")
+            script.before_process_batch(p, True, batch_number=2)
+            third = self.write_video("00003-1.mp4")
+            script.postprocess(p, types.SimpleNamespace(images=[], comments="", video_path=third), True)
+        for video in (first, second, third):
+            self.assertEqual(raw(video), b"video--frames", video)
+        self.assertEqual([cmd[cmd.index("-i") + 1] for cmd, _ in calls], [first, second, third])
+        self.assertEqual(p._mr_failed, [])
+
+    def test_video_written_again_after_its_batch_clean_is_cleaned_again(self):
+        # "Append an ascending number to the filename" off and a pattern without the seed: every
+        # batch writes the video with the same name, over the one cleaned before that batch.
+        self.opts.outdir_videos = ""
+        p, script = self.make_p(True)
+        calls = []
+        with self.fake_ffmpeg(calls):
+            video = self.write_video("clip.mp4")
+            script.before_process_batch(p, True, batch_number=1)
+            self.write_video("clip.mp4", b"second-video-" + SECRET_B + b"-frames")
+            script.postprocess(p, types.SimpleNamespace(images=[], comments="", video_path=video), True)
+        self.assertEqual(raw(video), b"second-video--frames")
+        self.assertEqual(len(calls), 2)
+
+    def test_video_that_could_not_be_cleaned_before_a_batch_is_reported_once(self):
+        self.opts.outdir_videos = ""
+        p, script = self.make_p(True)
+        video = self.write_video("00001-1.mp4")
+        processed = types.SimpleNamespace(images=[], comments="", video_path=video)
+        calls = []
+        with self.fake_ffmpeg(calls, code=1), contextlib.redirect_stdout(io.StringIO()) as console:
+            script.before_process_batch(p, True, batch_number=1)
+            self.assertIn("could NOT clean", console.getvalue())  # also when the job stops here
+            script.postprocess(p, processed, True)
+        self.assertIn(SECRET_B, raw(video))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(p._mr_failed, [video])
+        self.assertIn("1 file(s) could NOT be cleaned", processed.comments)
+
+    def test_videos_untouched_before_a_batch_of_a_copy_or_when_disabled(self):
+        # ADetailer runs the scripts again on a copy of the job's p, which shares its lists: only
+        # the job's p cleans (as in postprocess).
+        self.opts.outdir_videos = ""
+        calls = []
+        with self.fake_ffmpeg(calls):
+            p, script = self.make_p(True)
+            twin = copy.copy(p)
+            video = self.write_video("00001-1.mp4")
+            script.before_process_batch(twin, True, batch_number=1)
+            off, script_off = self.make_p(False)
+            script_off.before_process_batch(off, False, batch_number=1)
+            script.before_process_batch(types.SimpleNamespace(), True, batch_number=1)  # never processed
+        self.assertIn(SECRET_B, raw(video))
+        self.assertEqual(calls, [])
+
     # ---- files that could not be cleaned
     def fail_cleaning(self):
         def strip_file(src, dst):
@@ -3462,6 +3532,37 @@ class AutoClean(Base):
         script.postprocess(p, processed, True)
         self.assertIn("1 file(s) could NOT be cleaned", processed.comments)
         self.assertEqual(len(forge_stubs.WARNINGS), 2)
+
+    def test_failure_notice_is_shown_with_adetailer_running_every_script(self):
+        # ADetailer with "Apply only selected scripts" off runs every script, this one too, on a
+        # new img2img object for each face (not a copy of p): it took p's place as the job's p,
+        # and the failure of a save made without p (SD Upscale's "Save to Extras folder", PiD)
+        # was reported on it, where nothing shows it.
+        self.fail_cleaning()
+        script = self.mr.MetadataRemovalScript()
+        self.start_job()
+        p = HostP()
+        p._ad_disabled = True  # ADetailer sets it on the job's own p too (e.g. skipped for inpainting)
+        script.process(p, True)
+        inner = HostP()
+        inner._ad_inner = inner._ad_disabled = True
+        script.process(inner, True)
+        self.done(inner, script)
+        self.done(p, script)
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("extras-images", "00000.png"), None, section="extras")
+        self.assertIn("could NOT be cleaned", "".join(f"{c}\n" for c in p.comments))
+        self.assertEqual(inner.comments, {})
+        self.end_job()
+        # The next job's p still takes the place of the one before.
+        self.start_job(ts="20260919121000", start=3000.0)
+        later = HostP()
+        script.process(later, True)
+        self.done(later, script)
+        with contextlib.redirect_stderr(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), self.out("extras-images", "00001.png"), None, section="extras")
+        self.assertIn("could NOT be cleaned", "".join(f"{c}\n" for c in later.comments))
+        self.end_job()
 
     def test_failure_notice_is_shown_once_with_adetailer(self):
         # ADetailer calls the scripts' postprocess on a copy of p before it works on the first
@@ -5848,39 +5949,27 @@ class UploadsAndButtons(Base):
         self.assertIn("<b>Done.</b>", self.mr.ib_delete_metadata(src)[1])
         self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "holiday.png"))
 
-    def test_image_browser_button_trusts_only_the_folders_the_flag_locks(self):
-        # --hide-ui-dir-config locks only the settings in the host's restricted_opts: the img2img
-        # grids folder (both hosts), the hires and videos folders (Forge Neo) can still be set
-        # from the API or a hand-made Settings request, to any folder of the server.
-        src = self.path("private", "holiday.png")
-        gradient().save(src, pnginfo=png_info(parameters=SECRET))
-        before = raw(src)
+    def test_image_browser_button_trusts_every_output_folder_under_the_flag(self):
+        # --hide-ui-dir-config locks every output folder setting on both hosts, not only those
+        # in restricted_opts: modules/options.py refuses to set an option whose component is
+        # hidden, and all of them are (hide_dirs). An image in the img2img grids folder (both
+        # hosts) or in Forge Neo's hires and videos folders, outside the images root, was
+        # refused, and its prompt stayed in the file.
+        src = self.path("private", "grid-0001.png")
         forge_stubs.CMD_OPTS.hide_ui_dir_config = True
         self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
         for key in ("outdir_img2img_grids", "outdir_hires_samples", "outdir_videos"):
-            self.assertNotIn(key, forge_stubs.shared.restricted_opts)
-            setattr(self.opts, key, os.path.dirname(src))
-            status = self.mr.ib_delete_metadata(src)[1]
-            self.assertIn("was NOT cleaned", status, key)
-            self.assertEqual(raw(src), before, key)
-            setattr(self.opts, key, "")
-        # A locked output folder outside the images root, and the images root, still count; so
-        # do the locked keys when the host does not give its list (an older web UI).
-        inside = os.path.join(self.root, "txt2img-images", "a.png")
-        os.makedirs(os.path.dirname(inside))
-        for restricted in (forge_stubs.shared.restricted_opts, None):
-            with self.subTest(restricted=restricted is not None), \
-                    mock.patch.object(forge_stubs.shared, "restricted_opts", restricted):
-                self.opts.outdir_save = os.path.dirname(src)
-                for path in (src, inside):
-                    gradient().save(path, pnginfo=png_info(parameters=SECRET))
-                    self.assertIn("<b>Done.</b>", self.mr.ib_delete_metadata(path)[1])
-                    self.assertNoSecret(path)
-                self.opts.outdir_save = ""
-                self.opts.outdir_img2img_grids = os.path.dirname(src)
+            with self.subTest(key=key):
                 gradient().save(src, pnginfo=png_info(parameters=SECRET))
-                self.assertIn("was NOT cleaned", self.mr.ib_delete_metadata(src)[1])
-                self.opts.outdir_img2img_grids = ""
+                setattr(self.opts, key, os.path.dirname(src))
+                self.assertIn("<b>Done.</b>", self.mr.ib_delete_metadata(src)[1])
+                self.assertNoSecret(src)
+                setattr(self.opts, key, "")
+        # A folder no output setting names is still refused.
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        before = raw(src)
+        self.assertIn("was NOT cleaned", self.mr.ib_delete_metadata(src)[1])
+        self.assertEqual(raw(src), before)
 
     def test_image_browser_error_message_names_the_image(self):
         # "Error while cleaning (see console)." named no image: arriving after another image was
@@ -6736,10 +6825,13 @@ class UploadsAndButtons(Base):
             self.mr._on_after_component(image)
             chain = next(c for c in forge_stubs.COMPONENTS if c.elem_id == "metadata_removal_pnginfo_btn").events[0].calls
             clean = next(i for i, call in enumerate(chain) if image in call.get("inputs", []))
-            # The page's script that reads the upload's name hands every input of that step on.
+            # The page's script that reads the upload's name hands every input of that step on;
+            # it runs in a step of its own, before the clean (which has none: see
+            # test_pnginfo_click_while_the_previous_clean_runs_cleans_nothing).
             js = chain[0][js_name]
             params = re.match(r"\s*\(([^)]*)\)\s*=>", js).group(1).split(",")
-            self.assertEqual(clean, 0)
+            self.assertEqual(clean, 1)
+            self.assertNotIn(js_name, chain[clean])
             self.assertEqual(len(params), len(chain[0]["inputs"]))
             returns = re.findall(r"return \[([^\]]*)\]", js)
             self.assertEqual([len(r.split(",")) for r in returns], [len(chain[0]["inputs"])] * len(returns))
@@ -6774,6 +6866,72 @@ class UploadsAndButtons(Base):
                     else:
                         self.assertIn("Done.", values[id(status)])
                         self.assertTrue(shown[id(download)])
+
+    def test_pnginfo_click_while_the_previous_clean_runs_cleans_nothing(self):
+        # Gradio 4.40 (Forge Neo) runs a step that has a page script (js) and a Python function
+        # on every click, even while that step still runs for the click before; only a step
+        # without a script is dropped then (Gradio 3.41 drops both). The clean was such a step:
+        # on Forge Neo a click on image B while image A was being cleaned cleaned B, then A's end
+        # said under B that it was not cleaned and hid the download. The events are played here
+        # by that rule, B's clean (if it runs) ending before A's.
+        def run(call, values):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return call["fn"](*[values.get(id(c), c.kw.get("value")) for c in call.get("inputs", [])])
+
+        def play(call, values, shown, got=None):
+            got = run(call, values) if got is None else got
+            for comp, val in zip(call["outputs"], got if isinstance(got, tuple) else (got,)):
+                if isinstance(val, dict) and val.get("__type__") == "update":
+                    if "visible" in val:
+                        shown[id(comp)] = val["visible"]
+                    if "value" not in val:
+                        continue
+                    val = val["value"]
+                values[id(comp)] = val
+
+        out = self.mr._extension_dir()
+        for version, js_name in (("3.41.2", "_js"), ("4.40.0", "js")):
+            with self.subTest(gradio=version):
+                shutil.rmtree(out, True)
+                self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
+                image = forge_stubs.gradio.Image(elem_id="pnginfo_image")
+                self.mr._on_after_component(image)
+                chain = next(c for c in forge_stubs.COMPONENTS
+                             if c.elem_id == "metadata_removal_pnginfo_btn").events[0].calls
+                change = next(ev for ev in image.events if ev.kind == "change").calls[0]
+                clean = next(i for i, call in enumerate(chain) if image in call.get("inputs", []))
+                name_box = next(c for c in chain[0]["inputs"] if type(c).__name__ == "Textbox")
+                status = next(c for c in chain[clean]["outputs"] if type(c).__name__ == "HTML")
+                download = next(c for c in chain[clean]["outputs"] if type(c).__name__ == "File")
+                pending = set()
+
+                def click(values, shown, name, hold=False):
+                    values[id(name_box)] = name  # what the page script reads
+                    for i, call in enumerate(chain):
+                        if i in pending and not (version.startswith("4.") and call.get(js_name)):
+                            return None  # dropped: the rest of that click never runs
+                        if i == clean and hold:
+                            pending.add(i)
+                            return run(call, values)  # still running
+                        play(call, values, shown)
+
+                values, shown = {id(image): gradient()}, {}
+                play(change, values, shown)
+                held = click(values, shown, "A.png", hold=True)  # A's clean runs...
+                values[id(image)] = noise()  # ...when B is loaded and the button clicked
+                play(change, values, shown)
+                click(values, shown, "B.png")
+                pending.discard(clean)  # A's clean ends
+                play(chain[clean], values, shown, held)
+                for call in chain[clean + 1:]:
+                    play(call, values, shown)
+                self.assertIn("Not cleaned: the image changed", values[id(status)])
+                self.assertFalse(shown[id(download)])
+                self.assertEqual(os.listdir(out), ["A.png"])  # B was not cleaned, as it says
+                click(values, shown, "B.png")  # clicked again: B is cleaned
+                self.assertIn("Done.", values[id(status)])
+                self.assertTrue(shown[id(download)])
+                self.assertNoSecret(os.path.join(out, "B.png"))
 
     def upload_tabs(self, version, cached=False, clean=None):
         """Single Image and Batch Process on the given Gradio version: (upload, button) of each.
