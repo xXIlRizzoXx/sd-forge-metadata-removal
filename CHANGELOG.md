@@ -126,6 +126,9 @@ versioning follows [SemVer](https://semver.org/).
   depth, a transparent colour and the pixels are written again, so text placed after the
   header or the transparent colour of such a file (e.g. a prompt) does not stay either.
 - An animated **GIF that plays once** no longer becomes an endless loop.
+- An animated **GIF that loops forever** keeps looping when its loop block comes after the
+  first frame or is the `ANIMEXTS1.0` variant: Pillow does not read such a block, and the
+  cleaned copy played only once.
 - **Animated GIF** files without transparency whose frames each show at most 256 colours
   (e.g. made with Pillow, as most Stable Diffusion tools make them) keep their exact colours:
   every frame shifted in colour. The GIF encoder still reduces the colours of any other GIF
@@ -538,8 +541,9 @@ versioning follows [SemVer](https://semver.org/).
   `--hide-ui-dir-config`, like the web UI's own batch-from-directory features: it could copy
   or rewrite the images of any folder the server can reach. Under this flag the **Image
   Browser** button likewise cleans only images in the web UI's output folders (the images
-  root and the output folders set in Settings): it took any path the browser sent as the
-  selected image.
+  root and the output folders that flag locks in Settings; not the img2img grids folder, nor
+  Forge Neo's hires and videos folders, which can still be changed under that flag): it took
+  any path the browser sent as the selected image.
 - **Copy mode** no longer replaces an image under the copy's name that holds metadata of its
   own, or whose name differs only in letter case, although the 1.0.0 README said a file under
   the copy's name is always replaced: the clean copy of `photo.jpg` replaced the user's own
@@ -558,7 +562,8 @@ versioning follows [SemVer](https://semver.org/).
   checkbox on writes keeps the prompt in its container metadata (as its `description`); it is
   now rewritten without it by a lossless stream copy with the web UI's own `ffmpeg`, also when
   it is written over an older video with the same name (*Append an ascending number to the
-  filename* off), and a video that cannot be cleaned is reported. The rewritten video keeps its
+  filename* off), and a video that cannot be cleaned is reported (the notice now counts
+  *files*, not images: `1 file(s) could NOT be cleaned`). The rewritten video keeps its
   file permissions on Linux/macOS, and a temporary file left behind when the web UI is closed
   during the copy is named `.metadata-removal-….mp4.tmp` (or `.mkv.tmp`), so the Image Browser
   does not list it. The `.txt` the web UI's *save_txt* option writes next to a video is not

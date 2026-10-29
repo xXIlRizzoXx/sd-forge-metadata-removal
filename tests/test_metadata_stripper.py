@@ -761,6 +761,45 @@ class CoreCleaning(Base):
             with Image.open(dst) as out:
                 self.assertEqual((out.n_frames, out.info.get("loop")), (3, loop), name)
 
+    def test_gif_loop_block_pillow_does_not_read_is_kept(self):
+        # Pillow reads the loop count only from a NETSCAPE2.0 block before the first frame: an
+        # endless GIF whose loop block comes later, or is the ANIMEXTS1.0 variant, played once.
+        palette = bytes((0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255))  # 4 colours (flags 0xF1)
+        head = b"GIF89a" + struct.pack("<HH", 4, 4) + bytes((0xF1, 0, 0)) + palette
+
+        def loop_block(name=b"NETSCAPE2.0", count=0):
+            return b"\x21\xff\x0b" + name + b"\x03\x01" + struct.pack("<H", count) + b"\x00"
+
+        def frame(colour):  # a 20 ms graphic control block and a 4x4 image, 3-bit LZW codes
+            codes, acc, bits, out = [c for _ in range(16) for c in (4, colour)] + [5], 0, 0, bytearray()
+            for code in codes:
+                acc, bits = acc | code << bits, bits + 3
+                while bits >= 8:
+                    out.append(acc & 255)
+                    acc, bits = acc >> 8, bits - 8
+            out += bytes((acc,)) if bits else b""
+            return (b"\x21\xf9\x04\x04\x14\x00\x00\x00" + b"\x2c" + struct.pack("<HHHH", 0, 0, 4, 4)
+                    + b"\x00\x02" + bytes((len(out),)) + bytes(out) + b"\x00")
+
+        comment = b"\x21\xfe" + bytes((len(SECRET_B),)) + SECRET_B + b"\x00"
+        cases = {  # name: file, loop count of the clean copy (None: no loop block, plays once)
+            "late-netscape.gif": (head + comment + frame(1) + loop_block() + frame(2) + b"\x3b", 0),
+            "animexts.gif": (head + loop_block(b"ANIMEXTS1.0") + comment + frame(1) + frame(2) + b"\x3b", 0),
+            "late-five-times.gif": (head + comment + frame(1) + loop_block(count=5) + frame(2) + b"\x3b", 5),
+            "first-netscape.gif": (head + loop_block() + comment + frame(1) + frame(2) + b"\x3b", 0),
+            "no-loop.gif": (head + comment + frame(1) + frame(2) + b"\x3b", None),
+        }
+        for name, (data, loop) in cases.items():
+            src, dst = self.path("in", name), self.path("out", name)
+            with open(src, "wb") as fh:
+                fh.write(data)
+            self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            self.assertEqual(b"NETSCAPE2.0" in raw(dst), loop is not None, name)
+            with Image.open(dst) as out:
+                self.assertEqual((out.n_frames, out.info.get("loop")), (2, loop), name)
+            self.assertEqual(self.mr._gif_extra_blocks(dst), [], name)
+
     def test_gif_animation_keeps_its_colours_and_size(self):
         # Every frame reached the GIF encoder as RGBA, which it re-quantizes with a lossy octree
         # (colours shifted even with 200 colours), and "restore to background" made it store
@@ -3124,12 +3163,17 @@ class AutoClean(Base):
             p, script = self.make_p(True)
             video = self.write_video("00003-1.mp4")
             processed = types.SimpleNamespace(images=[], comments="", video_path=video)
-            with self.fake_ffmpeg([], fail, code):
+            with self.fake_ffmpeg([], fail, code), contextlib.redirect_stdout(io.StringIO()) as console:
                 script.postprocess(p, processed, True)
             self.assertIn(SECRET_B, raw(video))
             self.assertEqual(os.listdir(self.root), ["00003-1.mp4"])  # no temporary file left
             self.assertEqual(p._mr_failed, [video])
-            self.assertIn("could NOT be cleaned", processed.comments)
+            self.assertIn("1 file(s) could NOT be cleaned", processed.comments)
+            # The job made no image: the notice under the video, the pop-up and the console
+            # must not send whoever reads them looking for one.
+            for shown in [processed.comments, console.getvalue()] + forge_stubs.WARNINGS:
+                self.assertIn("could NOT be cleaned", shown)
+                self.assertNotIn("image", shown)
             os.remove(video)
 
     def test_video_rewritten_empty_is_not_kept(self):
@@ -3180,7 +3224,7 @@ class AutoClean(Base):
         self.assertEqual(p._mr_failed, [path])
         script.postprocess(p, processed, True)
         self.assertTrue(processed.comments.startswith("host note\n"))
-        self.assertIn("1 image(s) could NOT be cleaned", processed.comments)
+        self.assertIn("1 file(s) could NOT be cleaned", processed.comments)
         self.assertEqual(len(forge_stubs.WARNINGS), 1)
         script.postprocess(p, types.SimpleNamespace(images=[]), True)  # a result without comments
 
@@ -3252,7 +3296,7 @@ class AutoClean(Base):
             self.generation(p, script, fail)
         shown = "".join(f"{c}\n" for c in p.comments)
         self.assertEqual(shown.count("could NOT be cleaned"), 1, shown)
-        self.assertNotIn("1 image(s)", shown)  # two images failed: no count that would be wrong
+        self.assertNotIn("1 file(s)", shown)  # two images failed: no count that would be wrong
         # Prompts from file: a copy.copy(p) for every line (sharing p.comments), then Processed(p, ...).
         p = HostP()
         for fail in (False, True):
@@ -3263,7 +3307,7 @@ class AutoClean(Base):
         results = [self.generation(p, script, fail) for fail in (False, True, True)]
         self.assertEqual(results[0].comments.count("could NOT be cleaned"), 2, results[0].comments)
         for result in results[1:]:
-            self.assertEqual(result.comments.count("1 image(s) could NOT be cleaned"), 1, result.comments)
+            self.assertEqual(result.comments.count("1 file(s) could NOT be cleaned"), 1, result.comments)
         self.assertEqual(len(forge_stubs.WARNINGS), 5)  # one per failing generation, no more
         # A plain generation shows its notice once.
         p = HostP()
@@ -3300,17 +3344,17 @@ class AutoClean(Base):
             return [line for line in shown.comments.splitlines() if "could NOT be cleaned" in line]
 
         self.assertEqual(len(xyz((False, True, False), 1000.0)), 1)
-        self.assertIn("1 image(s)", xyz((False, False, True), 1001.0)[0])
+        self.assertIn("1 file(s)", xyz((False, False, True), 1001.0)[0])
         # The first cell's own notice is already in the copy: only the later ones are added.
         lines = xyz((True, False, True), 1002.0)
         self.assertEqual(len(lines), 2, lines)
-        self.assertTrue(all("1 image(s)" in line for line in lines), lines)
+        self.assertTrue(all("1 file(s)" in line for line in lines), lines)
         self.assertEqual(len(xyz((True, False, False), 1003.0)), 1)
         self.assertEqual(xyz((False, False, False), 1004.0), [])
         # ADetailer's extra postprocess on a copy of each cell's p counts nothing twice.
         lines = xyz((False, True, True), 1005.0, adetailer=True)
         self.assertEqual(len(lines), 1, lines)
-        self.assertIn("2 image(s)", lines[0])
+        self.assertIn("2 file(s)", lines[0])
         # With grid saving off no save gets the result: the console lists the files, as before.
         self.assertEqual(xyz((False, True), 1006.0, grids=0), [])
         # Another job started within the same second (the same timestamp) has none of them.
@@ -3416,7 +3460,7 @@ class AutoClean(Base):
         self.assertEqual((p._mr_failed, pid.comments), ([path], {}))
         processed = types.SimpleNamespace(images=[], comments="")
         script.postprocess(p, processed, True)
-        self.assertIn("1 image(s) could NOT be cleaned", processed.comments)
+        self.assertIn("1 file(s) could NOT be cleaned", processed.comments)
         self.assertEqual(len(forge_stubs.WARNINGS), 2)
 
     def test_failure_notice_is_shown_once_with_adetailer(self):
@@ -3466,7 +3510,7 @@ class AutoClean(Base):
         image.info["parameters"] = SECRET
         result = types.SimpleNamespace(images=[image], comments="")
         script.postprocess(own_copy, result, True)
-        self.assertIn("1 image(s) could NOT be cleaned", result.comments)
+        self.assertIn("1 file(s) could NOT be cleaned", result.comments)
         self.assertNotIn("parameters", image.info)
         self.assertEqual(len(forge_stubs.WARNINGS), 2)
         # Wan videos (Forge Neo): the copy leaves the videos of the batches before to p, which
@@ -5802,6 +5846,40 @@ class UploadsAndButtons(Base):
         forge_stubs.CMD_OPTS.hide_ui_dir_config = False
         self.assertIn("<b>Done.</b>", self.mr.ib_delete_metadata(src)[1])
         self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "holiday.png"))
+
+    def test_image_browser_button_trusts_only_the_folders_the_flag_locks(self):
+        # --hide-ui-dir-config locks only the settings in the host's restricted_opts: the img2img
+        # grids folder (both hosts), the hires and videos folders (Forge Neo) can still be set
+        # from the API or a hand-made Settings request, to any folder of the server.
+        src = self.path("private", "holiday.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        before = raw(src)
+        forge_stubs.CMD_OPTS.hide_ui_dir_config = True
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        for key in ("outdir_img2img_grids", "outdir_hires_samples", "outdir_videos"):
+            self.assertNotIn(key, forge_stubs.shared.restricted_opts)
+            setattr(self.opts, key, os.path.dirname(src))
+            status = self.mr.ib_delete_metadata(src)[1]
+            self.assertIn("was NOT cleaned", status, key)
+            self.assertEqual(raw(src), before, key)
+            setattr(self.opts, key, "")
+        # A locked output folder outside the images root, and the images root, still count; so
+        # do the locked keys when the host does not give its list (an older web UI).
+        inside = os.path.join(self.root, "txt2img-images", "a.png")
+        os.makedirs(os.path.dirname(inside))
+        for restricted in (forge_stubs.shared.restricted_opts, None):
+            with self.subTest(restricted=restricted is not None), \
+                    mock.patch.object(forge_stubs.shared, "restricted_opts", restricted):
+                self.opts.outdir_save = os.path.dirname(src)
+                for path in (src, inside):
+                    gradient().save(path, pnginfo=png_info(parameters=SECRET))
+                    self.assertIn("<b>Done.</b>", self.mr.ib_delete_metadata(path)[1])
+                    self.assertNoSecret(path)
+                self.opts.outdir_save = ""
+                self.opts.outdir_img2img_grids = os.path.dirname(src)
+                gradient().save(src, pnginfo=png_info(parameters=SECRET))
+                self.assertIn("was NOT cleaned", self.mr.ib_delete_metadata(src)[1])
+                self.opts.outdir_img2img_grids = ""
 
     def test_image_browser_error_message_names_the_image(self):
         # "Error while cleaning (see console)." named no image: arriving after another image was

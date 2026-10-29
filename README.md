@@ -106,7 +106,9 @@ The extension works in **four places**:
    its cleaning was started (not in another tab, nor after the page was reloaded): click again
    when it appears there, or when the console logs `Image Browser: done`.
    When the web UI is launched with `--hide-ui-dir-config`, it cleans only images in the web
-   UI's output folders (the images root and the output folders set in *Settings*).
+   UI's output folders: the images root and the output folders that flag locks in *Settings*
+   (not the img2img grids folder, nor Forge Neo's hires and videos folders: they can still be
+   changed under that flag).
 
 4. **"Remove metadata" button in the PNG Info tab**
    Below the *Source* image: cleans the uploaded image and offers it as a **clean

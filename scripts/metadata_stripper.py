@@ -80,7 +80,9 @@ What it adds:
      as a pop-up; a click again on that image says it is still being cleaned; the message of
      the image being cleaned appears only in the browser tab that started its cleaning, and
      the console logs "Image Browser: done" when it ends). With --hide-ui-dir-config it
-     cleans only images in the web UI's output folders.
+     cleans only images in the web UI's output folders: the images root and the output
+     folders that flag locks (not the img2img grids folder, nor Forge Neo's hires and videos
+     folders: they can still be changed under that flag).
 
   4) A "Remove metadata" button in the PNG Info tab, below the source image: it saves
      an 8-bit PNG of the first frame of the uploaded image as the web UI decoded it (the
@@ -1127,6 +1129,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             if src_format == "PNG" and (_png16_colour(src_path) or _png_grey_depth(src_path) == 16):
                 raise ValueError(_APNG_DEEP_ERROR)  # the frames are rebuilt as 8-bit RGBA
             loop = im.info.get("loop")  # None: a GIF without a loop block plays once
+            if loop is None and src_format == "GIF":  # a loop block Pillow does not read (see _gif_walk)
+                loop = _gif_walk(src_path)[1]
             # APNG whose still (IDAT) image is not part of the animation: read at frame 0.
             hidden_default = bool(im.info.get("default_image"))
             # A 1/2/4-bit grey APNG's colour key, scaled as in a still image below (0/255 for
@@ -1482,12 +1486,19 @@ def _gif_extra_blocks(path: str):
     ("gif:comment"), a plain text block ("gif:text") or an application block other than the loop
     count ("gif:application", e.g. XMP), and anything that is not a block or comes after the end
     ("gif:extra data", "gif:after end")."""
-    keys = []
+    return _gif_walk(path)[0]
+
+
+def _gif_walk(path: str):
+    """(the keys of _gif_extra_blocks, the loop count of the first loop block or None). Pillow
+    reads the loop count only from a NETSCAPE2.0 block before the first frame: a later one, or
+    the ANIMEXTS1.0 variant, is read here."""
+    keys, count = [], None
     try:
         with open(path, "rb") as fh:
             data = fh.read()
     except OSError:
-        return keys
+        return keys, count
 
     def table(flags):  # bytes of the colour table a descriptor's flags announce
         return 3 << ((flags & 7) + 1) if flags & 0x80 else 0
@@ -1499,7 +1510,7 @@ def _gif_extra_blocks(path: str):
 
     try:
         if data[:3] != b"GIF":
-            return keys
+            return keys, count
         pos = 13 + table(data[10])
         while True:
             kind = data[pos]
@@ -1521,6 +1532,8 @@ def _gif_extra_blocks(path: str):
             elif label == 0xFF:
                 loop = data[pos + 2:pos + 14] in (b"\x0bNETSCAPE2.0", b"\x0bANIMEXTS1.0")
                 key = None if loop else "gif:application"
+                if loop and count is None and data[pos + 14] >= 3 and data[pos + 15] == 1:
+                    count = int.from_bytes(data[pos + 16:pos + 18], "little")  # 0: endless
             else:
                 key = None  # 0xF9: a frame's timing and transparency
             if key and key not in keys:
@@ -1528,7 +1541,7 @@ def _gif_extra_blocks(path: str):
             pos = blocks_end(pos + 2)
     except IndexError:  # cut short: there is nothing more to read
         pass
-    return keys
+    return keys, count
 
 
 def _bmp_after_end(path: str) -> bool:
@@ -2163,7 +2176,7 @@ class MetadataRemovalScript(scripts.Script):
             p._mr_result = processed  # not reset by process(): the first result made with this p
         failed = getattr(p, "_mr_failed", []) or []
         if failed and own:
-            _log("WARNING: %d image(s) could NOT be cleaned "
+            _log("WARNING: %d file(s) could NOT be cleaned "
                  "and may still contain metadata:" % len(failed))
             for f in failed:
                 _print(f"    - {f}")
@@ -2179,7 +2192,7 @@ class MetadataRemovalScript(scripts.Script):
                 # Loopback, Prompts from file, ...: the result shown is built later from p's
                 # comments, where identical lines are merged (so no count in that line).
                 if callable(getattr(p, "comment", None)):
-                    p.comment(_failed_notice("image(s)"))
+                    p.comment(_failed_notice("file(s)"))
             except Exception:
                 pass
             if ts in _MR_JOBS:  # X/Y/Z plot: its grid save adds those of the later cells, see _on_image_saved
@@ -2193,7 +2206,7 @@ class MetadataRemovalScript(scripts.Script):
 
 def _failed_notice(n=None) -> str:
     """n: how many files (None: one; a text: says that instead of a number)."""
-    what = n if isinstance(n, str) else ("%d image(s)" % n if n else "an image")
+    what = n if isinstance(n, str) else ("%d file(s)" % n if n else "a file")
     return (f"Metadata Removal: {what} could NOT be cleaned and may still contain "
             "metadata (see console for the list).")
 
@@ -3515,12 +3528,20 @@ def on_ui_tabs():
 _OUTDIR_KEYS = ("outdir_samples", "outdir_txt2img_samples", "outdir_hires_samples", "outdir_img2img_samples",
                 "outdir_extras_samples", "outdir_videos", "outdir_grids", "outdir_txt2img_grids",
                 "outdir_img2img_grids", "outdir_save", "outdir_init_images")
+# Those --hide-ui-dir-config locks on both hosts (their restricted_opts), for a host that does not
+# give its list: the img2img grids folder, and Forge Neo's hires and videos ones, can still be set.
+_LOCKED_OUTDIR_KEYS = ("outdir_samples", "outdir_txt2img_samples", "outdir_img2img_samples",
+                       "outdir_extras_samples", "outdir_grids", "outdir_txt2img_grids", "outdir_save",
+                       "outdir_init_images")
 
 
 def _in_output_folders(path):
     """True if the file path lies in the images root or in the folder of an output setting of the
-    web UI (also typed through a junction, a symlink or in another letter case: see _canon)."""
-    folders = [_images_root()] + [getattr(shared.opts, key, "") for key in _OUTDIR_KEYS]
+    web UI that --hide-ui-dir-config locks (also typed through a junction, a symlink or in another
+    letter case: see _canon). The other output settings can still be changed under that flag (from
+    the API, or a hand-made Settings request), so they could point anywhere."""
+    locked = getattr(shared, "restricted_opts", None) or _LOCKED_OUTDIR_KEYS
+    folders = [_images_root()] + [getattr(shared.opts, key, "") for key in _OUTDIR_KEYS if key in locked]
     try:
         canon = _canon(path)
     except (OSError, ValueError):
