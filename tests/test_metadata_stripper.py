@@ -2176,7 +2176,10 @@ class CoreCleaning(Base):
                                     + frame(44000, 44000) + b"\x3b",
             "empty-gce.gif": head + b"\x21\xf9\x00" + hidden + gce(2) + frame(44000, 44000) + b"\x3b",
             "netscape-no-data.gif": head + b"\x21\xff\x0bNETSCAPE2.0\x00" + hidden + gce(2)
-                                    + frame(44000, 44000) + b"\x3b"})
+                                    + frame(44000, 44000) + b"\x3b",
+            # ... and after the first frame a NETSCAPE2.0 block has no extra sub-block
+            "netscape-after-first-frame.gif": head + gce(1) + frame(1, 1) + b"\x21\xff\x0bNETSCAPE2.0\x00"
+                                              + gce(2) + frame(44000, 44000) + b"\x3b"})
         for name, data in bombs.items():
             with open(os.path.join(folder, name), "wb") as fh:
                 fh.write(data)
@@ -2249,8 +2252,9 @@ class CoreCleaning(Base):
             kind = rnd.randrange(8)
             if kind == 0:
                 return gce(rnd.choice((0, 1, 2))) + frame(1, 1)
-            if kind == 1:
+            if kind == 1:  # some followed by sub-blocks only the library's reading skips
                 return rnd.choice((b"\x21\xf9\x00", b"\x21\xff\x0bNETSCAPE2.0\x00",
+                                   b"\x21\xff\x0bNETSCAPE2.0\x00\x05;;;;;\x00",
                                    b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"))
             if kind == 2:
                 return bytes(rnd.choice(stray) for _ in range(rnd.randrange(1, 4)))
