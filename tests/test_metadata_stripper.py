@@ -1909,6 +1909,9 @@ class CoreCleaning(Base):
             frames[1].paste((10, 10, 200, 255), (0, 0, 6, 6))
             cases.append(("anim.jpg", "AVIF", frames, {"exif": exif_bytes(), "duration": 100}, "PNG"))
             cases.append(("soft-anim.gif", "AVIF", [soft, frames[1]], {"exif": exif_bytes(), "duration": 100}, "PNG"))
+            # ... also when only a later frame is half-transparent (e.g. a fade from an opaque one)
+            cases.append(("fade.gif", "AVIF", [opaque, soft.resize(opaque.size)],
+                          {"exif": exif_bytes(), "duration": 100}, "PNG"))
             cases.append(("clip.bmp", "AVIF", [noise(seed=1), noise(seed=2)], {"exif": exif_bytes()}, "PNG"))
         for name, fmt, imgs, kwargs, out_fmt in cases:
             src = self.path("in", name)
@@ -2152,8 +2155,13 @@ class CoreCleaning(Base):
         head = b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0x80, 0, 0) + b"\x00\x00\x00\xff\xff\xff"
         loop = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
         folder = os.path.dirname(self.path("bombs", "x"))
+        # The image library skips a byte it does not know between the blocks and reads on: one
+        # (or a run of them) before a frame must not hide it from the check.
         bombs = {"first.gif": head + gce(2) + frame(44000, 44000) + b"\x3b",
-                 "second.gif": head + loop + gce(1) + frame(1, 1) + gce(2) + frame(44000, 44000) + b"\x3b"}
+                 "second.gif": head + loop + gce(1) + frame(1, 1) + gce(2) + frame(44000, 44000) + b"\x3b",
+                 "junk-first.gif": head + gce(2) + b"\x00" + frame(44000, 44000) + b"\x3b",
+                 "junk-second.gif": head + loop + gce(1) + frame(1, 1) + gce(2) + b"\x00\x07\x00"
+                                    + frame(44000, 44000) + b"\x3b"}
         for name, data in bombs.items():
             with open(os.path.join(folder, name), "wb") as fh:
                 fh.write(data)
@@ -3969,6 +3977,7 @@ class BatchFromDirectory(Base):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             single = self.mr.clean_single(os.path.join(folder, "a.png"))[0]
         self.assertNotIn("temporary folder", single)
+        self.assertIn(html.escape(ext_dir), single)
 
     def test_file_with_the_name_of_the_dedicated_folder_is_named_as_a_file(self):
         # A plain FILE (no extension, not a link) named "Metadata Removal" in the images root was
@@ -4000,7 +4009,6 @@ class BatchFromDirectory(Base):
         self.assertEqual({n: raw(os.path.join(folder, n)) for n in ("a.png", "b.jpg")}, before)
         self.assertTrue(raw(ext_dir) == b"notes")
         self.assertEqual(sorted(os.listdir(self.root)), ["Metadata Removal"])
-        self.assertIn(html.escape(ext_dir), single)
 
     def test_copy_mode_checks_the_copies_without_their_original_without_decoding_them(self):
         # Every run decoded each such copy twice before its progress bar started (about 30 ms for

@@ -1120,12 +1120,24 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 im.mode in ("RGBA", "LA", "PA") and im.getchannel("A").getextrema()[0] < 255)
             animated = getattr(im, "n_frames", 1) > 1
             # A GIF keeps only fully see-through or fully opaque pixels: half-transparent ones
-            # (e.g. the soft edge of an AVIF sticker named .gif) would become opaque.
+            # (e.g. the soft edge of an AVIF sticker named .gif) would become opaque. Every frame
+            # of an animation is looked at: a fade can start from an opaque one.
             soft = False
-            if see_through and ext == ".gif":
-                alpha = (im if im.mode in ("RGBA", "LA", "PA") else im.convert("RGBA")
-                         if isinstance(im.info.get("transparency"), bytes) else None)  # a palette's tRNS
-                soft = alpha is not None and any(alpha.getchannel("A").histogram()[1:255])
+            if ext == ".gif":
+                count = getattr(im, "n_frames", 1) if animated else 1
+                budget = _MAX_ANIM_TOTAL_PIXELS
+                for i in range(count if count <= _MAX_FRAMES else 0):  # more are refused below
+                    im.seek(i)
+                    budget -= im.size[0] * im.size[1]
+                    if count > 1 and budget < 0:  # refused below too (_clean_frames)
+                        break
+                    alpha = (im if im.mode in ("RGBA", "LA", "PA") else im.convert("RGBA")
+                             if isinstance(im.info.get("transparency"), bytes) else None)  # a palette's tRNS
+                    if alpha is not None and any(alpha.getchannel("A").histogram()[1:255]):
+                        soft = True
+                        break
+                if count > 1:
+                    im.seek(0)
             kind = ".png" if ((see_through and ext in _JPEG_EXTS) or soft
                               or (animated and ext in _JPEG_EXTS + (".bmp",))) else ext
         # A JPEG keeps its own quantization tables and subsampling (no added loss from a
@@ -1563,6 +1575,9 @@ def _gif_walk(path: str):
     return keys, count
 
 
+_GIF_BLOCK_START = re.compile(rb"[\x21\x2c\x3b]")  # an extension, an image, the end
+
+
 def _check_gif_frames(path: str, budget: bool = False) -> None:
     """ValueError (as _check_bomb) for a GIF file with a frame over _pixel_cap, or one that grows
     the canvas over it, read from its frame descriptors before the image library opens the file:
@@ -1601,8 +1616,11 @@ def _check_gif_frames(path: str, budget: bool = False) -> None:
                 pos = blocks_end(pos + 10 + table(data[pos + 9]) + 1)
             elif data[pos] == 0x21:
                 pos = blocks_end(pos + 2)
-            else:
-                break
+            else:  # a byte the image library skips: it reads on at the next block
+                found = _GIF_BLOCK_START.search(data, pos + 1)
+                if found is None:
+                    break
+                pos = found.start()
     except IndexError:  # cut short: the frames read so far
         pass
     if budget and 1 < len(sizes) <= _MAX_FRAMES and sum(sizes) > _MAX_ANIM_TOTAL_PIXELS:
