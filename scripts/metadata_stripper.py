@@ -1127,7 +1127,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 count = getattr(im, "n_frames", 1) if animated else 1
                 budget = _MAX_ANIM_TOTAL_PIXELS
                 for i in range(count if count <= _MAX_FRAMES else 0):  # more are refused below
-                    im.seek(i)
+                    if count > 1:  # a still image is not moved (a PSD's frames start at 1)
+                        im.seek(i)
                     budget -= im.size[0] * im.size[1]
                     if count > 1 and budget < 0:  # refused below too (_clean_frames)
                         break
@@ -1614,8 +1615,18 @@ def _check_gif_frames(path: str, budget: bool = False) -> None:
                     _check_bomb((w, h))
                 sizes.append(w * h)
                 pos = blocks_end(pos + 10 + table(data[pos + 9]) + 1)
-            elif data[pos] == 0x21:
-                pos = blocks_end(pos + 2)
+            elif data[pos] == 0x21:  # an extension, read as the image library reads it
+                label, first = data[pos + 1], data[pos + 2]
+                if label == 0xFE:  # a comment: its sub-blocks, up to the empty one
+                    pos = blocks_end(pos + 2)
+                else:
+                    # Its first sub-block, even an empty one, then (before the first frame) one
+                    # more after a NETSCAPE2.0 block, then sub-blocks up to an empty one.
+                    nxt = pos + 3 + first
+                    if (label == 0xFF and not sizes and first
+                            and data[pos + 3:pos + 3 + first].startswith(b"NETSCAPE2.0")):
+                        nxt += 1 + data[nxt]
+                    pos = blocks_end(nxt)
             else:  # a byte the image library skips: it reads on at the next block
                 found = _GIF_BLOCK_START.search(data, pos + 1)
                 if found is None:

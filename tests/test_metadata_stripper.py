@@ -1903,8 +1903,12 @@ class CoreCleaning(Base):
                  ("soft-grey.gif", "TGA", [soft.convert("LA")], {"id_section": SECRET_B}, "PNG"),
                  ("soft-icon.gif", "ICO", [soft], {}, "PNG"),
                  ("cutout.gif", "TGA", [sticker], {"id_section": SECRET_B}, "GIF")]  # 0 or 255 only
+        try:
+            importlib.import_module("pillow_avif")  # AUTOMATIC1111 registers it at startup
+        except ImportError:
+            pass
         Image.init()
-        if "AVIF" in Image.SAVE:  # Pillow 12 (Forge Neo)
+        if "AVIF" in Image.SAVE:  # Pillow 12 (Forge Neo), pillow_avif (AUTOMATIC1111)
             frames = [sticker, sticker.copy()]
             frames[1].paste((10, 10, 200, 255), (0, 0, 6, 6))
             cases.append(("anim.jpg", "AVIF", frames, {"exif": exif_bytes(), "duration": 100}, "PNG"))
@@ -2162,6 +2166,17 @@ class CoreCleaning(Base):
                  "junk-first.gif": head + gce(2) + b"\x00" + frame(44000, 44000) + b"\x3b",
                  "junk-second.gif": head + loop + gce(1) + frame(1, 1) + gce(2) + b"\x00\x07\x00"
                                     + frame(44000, 44000) + b"\x3b"}
+        # Past an extension's first sub-block, even an empty one, the image library reads more
+        # sub-blocks up to an empty one (and one more for a NETSCAPE2.0 block before the first
+        # frame): a ";" in them is skipped, not the end of the file.
+        hidden = b"\x05;;;;;\x00"
+        bombs.update({
+            "empty-sub-first.gif": head + b"\x21\x01\x00" + hidden + gce(2) + frame(44000, 44000) + b"\x3b",
+            "empty-sub-second.gif": head + loop + gce(1) + frame(1, 1) + b"\x21\x01\x00" + hidden + gce(2)
+                                    + frame(44000, 44000) + b"\x3b",
+            "empty-gce.gif": head + b"\x21\xf9\x00" + hidden + gce(2) + frame(44000, 44000) + b"\x3b",
+            "netscape-no-data.gif": head + b"\x21\xff\x0bNETSCAPE2.0\x00" + hidden + gce(2)
+                                    + frame(44000, 44000) + b"\x3b"})
         for name, data in bombs.items():
             with open(os.path.join(folder, name), "wb") as fh:
                 fh.write(data)
@@ -2198,6 +2213,109 @@ class CoreCleaning(Base):
                 self.assertIn("comment", self.mr._removable_metadata(normal))
             self.assertEqual(sorted(os.listdir(os.path.dirname(self.path("out", "x")))), [])
             self.assertEqual({n: raw(os.path.join(folder, n)) for n in os.listdir(folder)}, before)
+
+    def test_gif_frame_check_reads_odd_blocks_as_the_image_library_does(self):
+        # The same check against the real image library of this host, on GIFs built from odd
+        # pieces (extensions with any label and an empty first sub-block, empty or data-less
+        # control and NETSCAPE blocks, stray bytes, sub-blocks holding ";", "," and "!"): a file
+        # the check lets through must not make the library fill a huge buffer, and a file it
+        # refuses must be one that does (stray bytes can make a huge frame too), one the library
+        # cannot read, or an animation over the total limit. Huge: over the extension's own limit
+        # (a frame of tens of megapixels is allowed, as the web UI's grids are).
+        fills, real_fill, real_new = [], Image.core.fill, Image.core.new
+        cap = self.mr._pixel_cap()
+
+        def guard(real):
+            def call(mode, size, *args):
+                if size[0] * size[1] > cap:
+                    fills.append((mode, tuple(size)))
+                    raise MemoryError("big buffer")
+                return real(mode, size, *args)
+            return call
+
+        def gce(disposal):
+            return b"\x21\xf9\x04" + bytes((disposal << 2,)) + b"\x0a\x00\x00\x00"
+
+        def frame(w, h):
+            return b"\x2c" + struct.pack("<HHHHB", 0, 0, w, h, 0) + b"\x02\x02\x4c\x01\x00"
+
+        head = b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0x80, 0, 0) + b"\x00\x00\x00\xff\xff\xff"
+        tricky = [b";;;;;", b",", b"!\x01", b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00", b"NETSCAPE2.0"]
+        labels = [0x00, 0x01, 0x21, 0x2C, 0x3B, 0xF9, 0xFE, 0xFF, 0x99]
+        stray = [b for b in range(256) if b not in (0x21, 0x2C, 0x3B)]
+        rnd = random.Random(1309)
+
+        def piece():
+            kind = rnd.randrange(8)
+            if kind == 0:
+                return gce(rnd.choice((0, 1, 2))) + frame(1, 1)
+            if kind == 1:
+                return rnd.choice((b"\x21\xf9\x00", b"\x21\xff\x0bNETSCAPE2.0\x00",
+                                   b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"))
+            if kind == 2:
+                return bytes(rnd.choice(stray) for _ in range(rnd.randrange(1, 4)))
+            if kind == 3:
+                return b"".join(bytes((len(t),)) + t for t in rnd.sample(tricky, rnd.randrange(1, 3))) + b"\x00"
+            first = b"\x00" if rnd.random() < 0.6 else b"\x03abc"
+            more = b"".join(bytes((len(t),)) + t for t in rnd.sample(tricky, rnd.randrange(0, 3)))
+            end = b"\x00" if rnd.random() < 0.8 else b""
+            return b"\x21" + bytes((rnd.choice(labels),)) + first + more + end
+
+        folder = os.path.dirname(self.path("odd", "x"))
+        files = []
+        for n in range(400):
+            parts = [piece() for _ in range(rnd.randrange(1, 6))]
+            if rnd.random() < 0.5:
+                parts.insert(rnd.randrange(len(parts) + 1), gce(2) + frame(44000, 44000))
+            path = os.path.join(folder, f"{n}.gif")
+            with open(path, "wb") as fh:
+                fh.write(head + b"".join(parts) + b"\x3b")
+            files.append(path)
+        refused = 0
+        with mock.patch.object(Image, "MAX_IMAGE_PIXELS", None), \
+                mock.patch.object(Image.core, "fill", guard(real_fill)), \
+                mock.patch.object(Image.core, "new", guard(real_new)), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for path in files:
+                why = None
+                try:
+                    self.mr._check_gif_frames(path, budget=True)
+                except ValueError as e:
+                    why = str(e)
+                del fills[:]
+                unreadable = False
+                try:
+                    with Image.open(path) as im:
+                        for i in range(8):
+                            im.seek(i)
+                            im.load()
+                except (EOFError, MemoryError):  # the end, or a huge buffer refused above
+                    pass
+                except Exception:
+                    unreadable = True
+                name = f"{os.path.basename(path)}: {raw(path)!r}"
+                if why is None:
+                    self.assertEqual(fills, [], name)
+                else:
+                    refused += 1
+                    self.assertTrue(fills or unreadable or why == self.mr._BUDGET_ERROR, f"{name}: {why}")
+        self.assertGreater(refused, 100)  # the huge frames are really there
+
+    def test_flat_psd_named_gif_still_cleans(self):
+        # A Photoshop file without layers saved as .gif is cleaned into a GIF. The image library
+        # numbers a PSD's frames from 1, so moving it to frame 0 fails: the frames of a still
+        # image are not visited.
+        w, h = 4, 3
+        src = self.path("in", "flat.gif")
+        with open(src, "wb") as fh:
+            fh.write(b"8BPS" + struct.pack(">H6xHIIHH", 1, 3, h, w, 8, 3) + struct.pack(">III", 0, 0, 0)
+                     + struct.pack(">H", 0) + bytes(range(w * h)) * 3)
+        with Image.open(src) as im:
+            self.assertEqual(im.format, "PSD")
+        dst = self.path("out", "flat.gif")
+        self.mr.strip_file(src, dst)
+        with Image.open(dst) as out:
+            self.assertEqual((out.format, out.size, getattr(out, "n_frames", 1)), ("GIF", (w, h), 1))
 
     def test_residual_check_detects_metadata(self):
         src = self.path("in", "a.png")
