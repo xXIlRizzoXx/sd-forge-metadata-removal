@@ -363,7 +363,8 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   PNG saved as `.jpg`): it is rewritten in its own format under the same name. A file in a
   format the extension does not write (e.g. an AVIF or ICO image saved as `.jpg`) is
   rewritten in the format of its name, or as a PNG under the same name when that format
-  would lose its transparency or its frames (a JPEG name, or a BMP name for an animation).
+  would lose its transparency or its frames (a JPEG name, a GIF name for half-transparent
+  pixels such as a soft edge, or a BMP name for an animation).
   A HEIC or JXL image is opened only where the web UI has their plugin (Forge Neo): on
   AUTOMATIC1111 one saved as `.jpg` is listed as an error and left as it is.
 - On **Linux/macOS**, the **file permissions** of a file that is rewritten; new files get
@@ -408,7 +409,9 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
   Windows, a name Windows cannot create (with a character such as `:` or `?`, or a device
   name such as `NUL`) falls back to the default, and trailing dots and spaces are dropped.
   On every system, so does a name longer than 255 characters (e.g. a prompt pasted into the
-  box by mistake) or the name of a file already in the images root (e.g. `notes.txt`).
+  box by mistake) or the name of a file already in the images root (e.g. `notes.txt`). A
+  file named `Metadata Removal` there stops the on-disk operations in the same way as a link
+  that leads nowhere, with a message that names that file.
 - **Recreate the source subfolder structure** (default **on**): in dedicated-folder mode,
   *Batch from Directory* recreates inside «Metadata Removal» the same folder structure as
   the source (e.g. `2026-05-28/keep/photo.png`). If off, all cleaned images go "flat" into

@@ -238,7 +238,8 @@ its depth):
     they are.
   - The real format of a file whose name says otherwise (e.g. a PNG named .jpg; one in a
     format not written here, e.g. an AVIF or ICO named .jpg, follows its name, or becomes a
-    PNG where that would lose its transparency or frames), and on Linux/macOS the
+    PNG where that would lose its transparency or frames, e.g. half-transparent pixels under
+    a GIF name), and on Linux/macOS the
     permissions of a file that is rewritten.
 
 Dependencies: only Pillow, already included in Forge. No extra install (videos
@@ -1094,6 +1095,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     # is rewritten as any other).
     if in_place and st.st_ino and _bare_jpeg_or_webp(src_path):
         return False
+    _check_gif_frames(src_path, budget=True)  # before the image library fills a huge GIF frame
     text_free = _png_without_huge_text(src_path)  # None for almost every file
     source = open(src_path, "rb") if text_free is None else io.BytesIO(text_free)
     with source, _open_unmapped(source, src_path) as im:
@@ -1115,7 +1117,14 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             see_through = "transparency" in im.info or (
                 im.mode in ("RGBA", "LA", "PA") and im.getchannel("A").getextrema()[0] < 255)
             animated = getattr(im, "n_frames", 1) > 1
-            kind = ".png" if ((see_through and ext in _JPEG_EXTS)
+            # A GIF keeps only fully see-through or fully opaque pixels: half-transparent ones
+            # (e.g. the soft edge of an AVIF sticker named .gif) would become opaque.
+            soft = False
+            if see_through and ext == ".gif":
+                alpha = (im if im.mode in ("RGBA", "LA", "PA") else im.convert("RGBA")
+                         if isinstance(im.info.get("transparency"), bytes) else None)  # a palette's tRNS
+                soft = alpha is not None and any(alpha.getchannel("A").histogram()[1:255])
+            kind = ".png" if ((see_through and ext in _JPEG_EXTS) or soft
                               or (animated and ext in _JPEG_EXTS + (".bmp",))) else ext
         # A JPEG keeps its own quantization tables and subsampling (no added loss from a
         # different quality) and its progressive layout.
@@ -1324,6 +1333,7 @@ def _has_stealth_infotext(im: Image.Image) -> bool:
 def _stealth_in_file(path: str) -> bool:
     """_has_stealth_infotext for an image file (its first frame)."""
     try:
+        _check_gif_frames(path)
         with Image.open(path) as im:
             found = _has_stealth_infotext(im)
         im.close()  # releases a memory map of the file (see strip_file)
@@ -1337,7 +1347,12 @@ def _residual_metadata(path: str):
     check): PNG text, known info keys, EXIF, typical TIFF tags and a stealth infotext. An image
     over _pixel_cap (refused by every cleaning) is not decoded: only what the image library reads
     when it opens the file is looked at (a PNG's text after its pixels, EXIF and a stealth
-    infotext need the image decoded)."""
+    infotext need the image decoded). A GIF with a frame over it is not even opened: only its
+    blocks are read (_gif_extra_blocks)."""
+    try:
+        _check_gif_frames(path)
+    except ValueError:
+        return _gif_extra_blocks(path)
     try:
         with Image.open(path) as im:
             big = (im.size[0] or 0) * (im.size[1] or 0) > _pixel_cap()
@@ -1446,8 +1461,10 @@ def _removable_metadata(path: str):
     tags are not looked at, nor text hidden inside the image data itself (see
     _bare_jpeg_or_webp), nor a prompt hidden in the pixels: cleaning cannot remove that. None
     when the file cannot be read (unknown, never "nothing to remove"), unless it is a PNG with
-    text chunks (e.g. one Pillow refuses to open: a huge compressed text, a damaged chunk)."""
+    text chunks (e.g. one Pillow refuses to open: a huge compressed text, a damaged chunk), and
+    for a GIF with a frame over _pixel_cap (not opened, see _check_gif_frames)."""
     try:
+        _check_gif_frames(path)
         with Image.open(path) as im:
             leftovers = [key for key in _LEAK_KEYS + ("icc_profile",) if key in im.info]
             if im.format == "PNG":
@@ -1544,6 +1561,52 @@ def _gif_walk(path: str):
     return keys, count
 
 
+def _check_gif_frames(path: str, budget: bool = False) -> None:
+    """ValueError (as _check_bomb) for a GIF file with a frame over _pixel_cap, or one that grows
+    the canvas over it, read from its frame descriptors before the image library opens the file:
+    it fills a buffer as big as a frame when it reads it (the first one while opening the file)
+    and checks it only against its own global limit, which other code raises or turns off (see
+    _pixel_cap). budget: also the total of _clean_frames (_BUDGET_ERROR), within _MAX_FRAMES
+    frames (more are refused there). Other files, and a GIF that cannot be read, pass."""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(3) != b"GIF":
+                return
+            data = b"GIF" + fh.read()
+    except OSError:
+        return
+
+    def table(flags):  # bytes of the colour table a descriptor's flags announce (see _gif_walk)
+        return 3 << ((flags & 7) + 1) if flags & 0x80 else 0
+
+    def blocks_end(pos):
+        while data[pos]:
+            pos += 1 + data[pos]
+        return pos + 1
+
+    sizes = []
+    try:
+        w, h = int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+        pos = 13 + table(data[10])
+        while data[pos] != 0x3B:
+            if data[pos] == 0x2C:
+                x0, y0, fw, fht = (int.from_bytes(data[pos + i:pos + i + 2], "little") for i in (1, 3, 5, 7))
+                _check_bomb((fw, fht))
+                if x0 + fw > w or y0 + fht > h:  # the canvas grows to hold the frame
+                    w, h = max(w, x0 + fw), max(h, y0 + fht)
+                    _check_bomb((w, h))
+                sizes.append(w * h)
+                pos = blocks_end(pos + 10 + table(data[pos + 9]) + 1)
+            elif data[pos] == 0x21:
+                pos = blocks_end(pos + 2)
+            else:
+                break
+    except IndexError:  # cut short: the frames read so far
+        pass
+    if budget and 1 < len(sizes) <= _MAX_FRAMES and sum(sizes) > _MAX_ANIM_TOTAL_PIXELS:
+        raise ValueError(_BUDGET_ERROR)
+
+
 def _bmp_after_end(path: str) -> bool:
     """True when a BMP file is longer than the size its header gives (e.g. a prompt added at the
     end)."""
@@ -1560,6 +1623,7 @@ def _bmp_after_end(path: str) -> bool:
 def _read_geninfo(path: str) -> str:
     """Read the parameters text (to refresh the Image Browser's info box)."""
     try:
+        _check_gif_frames(path)
         with Image.open(path) as im:
             return im.info.get("parameters", "") or ""
     except Exception:
@@ -1774,12 +1838,18 @@ def _ensure_output_dir():
 def _dedicated_folder_problem(out_dir):
     """The dedicated folder exists only as a link (e.g. a junction or symlink the user put in the
     images root to keep the copies on another disk) to a location that is not there now, such as
-    a disconnected drive: no folder can be created under that name. The HTML to say so, else ""."""
+    a disconnected drive, or a file has that name: no folder can be created under it. The HTML to
+    say so, else ""."""
     try:
         if not os.path.lexists(out_dir) or os.path.isdir(out_dir):
             return ""
+        is_file = os.path.isfile(out_dir)  # a file, or a link to one: not a missing location
     except (OSError, ValueError):
         return ""
+    if is_file:
+        return (f"The dedicated folder <code>{html.escape(out_dir)}</code> cannot be created: a file with that "
+                "name is in the images root. Rename or move that file, or change the folder name in "
+                "Settings → Metadata Removal.")
     return (f"The dedicated folder <code>{html.escape(out_dir)}</code> is not available: it is a link to a "
             "location that does not exist (e.g. a disconnected drive). Connect it, or change the folder name "
             "in Settings → Metadata Removal.")
@@ -2394,6 +2464,7 @@ def _unrewritable_metadata(path):
     """A file in a format not rewritten here (e.g. AVIF/JXL) that Pillow can open: True if it
     holds EXIF tags besides the orientation, XMP or a comment. False if it cannot be read."""
     try:
+        _check_gif_frames(path)  # e.g. a GIF under an AVIF name
         with Image.open(path) as im:
             return (any(tag != 0x0112 for tag in im.getexif())
                     or any(im.info.get(key) for key in ("xmp", "XML:com.adobe.xmp", "comment")))
@@ -2751,6 +2822,7 @@ def _upload_name(path: str):
     if _is_supported(name):
         return name
     try:
+        _check_gif_frames(path)
         with Image.open(path, formats=("PNG", "JPEG", "WEBP", "TIFF", "BMP", "GIF")) as im:
             fmt = im.format
     except Exception:
@@ -2768,6 +2840,7 @@ def _browser_shows(path: str) -> bool:
     """False for a TIFF, also one under another name: web browsers other than Safari cannot show
     it, so its preview would be a broken image."""
     try:
+        _check_gif_frames(path)
         with Image.open(path) as im:
             return im.format != "TIFF"
     except Exception:
@@ -3015,7 +3088,7 @@ def _clean_directory(input_dir, recursive, progress):
     input_abs = os.path.abspath(input_dir)
     offline = _dedicated_folder_problem(ext_dir) if mode == MODE_FOLDER else ""
     if offline:  # one message, not the same error for every image
-        _log(f"Batch from Directory: the dedicated folder {ext_dir} leads to a location that is not available")
+        _log(f"Batch from Directory: the dedicated folder {ext_dir} is not available")
         return _msg(_folder_line(input_dir) + offline + "<br>Nothing was cleaned.", "err")
 
     used = set()
@@ -3629,8 +3702,7 @@ def ib_delete_metadata(img_file_name):
             ext_dir = _extension_dir()
             offline = _dedicated_folder_problem(ext_dir)
             if offline:
-                _log(f"Image Browser: {name} not cleaned: the dedicated folder {ext_dir} leads to a location "
-                     "that is not available")
+                _log(f"Image Browser: {name} not cleaned: the dedicated folder {ext_dir} is not available")
                 return gr.update(), _msg(f"<code>{html.escape(name)}</code> was NOT cleaned. {offline}", "err")
             if ((_in_folder(_canon(os.path.dirname(path)), _canon(ext_dir), _dir_id(ext_dir))
                     or _inside_by_id(os.path.dirname(path), _dir_id(ext_dir)))

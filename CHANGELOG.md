@@ -193,6 +193,11 @@ versioning follows [SemVer](https://semver.org/).
   under another name (e.g. `.png`) is still decoded whole by the JPEG XL plugin of the image
   library as soon as it is opened, before it can be refused. Pillow itself still refuses
   images over about 179 megapixels unless the web UI or an extension has raised that value.
+- A crafted **GIF** of a few bytes that declares a frame over that limit (e.g. 44000x44000
+  pixels on a 1x1 screen) is refused before the image library reads the frame: with its
+  global limit raised or turned off by another extension, the image library first filled a
+  buffer as big as the frame (about 2 to 8 GB) when it opened the file or moved to that
+  frame, also just to check the file for metadata.
 - On **Linux/macOS**, cleaned images (also the originals rewritten by automatic cleaning or
   the overwrite mode) keep normal file permissions: they became readable only by their owner,
   so e.g. a web server or another user could no longer open them.
@@ -201,7 +206,9 @@ versioning follows [SemVer](https://semver.org/).
   losing its transparency, its frames or colours. One in a format the extension does not
   write (e.g. a transparent or animated AVIF, ICO or TGA image saved as `.jpg`) is
   rewritten as a PNG under the same name when the format of its name would lose its
-  transparency or its frames; an opaque one still follows its name, also when it is stored
+  transparency or its frames (also a GIF name, which keeps only fully see-through or fully
+  opaque pixels, for an image with half-transparent ones, such as a soft edge, that became
+  opaque); an opaque one still follows its name, also when it is stored
   with an alpha channel that is fully opaque (e.g. a 32-bit TGA or ICO image). A HEIC or JXL
   image is opened only where the web UI has their plugin (Forge Neo): on AUTOMATIC1111 one
   saved as `.jpg` is listed as an error and left as it is.
@@ -394,7 +401,8 @@ versioning follows [SemVer](https://semver.org/).
   "file already exists" error for every image and the Image Browser button said only "Error
   while cleaning (see console)"; both now stop with one message that names the folder and the
   cause. *Single Image*, *Batch Process* and the PNG Info button, which then save into a
-  temporary folder, now say why.
+  temporary folder, now say why. The same happens, with a message that names the file, when
+  a file named `Metadata Removal` is in the images root.
 - **AUTOMATIC1111** (Gradio 3): the **Metadata Removal** tab was missing (an error at startup)
   and the PNG Info **Remove metadata** button did nothing; both work now, also when
   AUTOMATIC1111 is launched with `--no-gradio-queue` (the tab then has no progress bar).

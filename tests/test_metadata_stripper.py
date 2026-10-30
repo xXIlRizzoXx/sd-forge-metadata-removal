@@ -1889,17 +1889,26 @@ class CoreCleaning(Base):
         opaque = noise().convert("RGBA")
         nearly = opaque.copy()
         nearly.putpixel((0, 0), (1, 2, 3, 254))  # one pixel only slightly see-through
+        # A GIF keeps only fully see-through or fully opaque pixels: a half-transparent edge
+        # (e.g. an AVIF sticker saved as .gif) became opaque in a GIF.
+        soft = sticker.copy()
+        soft.paste((200, 10, 10, 128), (2, 2, 4, 14))
         cases = [("sticker.jpg", "TGA", [sticker], {"id_section": SECRET_B}, "PNG"),
                  ("icon.jpeg", "ICO", [sticker], {}, "PNG"),
                  ("photo.jpg", "TGA", [noise()], {"id_section": SECRET_B}, "JPEG"),
                  ("opaque.jpg", "TGA", [opaque], {"id_section": SECRET_B}, "JPEG"),
                  ("opaque-icon.jpg", "ICO", [opaque], {}, "JPEG"),
-                 ("nearly.jpg", "TGA", [nearly], {"id_section": SECRET_B}, "PNG")]
+                 ("nearly.jpg", "TGA", [nearly], {"id_section": SECRET_B}, "PNG"),
+                 ("soft.gif", "TGA", [soft], {"id_section": SECRET_B}, "PNG"),
+                 ("soft-grey.gif", "TGA", [soft.convert("LA")], {"id_section": SECRET_B}, "PNG"),
+                 ("soft-icon.gif", "ICO", [soft], {}, "PNG"),
+                 ("cutout.gif", "TGA", [sticker], {"id_section": SECRET_B}, "GIF")]  # 0 or 255 only
         Image.init()
         if "AVIF" in Image.SAVE:  # Pillow 12 (Forge Neo)
             frames = [sticker, sticker.copy()]
             frames[1].paste((10, 10, 200, 255), (0, 0, 6, 6))
             cases.append(("anim.jpg", "AVIF", frames, {"exif": exif_bytes(), "duration": 100}, "PNG"))
+            cases.append(("soft-anim.gif", "AVIF", [soft, frames[1]], {"exif": exif_bytes(), "duration": 100}, "PNG"))
             cases.append(("clip.bmp", "AVIF", [noise(seed=1), noise(seed=2)], {"exif": exif_bytes()}, "PNG"))
         for name, fmt, imgs, kwargs, out_fmt in cases:
             src = self.path("in", name)
@@ -2119,6 +2128,68 @@ class CoreCleaning(Base):
         self.assertNoSecret(dst)
         with Image.open(dst) as out:
             self.assertEqual(out.n_frames, 3)
+
+    def test_gif_with_a_huge_frame_is_refused_before_the_image_library_fills_it(self):
+        # A GIF of a few tens of bytes can declare a 44000 x 44000 frame on a 1 x 1 screen. The
+        # image library fills a buffer as big as a frame (disposal 2) when it reads it, the first
+        # one already when it opens the file, a later one when it seeks to it, and checks it only
+        # against its own global limit, which other extensions raise (to 1 gigapixel) or turn off
+        # (the X/Y/Z plot script). Every fill is recorded and a big one refused: nothing is taken.
+        fills, real_fill = [], Image.core.fill
+
+        def fill(mode, size, *args):
+            if size[0] * size[1] > 20_000_000:
+                fills.append((mode, tuple(size)))
+                raise MemoryError("big fill")
+            return real_fill(mode, size, *args)
+
+        def gce(disposal):
+            return b"\x21\xf9\x04" + bytes((disposal << 2,)) + b"\x0a\x00\x00\x00"
+
+        def frame(w, h):
+            return b"\x2c" + struct.pack("<HHHHB", 0, 0, w, h, 0) + b"\x02\x02\x4c\x01\x00"
+
+        head = b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0x80, 0, 0) + b"\x00\x00\x00\xff\xff\xff"
+        loop = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+        folder = os.path.dirname(self.path("bombs", "x"))
+        bombs = {"first.gif": head + gce(2) + frame(44000, 44000) + b"\x3b",
+                 "second.gif": head + loop + gce(1) + frame(1, 1) + gce(2) + frame(44000, 44000) + b"\x3b"}
+        for name, data in bombs.items():
+            with open(os.path.join(folder, name), "wb") as fh:
+                fh.write(data)
+        # A normal animation cleared to the background after every frame still cleans.
+        red, blue = [0, 0, 0, 255, 0, 0], [0, 0, 0, 0, 0, 255]
+        normal = os.path.join(folder, "normal.gif")
+        with open(normal, "wb") as fh:
+            fh.write(gif_file((8, 8), [([1] * 64, red, 100), ([0] * 32 + [1] * 32, blue, 100)], SECRET_B))
+        before = {n: raw(os.path.join(folder, n)) for n in os.listdir(folder)}
+        out = self.mr._extension_dir()
+        for limit in (1_000_000_000, None):  # ADetailer's limit, and none after an X/Y/Z plot
+            with self.subTest(limit=limit), mock.patch.object(Image, "MAX_IMAGE_PIXELS", limit), \
+                    mock.patch.object(Image.core, "fill", fill), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                del fills[:]
+                for name in bombs:
+                    src = os.path.join(folder, name)
+                    with self.assertRaisesRegex(ValueError, "too large"):
+                        self.mr.strip_file(src, self.path("out", name))
+                    self.assertIsNone(self.mr._removable_metadata(src), name)
+                    self.mr._residual_metadata(src)
+                    self.assertFalse(self.mr._stealth_in_file(src), name)
+                    self.assertEqual(self.mr._read_geninfo(src), "", name)
+                    status = self.mr.ib_delete_metadata(src)[1]
+                    self.assertIn("Error while cleaning", status, name)
+                    self.assertIn("Image too large", self.mr.clean_single(src)[0], name)
+                    self.assertIn("Image too large", self.mr.clean_batch([src])[0], name)
+                report = self.mr.clean_directory(folder, False)
+                self.assertIn("cleaned: 1", report)
+                self.assertEqual(fills, [])
+                self.assertNoSecret(os.path.join(out, "normal.gif"))
+                with Image.open(os.path.join(out, "normal.gif")) as im:
+                    self.assertEqual(im.n_frames, 2)
+                self.assertIn("comment", self.mr._removable_metadata(normal))
+            self.assertEqual(sorted(os.listdir(os.path.dirname(self.path("out", "x")))), [])
+            self.assertEqual({n: raw(os.path.join(folder, n)) for n in os.listdir(folder)}, before)
 
     def test_residual_check_detects_metadata(self):
         src = self.path("in", "a.png")
@@ -3898,6 +3969,37 @@ class BatchFromDirectory(Base):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             single = self.mr.clean_single(os.path.join(folder, "a.png"))[0]
         self.assertNotIn("temporary folder", single)
+
+    def test_file_with_the_name_of_the_dedicated_folder_is_named_as_a_file(self):
+        # A plain FILE (no extension, not a link) named "Metadata Removal" in the images root was
+        # described as "a link to a location that does not exist (e.g. a disconnected drive).
+        # Connect it": Batch from Directory, the Image Browser and Single Image said so.
+        self.system_temp()
+        folder = self.make_folder()
+        ext_dir = os.path.join(self.root, "Metadata Removal")
+        with open(ext_dir, "wb") as fh:
+            fh.write(b"notes")
+        before = {n: raw(os.path.join(folder, n)) for n in ("a.png", "b.jpg")}
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            report = self.mr.clean_directory(folder, True)
+            status = self.mr.ib_delete_metadata(os.path.join(folder, "a.png"))[1]
+            single = self.mr.clean_single(os.path.join(folder, "a.png"))[0]
+            batch = self.mr.clean_batch([os.path.join(folder, "b.jpg")])[0]
+        for text in (report, status, single, batch):
+            self.assertIn("a file with that name is in the images root", text)
+            self.assertIn(html.escape(ext_dir), text)
+            self.assertNotIn("disconnected drive", text)
+            self.assertNotIn("a link to", text)
+        for text in (report, status):
+            self.assertEqual(text.count("cannot be created"), 1, text)
+            self.assertIn("#dc2626", text)
+        self.assertIn("Nothing was cleaned", report)
+        self.assertIn("a.png</code> was NOT cleaned", status)
+        for text in (single, batch):
+            self.assertIn("A temporary folder was used instead.", text)
+        self.assertEqual({n: raw(os.path.join(folder, n)) for n in ("a.png", "b.jpg")}, before)
+        self.assertTrue(raw(ext_dir) == b"notes")
+        self.assertEqual(sorted(os.listdir(self.root)), ["Metadata Removal"])
         self.assertIn(html.escape(ext_dir), single)
 
     def test_copy_mode_checks_the_copies_without_their_original_without_decoding_them(self):
