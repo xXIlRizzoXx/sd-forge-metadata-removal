@@ -54,7 +54,9 @@ What it adds:
          folder, also downloadable; with a preview, none for a TIFF, which web browsers
          cannot show);
        - Batch Process       → cleans several uploaded images (saved into the dedicated
-         folder, also downloadable; an upload it cannot clean is named in the summary);
+         folder, also downloadable; an upload it cannot clean is named in the summary
+         when the web UI lets it through: on AUTOMATIC1111, or with a file dialog set to
+         "All files"; Forge Neo's upload box refuses a dropped one with its own message);
          in both, the result of the last clean goes when another image is uploaded, and a
          click while a clean is still running does not start another one; if another image
          was uploaded meanwhile, the result of that clean does not appear and a message asks

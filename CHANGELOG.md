@@ -536,6 +536,11 @@ versioning follows [SemVer](https://semver.org/).
   colours or very varied pixels; a TIFF, rewritten with LZW compression, may grow many times
   over or get smaller, depending on how it was compressed; an 8-bit BMP about three times),
   and in overwrite mode its smaller palette form is lost.
+- Documentation: the README and the description at the top of the source file now say that
+  **Batch Process** names an upload it cannot clean (e.g. a HEIC photo from a phone) only when
+  the web UI lets it through, on AUTOMATIC1111 or with the file dialog set to "All files": on
+  Forge Neo the upload box refuses a dropped one at once with its own "Invalid file type"
+  message, so the summary does not name it.
 
 ### Changed
 

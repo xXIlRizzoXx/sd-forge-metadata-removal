@@ -9162,6 +9162,23 @@ class PublicTexts(Base):
                         self.assertIn("listed as an error", block, name)
         self.assertGreaterEqual(found, 3)
 
+    def test_docs_tie_the_batch_process_skipped_uploads_to_the_hosts_that_let_them_through(self):
+        # Forge Neo's upload box (Gradio 4) refuses a dropped file whose extension is not in its
+        # list (e.g. a phone's HEIC photo) with its own "Invalid file type" pop-up, so the file never
+        # reaches Batch Process: the README said such an upload is named in the summary.
+        found = 0
+        for name, text in (("README.md", repo_text("README.md")),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                           ("module docstring", self.mr.__doc__)):
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if "Batch Process" in block and ("named in the summary" in block
+                                                 or "names the uploads it cannot clean" in block):
+                    found += 1
+                    self.assertIn("AUTOMATIC1111", block, name)
+                    self.assertIn('"All files"', block, name)
+        self.assertGreaterEqual(found, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

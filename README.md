@@ -62,10 +62,13 @@ The extension works in **four places**:
      TIFF, which web browsers cannot show); the message, the preview and the download go when
      another image is uploaded;
    - **Batch Process** → clean several uploaded images and download them (an upload it cannot
-     clean, e.g. a HEIC photo from a phone, is named in the summary); the summary and the
-     download go when other images are uploaded. In both, a click while a clean is still
-     running does not start another one, and if another image was uploaded meanwhile, the
-     result of that clean does not appear and a message asks to click *Clean metadata* again.
+     clean, e.g. a HEIC photo from a phone, is named in the summary when the web UI lets it
+     through: on AUTOMATIC1111, or with the file dialog set to "All files"; on Forge Neo a
+     dropped one is refused at once by the upload box with its own "Invalid file type"
+     message); the summary and the download go when other images are uploaded. In both, a
+     click while a clean is still running does not start another one, and if another image
+     was uploaded meanwhile, the result of that clean does not appear and a message asks to
+     click *Clean metadata* again.
      Known limitation: after the progress bar ends, the web UI still needs a moment to prepare
      the download (a few seconds for a few hundred images), while the message says
      *Preparing the result… please wait.*; an upload made in that moment can still get the
@@ -451,7 +454,8 @@ Browser button) any files where metadata might have remained, including a prompt
 the pixels. *Batch from Directory* also lists the images it cannot clean (AVIF, JXL, HEIF),
 the videos (only automatic cleaning cleans one, and only a Wan video on Forge Neo) and any
 folder it could not read; *Batch
-Process* names the uploads it cannot clean. In
+Process* names the uploads it cannot clean that the web UI lets through (on AUTOMATIC1111,
+or with the file dialog set to "All files"). In
 overwrite mode, the summary and the Image Browser button also list the `.txt` files next to
 the images that still hold the prompt, and the images whose other names (hard links) still
 lead to the old file.
