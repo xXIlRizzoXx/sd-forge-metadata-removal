@@ -2253,6 +2253,13 @@ class CoreCleaning(Base):
         normal = os.path.join(folder, "normal.gif")
         with open(normal, "wb") as fh:
             fh.write(gif_file((8, 8), [([1] * 64, red, 100), ([0] * 32 + [1] * 32, blue, 100)], SECRET_B))
+        # An upload whose name lost its extension (the web UI cuts a long one to 200 bytes) has its
+        # format read from the file before any cleaning: that read must not fill the frame either.
+        nameless = []
+        for name in ("bomb", "00012-1234-a red fox in the snow, highly detailed.gi"):
+            nameless.append(self.path("bomb-uploads", name))
+            with open(nameless[-1], "wb") as fh:
+                fh.write(bombs["first.gif"])
         before = {n: raw(os.path.join(folder, n)) for n in os.listdir(folder)}
         out = self.mr._extension_dir()
         for limit in (1_000_000_000, None):  # ADetailer's limit, and none after an X/Y/Z plot
@@ -2272,6 +2279,10 @@ class CoreCleaning(Base):
                     self.assertIn("Error while cleaning", status, name)
                     self.assertIn("Image too large", self.mr.clean_single(src)[0], name)
                     self.assertIn("Image too large", self.mr.clean_batch([src])[0], name)
+                for src in nameless:
+                    self.assertIsNone(self.mr._upload_name(src), src)
+                    self.assertIn("Unsupported image format.", self.mr.clean_single(src)[0], src)
+                    self.assertIn("No images in a supported format.", self.mr.clean_batch([src])[0], src)
                 report = self.mr.clean_directory(folder, False)
                 self.assertIn("cleaned: 1", report)
                 self.assertEqual(fills, [])
@@ -2281,6 +2292,9 @@ class CoreCleaning(Base):
                 self.assertIn("comment", self.mr._removable_metadata(normal))
             self.assertEqual(sorted(os.listdir(os.path.dirname(self.path("out", "x")))), [])
             self.assertEqual({n: raw(os.path.join(folder, n)) for n in os.listdir(folder)}, before)
+            self.assertEqual(os.listdir(out), ["normal.gif"])  # nothing written for the uploads
+            for src in nameless:
+                self.assertEqual(raw(src), bombs["first.gif"])
 
     def test_gif_frame_check_reads_odd_blocks_as_the_image_library_does(self):
         # The same check against the real image library of this host, on GIFs built from odd
@@ -5356,6 +5370,23 @@ class BatchFromDirectory(Base):
                 self.assertIn("sub", report)
                 self.assertNotIn("#3b82f6", report)  # not the all-good colour
                 self.assertIn(SECRET_B, raw(os.path.join(folder, "sub", "c.png")))
+
+    def test_subfolder_that_cannot_be_read_is_reported_when_no_image_is_found(self):
+        # Every image behind the folder that cannot be read and none above it: "No supported
+        # images found" alone would hide that those images still carry the prompt.
+        sub = os.path.dirname(self.path("only-sub", "sub", "c.png"))
+        gradient().save(os.path.join(sub, "c.png"), pnginfo=png_info(parameters=SECRET))
+        folder = os.path.dirname(sub)
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_OVERWRITE, self.mr.MODE_COPY):
+            with self.subTest(mode=mode):
+                self.opts.mr_output_mode = mode
+                with self.blocked(sub):
+                    report = self.mr.clean_directory(folder, True)
+                self.assertIn("No supported images found", report)
+                self.assertIn("could not be scanned", report)
+                self.assertIn("sub", report.split("could not be scanned", 1)[1])
+                self.assertIn(SECRET_B, raw(os.path.join(sub, "c.png")))
+        self.assertEqual(os.listdir(sub), ["c.png"])  # no copy made next to it
 
     def test_a_link_that_cannot_be_listed_does_not_hide_its_real_folder(self):
         # A Windows user profile holds links that refuse to be listed while the folders they
