@@ -635,7 +635,9 @@ class CoreCleaning(Base):
                 self.mr.strip_file(src, dst)
                 self.assertNoSecret(dst)
                 with Image.open(src) as a, Image.open(dst) as b:
-                    self.assertEqual(b.quantization, a.quantization)
+                    tables = {k: [v[(i % 8) * 8 + i // 8] for i in range(64)] if o >= 5 else list(v)
+                              for k, v in a.quantization.items()}  # turned with the pixels
+                    self.assertEqual({k: list(v) for k, v in b.quantization.items()}, tables)
                     self.assertEqual(JpegImagePlugin.get_sampling(b), want)
                     if sampling != 2:  # 4:2:0 lost these colours in the source already
                         self.assertLess(mean_diff(b, ImageOps.exif_transpose(a)), 2)
@@ -925,6 +927,46 @@ class CoreCleaning(Base):
                         shown = Image.new("RGBA", fb.size)
                         shown.paste(fb, (0, 0), fb.getchannel("A"))
                         self.assertTrue(seen.tobytes() == shown.tobytes(), f"{tag} frame {i}: colours changed")
+
+    def test_gif_with_transparency_keeps_its_exact_shades(self):
+        # A GIF with see-through pixels reached the GIF encoder as RGBA, which it reduces with a
+        # lossy octree: a gradient of 200 shades came out as 13 bands, also in a still GIF. With
+        # at most 255 visible colours the palette is now built exactly.
+        w, h = 200, 20
+        palette = [0, 0, 0] + [v for i in range(1, 201) for v in (i, 255 - i, (i * 3) % 256)]
+        shades = [1 + x for y in range(h) for x in range(w)]
+        holed = [0 if y < 5 else 1 + (x + 7) % 200 for y in range(h) for x in range(w)]
+        holed_low = [0 if y >= 15 else 1 + (x + 3) % 200 for y in range(h) for x in range(w)]
+
+        def visible(path):
+            found = []
+            for _, size, data in pages(path, "RGBA"):
+                f = Image.frombytes("RGBA", size, data)
+                v = Image.new("RGBA", size)
+                v.paste(f, (0, 0), f.getchannel("A"))  # see-through pixels: (0, 0, 0, 0)
+                found.append(v.tobytes())
+            return found
+
+        cases = [("still.gif", [holed], None),
+                 ("opaque_first.gif", [shades, holed, holed_low], None),
+                 # The writer of AUTOMATIC1111 (Pillow 9.5), also for a see-through first frame.
+                 ("clear_first.gif", [holed, holed_low, shades], False)]
+        for name, frames, sees_alpha in cases:
+            src = self.path("gif", name)
+            with open(src, "wb") as fh:
+                fh.write(gif_file((w, h), [(f, palette, 100) for f in frames], SECRET_B))
+            before = visible(src)
+            self.assertEqual(len(before), len(frames), name)
+            self.assertIn(b"\0\0\0\0", before[-1 if name == "opaque_first.gif" else 0], name)
+            dst = self.path("out", name)
+            with contextlib.nullcontext() if sees_alpha is None else \
+                    mock.patch.object(self.mr, "_gif_writer_sees_alpha", return_value=sees_alpha):
+                self.mr.strip_file(src, dst)
+            self.assertNoSecret(dst)
+            after = visible(dst)
+            self.assertEqual(len(after), len(before), name)
+            for i, (a, b) in enumerate(zip(before, after)):
+                self.assertTrue(a == b, f"{name} frame {i}: shades or transparency changed")
 
     def test_transparent_gif_animation_with_blank_frames_is_written_whole(self):
         # A blinking sticker: every second frame has nothing visible. For the writer of Pillow
@@ -1341,6 +1383,29 @@ class CoreCleaning(Base):
         self.mr.strip_file(src, dst)
         with Image.open(dst) as out:
             self.assertTrue(out.convert("RGB").tobytes() == stored.transpose(turns[6]).tobytes())
+
+    def test_jpeg_turned_a_quarter_turns_its_quantization_tables_too(self):
+        # The tables weigh the horizontal and vertical detail of each 8x8 block differently: a
+        # photo turned a quarter (Orientation 5-8) keeps its quality only with its tables turned.
+        def flipped(table):
+            return [table[(i % 8) * 8 + i // 8] for i in range(64)]
+
+        for o in range(1, 9):
+            for kwargs in ({"subsampling": 0}, {"format": "MPO", "save_all": True,
+                                                "append_images": [gradient()]}):
+                exif = Image.Exif()
+                exif[0x0112] = o
+                src = self.path("in", f"q{o}-{kwargs.get('format', '')}.jpg")
+                gradient().save(src, quality=85, exif=exif.tobytes(), **kwargs)
+                with Image.open(src) as im:
+                    tables = {k: list(v) for k, v in im.quantization.items()}
+                self.assertNotEqual(tables[0], flipped(tables[0]))  # not symmetric
+                dst = self.path("out", os.path.basename(src))
+                self.mr.strip_file(src, dst)
+                with Image.open(dst) as out:
+                    got = {k: list(v) for k, v in out.quantization.items()}
+                want = {k: flipped(v) if o >= 5 else v for k, v in tables.items()}
+                self.assertEqual(got, want, (o, kwargs))
 
     def test_animation_with_an_exif_orientation_keeps_its_frames_as_stored(self):
         # An APNG or animated WEBP with an EXIF Orientation: the tag goes with the rest of the
@@ -3865,6 +3930,52 @@ class BatchFromDirectory(Base):
         self.assertNoSecret(os.path.join(out, "b.jpg"))
         self.assertNoSecret(os.path.join(out, "sub", "c.png"))
         self.assertEqual(raw(os.path.join(folder, "a.png")), before)
+
+    def test_report_naming_a_file_with_a_lone_surrogate_can_be_sent_to_the_page(self):
+        # A name with half an emoji (Windows) or bytes that are not UTF-8 (Linux) holds a lone
+        # surrogate: Gradio 4 (Forge Neo) encodes every message as UTF-8 (orjson) and sent an
+        # error instead of the whole summary, so nobody saw what was and was not cleaned.
+        folder = os.path.dirname(self.path("surrogate", "x"))
+        gradient().save(os.path.join(folder, "ok.png"), pnginfo=png_info(parameters=SECRET))
+        names = ["half-\ud83d.png"] if os.name == "nt" else [os.fsdecode(b"half-\xff.png")]
+        try:
+            with open(os.path.join(folder, names[0]), "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n broken")
+        except (OSError, UnicodeError):
+            self.skipTest("this file system refuses such a name")
+        with contextlib.redirect_stdout(io.StringIO()):
+            report = self.mr.clean_directory(folder, False)
+        report.encode("utf-8")  # raised UnicodeEncodeError
+        self.assertIn(names[0].encode("utf-8", "backslashreplace").decode("ascii"), report)
+        self.assertIn("cleaned: 1", report)
+        self.assertNoSecret(os.path.join(self.mr._extension_dir(), "ok.png"))
+        self.assertEqual(self.mr._msg("a\ud83db").encode("utf-8").count(b"a\\ud83db"), 1)
+        forge_stubs.WARNINGS.clear()
+        self.mr._toast("{} is still being cleaned", "half-\ud83d.png")
+        self.assertEqual(forge_stubs.WARNINGS, ["half-\\ud83d.png is still being cleaned"])
+
+    def test_folder_with_images_only_in_subfolders_points_to_include_subfolders(self):
+        # Both web UIs save into dated subfolders by default (txt2img-images\2026-11-30\...): the
+        # folder the field's example names, cleaned with «Include subfolders» off (its default),
+        # gave only "No supported images found" and the prompts stayed.
+        folder = os.path.join(self.root, "txt2img-images")
+        for day in ("2026-11-29", "2026-11-30"):
+            os.makedirs(os.path.join(folder, day))
+            gradient().save(os.path.join(folder, day, "00001-1.png"), pnginfo=png_info(parameters=SECRET))
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn("No supported images found", report)
+        self.assertIn("«Include subfolders»", report)
+        self.assertIn("cleaned: 2", self.mr.clean_directory(folder, True))
+        # A folder without subfolders, or whose only one is the dedicated folder: no such hint.
+        empty = os.path.dirname(self.path("empty", "x"))
+        self.assertNotIn("Include subfolders", self.mr.clean_directory(empty, False))
+        os.makedirs(os.path.join(self.root, "Metadata Removal"), exist_ok=True)
+        for name in os.listdir(self.root):
+            if name != "Metadata Removal":
+                shutil.rmtree(os.path.join(self.root, name))
+        report = self.mr.clean_directory(self.root, False)
+        self.assertIn("No supported images found", report)
+        self.assertNotIn("Include subfolders", report)
 
     def test_dedicated_folder_with_the_web_uis_default_output_folders(self):
         # Both web UIs leave «Output directory for images» (outdir_samples) empty by default: the
@@ -8168,12 +8279,15 @@ class Settings(Base):
             for ext in sorted(self.mr.SUPPORTED_EXTS):
                 self.assertIn(ext, c.kw["file_types"], c.label)
                 self.assertIn(ext.upper(), c.kw["file_types"], c.label)
-        src = self.path("upload", "IMG_1234.JPG")
-        gradient().save(src, format="JPEG", exif=exif_bytes())
-        _, _, download = self.mr.clean_single(src)
-        self.assertNoSecret(download.get("value"))
-        _, files = self.mr.clean_batch([src])
-        self.assertEqual(files.get("value"), [download.get("value")])
+                # Only the first letter upper-case (Photo.Jpg, Logo.Png): refused as well.
+                self.assertIn(ext[:2].upper() + ext[2:], c.kw["file_types"], c.label)
+        for name in ("IMG_1234.JPG", "Photo.Jpg"):
+            src = self.path("upload", name)
+            gradient().save(src, format="JPEG", exif=exif_bytes())
+            _, _, download = self.mr.clean_single(src)
+            self.assertNoSecret(download.get("value"))
+            _, files = self.mr.clean_batch([src])
+            self.assertEqual(files.get("value"), [download.get("value")])
 
 
 # --------------------------------------------------------------------------- public texts

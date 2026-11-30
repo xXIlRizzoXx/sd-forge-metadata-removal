@@ -78,7 +78,10 @@ The extension works in **four places**:
      `.jfif` or `.jpe` (as web browsers on Windows often save them) and animated PNG files named
      `.apng` (with a progress bar; *Include subfolders* option, which also enters subfolders
      reached through a junction or a symlink, each folder once; a link to a folder above the
-     scanned one is listed among the folders not scanned, never followed). Images in a format it
+     scanned one is listed among the folders not scanned, never followed; both web UIs save into
+     dated subfolders by default, e.g. `txt2img-images\2026-01-31`, so turn it on for such a
+     folder: with it off, a folder without images of its own says its subfolders were not
+     scanned). Images in a format it
      cannot clean (AVIF, JXL, HEIF), videos (only automatic cleaning cleans one, and only a
      Wan video on Forge Neo) and folders it cannot read are listed in the summary;
      every file the summary names (e.g. an image that could not be cleaned or that still holds
@@ -330,10 +333,12 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   elsewhere inside the compressed image data (e.g. in a JPEG coding table the image never
   uses) is not looked for: both stay in a file left as it is. A GIF
   animation without transparency whose frames each show at most 256 colours (e.g. made with
-  Pillow, as most Stable Diffusion tools make them) keeps its exact colours; the GIF encoder
+  Pillow, as most Stable Diffusion tools make them) keeps its exact colours, and so does a GIF
+  with transparency, still or animated, whose frames each show at most 255 colours (except,
+  on Forge Neo, an animation whose first frame has see-through pixels); the GIF encoder
   reduces the colours of any other GIF again (one whose small update frames each carry their
-  own palette, e.g. made with gifski, or one with transparency), so it may shift slightly in
-  colour. Any animated GIF may also grow, many times over (more than ten times): above all
+  own palette, e.g. made with gifski, or such an animation on Forge Neo), so it may shift in
+  colour, and a smooth gradient may turn into a few visible bands. Any animated GIF may also grow, many times over (more than ten times): above all
   one with transparency, and on AUTOMATIC1111 also one without transparency that stores only
   the pixels that change between frames (e.g. made with a recent Pillow).
 - The **orientation** of photos (e.g. from a phone, or the rotation of an AVIF image named

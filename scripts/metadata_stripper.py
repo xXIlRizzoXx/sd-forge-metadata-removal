@@ -64,7 +64,9 @@ What it adds:
        - Batch from Directory → cleans every image in a folder on disk, also JPEG files
          named .jfif or .jpe and animated PNG files named .apng (with subfolders: also those
          reached through a junction or a symlink, each folder once; a link to a folder above
-         the scanned one is listed, not followed). Images in a format it cannot clean
+         the scanned one is listed, not followed; without subfolders, a folder with no
+         images of its own says its subfolders were not scanned, e.g. txt2img-images with
+         its dated subfolders). Images in a format it cannot clean
          (AVIF, JXL, HEIF), videos (only auto-clean cleans one: a Wan video, on Forge Neo)
          and folders it cannot read are listed in the summary; every file the summary names (e.g. an image that failed or still
          holds metadata) is named with its subfolder (all of them in the console). The
@@ -211,10 +213,12 @@ its depth):
     text hidden elsewhere inside the image data, e.g. in a JPEG table the image never uses,
     stay); a
     GIF animation without transparency whose frames each show at most
-    256 colours keeps its exact colours (the GIF encoder reduces
-    the colours of any other GIF again, e.g. one with transparency or one whose update
-    frames carry their own palettes, as gifski makes them: it may shift slightly in
-    colour); any animated GIF may also grow, many times over (more than ten times),
+    256 colours keeps its exact colours, and so does a GIF with transparency, still or
+    animated, whose frames each show at most 255 colours (not, on Forge Neo, an animation
+    whose first frame has see-through pixels); the GIF encoder reduces the colours of any
+    other GIF again, e.g. one whose update frames carry their own palettes, as gifski
+    makes them, or that animation on Forge Neo: it may shift in colour, a smooth gradient
+    may turn into a few bands; any animated GIF may also grow, many times over (more than ten times),
     above all one with transparency and, on AUTOMATIC1111, also one without that stores
     only the pixels that change between frames.
   - The orientation of photos (also the rotation of an AVIF named .jpg): the EXIF
@@ -303,8 +307,10 @@ def _log(msg: str) -> None:
 SUPPORTED_EXTS = {".png", ".apng", ".jpg", ".jpeg", ".jpe", ".jfif", ".webp", ".bmp", ".tiff", ".tif", ".gif"}
 _IMG_TYPES = [".png", ".apng", ".jpg", ".jpeg", ".jpe", ".jfif", ".webp", ".bmp", ".tiff", ".tif", ".gif"]
 _JPEG_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif")
-# The upload boxes of Gradio 4 check a dropped file's extension letter case included (IMG_1234.JPG).
-_IMG_TYPES += [e.upper() for e in _IMG_TYPES]
+# The upload boxes of Gradio 4 check a dropped file's extension letter case included (IMG_1234.JPG,
+# Photo.Jpg): the all upper-case and the first-letter-upper forms, not every mix (its refusal
+# message lists every entry).
+_IMG_TYPES += [e.upper() for e in _IMG_TYPES] + [e[:2].upper() + e[2:] for e in _IMG_TYPES]
 # Image formats the web UI can save (Forge Neo: AVIF, JXL, HEIF, with the prompt in the EXIF of
 # AVIF/JXL) that are not rewritten here: Batch from Directory lists them in its summary.
 _UNCLEANABLE_EXTS = {".avif", ".jxl", ".heif", ".heic"}
@@ -526,6 +532,40 @@ def _gif_writer_sees_alpha() -> bool:
     return _gif_alpha_writer[0]
 
 
+def _gif_exact_palette(img: Image.Image):
+    """A palette copy of an RGBA image with every colour exact, and the index of its see-through
+    entry (None when no pixel is see-through); None when its pixels are not all fully see-through
+    or opaque, its visible pixels show more than 255 colours, or none is visible.
+
+    The GIF encoder reduces an RGBA image with a lossy octree (a gradient of 200 shades with a
+    see-through band became 13 bands); an RGB image it reduces exactly up to 256 colours.
+    """
+    from PIL import ImageChops
+    alpha = img.getchannel("A")
+    box = alpha.getbbox()
+    if box is None or any(alpha.histogram()[1:255]):
+        return None
+    rgb = img.convert("RGB")
+    # See-through pixels take the colour of a visible one: they add no colour of their own.
+    row = alpha.crop((box[0], box[1], box[2], box[1] + 1))
+    fill = rgb.getpixel((box[0] + row.getbbox()[0], box[1]))
+    flat = Image.new("RGB", img.size, fill)
+    flat.paste(rgb, (0, 0), alpha)
+    if flat.getcolors(255) is None:
+        return None
+    p = flat.convert("P", palette=getattr(Image, "Palette", Image).ADAPTIVE, colors=255)
+    if ImageChops.difference(p.convert("RGB"), flat).getbbox() is not None:
+        return None
+    if alpha.getextrema()[0] == 255:
+        return p, None
+    index = p.histogram().index(0)  # an entry no pixel uses
+    p.paste(index, (0, 0) + img.size, ImageChops.invert(alpha))
+    pal = (p.getpalette() + [0] * 768)[:768]
+    pal[3 * index:3 * index + 3] = fill
+    p.putpalette(pal)
+    return p, index
+
+
 def _gif_keyed_frames(frames):
     """Palette copies of the RGBA frames of a GIF with transparency, for a writer that compares
     colours only.
@@ -543,7 +583,14 @@ def _gif_keyed_frames(frames):
         seen = f.getchannel("A").point(lambda a: 255 if a else 0)
         g = Image.new("RGBA", f.size)
         g.paste(f, (0, 0), seen)  # every see-through pixel becomes (0, 0, 0, 0): one entry
-        p = g.convert("P", palette=adaptive)
+        exact = _gif_exact_palette(g)
+        if exact is not None:  # its colours kept exactly, with the see-through entry as above
+            p, index = exact
+            rgb = (p.getpalette() + [0] * 768)[:768]
+            p.putpalette([v for i in range(256) for v in rgb[3 * i:3 * i + 3] + [0 if i == index else 255]],
+                         "RGBA")
+        else:
+            p = g.convert("P", palette=adaptive)
         pal, hist = p.getpalette("RGBA"), p.histogram()
         live = [i for i in range(len(pal) // 4) if hist[i]]
         clear = [i for i in live if not pal[4 * i + 3]]
@@ -976,6 +1023,12 @@ def _save_static(img: Image.Image, tmp: str, out_format: str, save_kwargs: dict)
     if out_format == "BMP" and img.mode == "RGBA":
         _save_bmp_alpha(img, tmp)
         return
+    if out_format == "GIF" and img.mode == "RGBA":
+        exact = _gif_exact_palette(img)  # else the encoder's own lossy reduction
+        if exact is not None:
+            img, index = exact
+            if index is not None:
+                save_kwargs = dict(save_kwargs, transparency=index)
     img.save(tmp, format=out_format, **save_kwargs)
 
 
@@ -1180,7 +1233,13 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             if turn is not None:
                 clean = clean.transpose(turn)
                 t = getattr(Image, "Transpose", Image)
-                if sampling == 1 and turn in (t.TRANSPOSE, t.ROTATE_270, t.TRANSVERSE, t.ROTATE_90):
+                quarter = turn in (t.TRANSPOSE, t.ROTATE_270, t.TRANSVERSE, t.ROTATE_90)
+                if quarter and qtables:
+                    # Each table weighs the across and down detail of an 8x8 block (in natural
+                    # order): turned with the pixels, the same detail keeps the same weight.
+                    qtables = {k: [v[(i % 8) * 8 + i // 8] for i in range(64)]
+                               for k, v in qtables.items()}
+                if sampling == 1 and quarter:
                     # 4:2:2 turned a quarter: kept, it would also halve the colour detail the
                     # source keeps whole (along its height). 4:4:4 keeps every colour sample.
                     sampling = 0
@@ -2982,7 +3041,7 @@ def _toast(text, *names):
     HTML, Gradio 3 as plain text."""
     try:
         esc = html.escape if _GRADIO_MAJOR >= 4 else str
-        gr.Warning(text.format(*(esc(n) for n in names)))
+        gr.Warning(_sendable(text.format(*(esc(n) for n in names))))
     except Exception:
         pass
 
@@ -3111,6 +3170,10 @@ def _clean_directory(input_dir, recursive, progress):
                          or _inside_by_id(skip_dir, _dir_id(input_dir)))):
                 head += (f" The dedicated folder <code>{html.escape(skip_dir)}</code> inside it is skipped: "
                          "it holds the clean copies.")
+            if not recursive and _has_subfolder(input_dir, skip_c):
+                # The web UIs save into dated subfolders by default (txt2img-images\<date>).
+                head += (" Its subfolders were not scanned: turn on «Include subfolders» to clean "
+                         "the images inside them.")
         return _msg(_folder_line(input_dir) + head + _copies_block(dirty, suffix, input_dir, damaged)
                     + _skipped_block(skipped, input_dir)
                     + _unreadable_block(unreadable, input_dir), "warn")
@@ -3260,7 +3323,31 @@ def pnginfo_clean(pil_image, fname=""):
 # ---------------------------------------------------------------------------
 # Messages / reports (simple readable HTML)
 # ---------------------------------------------------------------------------
+def _has_subfolder(folder, skip_c=None):
+    """True if the folder holds a subfolder other than the dedicated one (canonical path skip_c);
+    stops at the first one found and never enters it."""
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir() and not (skip_c and _canon(entry.path) == skip_c):
+                        return True
+                except (OSError, ValueError):
+                    continue
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _sendable(text):
+    """text with any lone surrogate (half an emoji in a Windows name, bytes that are not UTF-8 in
+    a Linux one) written as \\udXXX: Gradio 4 encodes every message as UTF-8 and sends an error
+    instead of one that cannot be."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _msg(text, kind="info"):
+    text = _sendable(text)
     color = {"info": "#3b82f6", "warn": "#d97706", "err": "#dc2626"}.get(kind, "#3b82f6")
     return (
         f"<div style='padding:10px 12px;border-left:4px solid {color};"

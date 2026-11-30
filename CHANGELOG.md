@@ -66,7 +66,10 @@ versioning follows [SemVer](https://semver.org/).
   its exact frames stay exact (the file may grow). **JPEG** files keep their original
   quality settings (quantization tables and chroma subsampling), with coding tables made for
   the image and, if they were progressive, still progressive, instead of being re-encoded at
-  quality 95 (they grew and lost more detail). A chroma subsampling the encoder cannot write
+  quality 95 (they grew and lost more detail). A photo turned a quarter upright by its EXIF
+  orientation (e.g. taken upright with a phone) gets its quantization tables turned with its
+  pixels, so it loses no more detail than one stored upright (they were kept as stored, and
+  such a photo lost more detail). A chroma subsampling the encoder cannot write
   (4:4:0, 4:1:1) and a 4:2:2 photo turned upright by its EXIF orientation get every colour
   sample (4:4:4), so they may grow a little. The 1.0.0 note "without altering the pixels"
   held only for lossless formats such as PNG.
@@ -131,9 +134,13 @@ versioning follows [SemVer](https://semver.org/).
   cleaned copy played only once.
 - **Animated GIF** files without transparency whose frames each show at most 256 colours
   (e.g. made with Pillow, as most Stable Diffusion tools make them) keep their exact colours:
-  every frame shifted in colour. The GIF encoder still reduces the colours of any other GIF
-  again: one whose small update frames each carry their own palette (e.g. made with gifski),
-  or one with transparency, may shift slightly in colour. Any animated GIF may also still
+  every frame shifted in colour. So do **GIF** files with transparency, still or animated,
+  whose frames each show at most 255 colours: the encoder reduced them with a lossy method,
+  and a gradient of 200 shades came out as 13 visible bands (on Forge Neo an animation whose
+  first frame has see-through pixels still is). The GIF encoder still reduces the colours of
+  any other GIF again: one whose small update frames each carry their own palette (e.g. made
+  with gifski) may shift in colour, and a smooth gradient may turn into a few visible bands.
+  Any animated GIF may also still
   grow when it is cleaned, many times over (more than ten times): above all one with
   transparency, and on AUTOMATIC1111 also one without transparency that stores only the
   pixels that change between frames (e.g. made with a recent Pillow).
@@ -266,6 +273,14 @@ versioning follows [SemVer](https://semver.org/).
   directory symlink whose target is missing, a disconnected drive) are listed with a warning
   (the summary said "errors: 0"), and an input folder that cannot be read gives the same error
   with or without *Include subfolders*.
+- **Batch from Directory** with *Include subfolders* off says that the subfolders of a folder
+  without images of its own were not scanned and to turn the option on: on a folder such as
+  `txt2img-images`, whose images both web UIs save into dated subfolders by default, it said
+  only "No supported images found in this directory." and the prompts stayed.
+- **Batch from Directory** on Forge Neo shows its summary also when it names a file whose
+  name holds half an emoji (Windows) or bytes that are not UTF-8 (Linux): such characters are
+  shown as `\udXXX` codes. Gradio 4 could not send that summary and showed a generic error
+  instead, so nobody saw which files were cleaned and which were not.
 - **Batch from Directory**: a bare drive letter (e.g. `F:`) with *Include subfolders* is now
   refused like `F:\`. It named the web UI's current folder on that drive, so typed with the
   web UI's own drive it scanned (and in overwrite mode rewrote) the whole install folder and
@@ -411,8 +426,10 @@ versioning follows [SemVer](https://semver.org/).
   UI closed (or a disk that filled up) during the save left a broken `<name>.png` in the
   dedicated folder that looked like a clean copy, and an empty save was reported as done.
 - **Single Image** and **Batch Process** on Forge Neo (Gradio 4) accept dropped images with
-  an upper-case extension (e.g. a camera or phone photo `IMG_1234.JPG`, `Logo.PNG`): they
-  were refused as "Invalid file type" (choosing them with a click worked).
+  an upper-case extension (e.g. a camera or phone photo `IMG_1234.JPG`, `Logo.PNG`) or one
+  with only its first letter upper-case (e.g. `Photo.Jpg`): they were refused as "Invalid
+  file type" (choosing them with a click worked). Other mixes (e.g. `Photo.jPG`) can still
+  be chosen with a click only.
 - **Batch Process** names the uploads it cannot clean (e.g. a HEIC photo from a phone, which
   AUTOMATIC1111, or a file dialog set to "All files", lets through), counts them in the
   summary, lists them in the console and uses the warning colour: they were left out without
