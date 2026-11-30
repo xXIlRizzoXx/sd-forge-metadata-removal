@@ -8550,7 +8550,43 @@ class PublicTexts(Base):
             # than four; a TIFF is rewritten with LZW, so it may grow several times or get smaller.
             for part in ("up to about twice", "2.6 times"):
                 self.assertFalse(any(part in b for b in blocks), f"{name}: {part}")
-            self.assertTrue(any("LZW" in b and "smaller" in b for b in hits), name)
+            # The TIFF's growth comes from its LZW rewrite, palette or not: see
+            # test_every_tiff_is_rewritten_with_lzw_compression.
+
+    def test_every_tiff_is_rewritten_with_lzw_compression(self):
+        # Every TIFF is written again with LZW, whatever its mode: one saved with ZIP/Deflate,
+        # JPEG or CCITT Group 4 compression grew (a JPEG-compressed photo about ten times), for
+        # good in overwrite mode, while the docs spoke of a TIFF's growth only for palette images.
+        cases = (("deflate.tif", gradient(size=(64, 48)), "tiff_adobe_deflate"),
+                 ("jpeg.tif", gradient(size=(64, 48)), "jpeg"),
+                 ("page.tif", noise(size=(64, 48)).convert("1"), "group4"),
+                 ("raw.tif", noise(size=(64, 48)).convert("L"), "raw"))
+        def stored_as(path):  # read through a file object: never memory-mapped, so never kept open
+            with open(path, "rb") as fh, Image.open(fh) as im:
+                return im.info.get("compression")
+
+        for name, img, compression in cases:
+            src = self.path("in", name)
+            img.save(src, compression=compression, description=SECRET)
+            self.assertEqual(stored_as(src), compression, name)
+            want = pages(src)
+            for dst in (self.path("out", name), src):  # a copy, then in place
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                self.assertEqual(stored_as(dst), "tiff_lzw", f"{name} {dst}")
+                self.assertEqual(pages(dst), want, name)
+        texts = (("README.md", repo_text("README.md")),
+                 ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                 ("module docstring", self.mr.__doc__))
+        for name, text in texts:
+            blocks = [" ".join(b.split()) for b in text_blocks(text)]
+            hits = [b for b in blocks if re.search(r"[Ee]very TIFF[^.]*rewritten with LZW compression", b)]
+            self.assertTrue(hits, name)
+            for part in ("ZIP/Deflate", "JPEG", "CCITT Group 4", "predictor", "ten times", "smaller",
+                         "overwrite", "dedicated folder"):
+                self.assertTrue(any(part in b for b in hits), f"{name}: {part}")
+            # The sentence used to hang on the palette images only.
+            self.assertFalse(any("a TIFF, rewritten with LZW compression" in b for b in blocks), name)
 
     def test_size_limit_docs_name_the_image_library_limit(self):
         # The README said images are refused over about 268 megapixels "whatever other extensions
@@ -9102,8 +9138,9 @@ class PublicTexts(Base):
 
     def test_docs_say_the_web_ui_keeps_the_uploaded_originals(self):
         # Gradio stores every uploaded file, metadata included, in its own temporary upload folder
-        # and neither host ever empties it: a user who cleaned an upload and deleted the original
-        # still has its prompt on this PC. The docs spoke only of "temporary copies".
+        # and the hosts do not empty it (but for the .png files below): a user who cleaned an
+        # upload and deleted the original still has its prompt on this PC. The docs spoke only
+        # of "temporary copies".
         readme, doc = repo_text("README.md"), self.mr.__doc__
         for name, text, start in (("README", readme, "work on *uploaded* files"),
                                   ("module docstring", doc, "work on uploads"),
@@ -9125,10 +9162,26 @@ class PublicTexts(Base):
                                 and "selected with a click" in b and "still copied" in b
                                 for b in blocks), name)
             self.assertFalse(any("unless its" in b for b in blocks), name)
+            # The Image Browser sets Python's temporary folder to the web UI's "Directory for
+            # temporary images" when it is not empty ("tmp" in the web UI folder by default on
+            # Forge Neo), so the upload folder is tmp\gradio there, and not the one in the system
+            # TEMP folder; Forge Neo deletes the .png files in it at every start (its "Clean up the
+            # temporary directory above when starting webui", on by default) and keeps the others.
+            self.assertTrue(any(all(w in b for w in ("Image Browser", "Directory for temporary images",
+                                                     "Clean up the temporary directory above when starting webui",
+                                                     ".png", "JPEG"))
+                                and re.search(r"[`\"]tmp[`\"\\]", b) for b in blocks), name)
+            self.assertFalse(any("not even after a restart" in b
+                                 and "Clean up the temporary directory above when starting webui" not in b
+                                 for b in blocks), name)
+            self.assertFalse(any("by default the `gradio` folder inside the system TEMP folder" in b
+                                 or 'by default the "gradio" folder inside the system TEMP folder' in b
+                                 for b in blocks), name)
         # The overwrite mode, where the README says the Image Browser's index forgets the old
         # parameters, points to that folder too.
         block = next(" ".join(b.split()) for b in text_blocks(readme) if "own index (its *EXIF keyword" in b)
         self.assertIn("GRADIO_TEMP_DIR", block)
+        self.assertIn("tmp\\gradio", block)
         # The characters the web UI keeps are those of the upload's name: after the sentence on the
         # upload folder, "spaces in it" read as the folder.
         block = next(" ".join(b.split()) for b in text_blocks(doc) if "work on uploads" in b)

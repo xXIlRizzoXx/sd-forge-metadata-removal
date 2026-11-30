@@ -508,10 +508,18 @@ versioning follows [SemVer](https://semver.org/).
   last prompt until it is deleted by hand.
 - Documentation: the README and the description at the top of the source file now say that
   the web UI keeps each file uploaded to *Single Image* or *Batch Process* (on Forge Neo also
-  the image given to PNG Info), metadata included, in its own temporary upload folder
-  (`GRADIO_TEMP_DIR`, by default the `gradio` folder inside the system TEMP folder) and does
-  not remove it, not even after a restart: its content has to be deleted by hand if the
-  originals must not stay on the PC.
+  the image given to PNG Info), metadata included, in its own temporary upload folder:
+  `GRADIO_TEMP_DIR` if it is set, otherwise the `gradio` folder inside Python's temporary
+  folder, usually the system TEMP folder. With the **Image Browser** extension installed,
+  Python's temporary folder is the web UI setting *Directory for temporary images* when that
+  is not empty: on Forge Neo it is `tmp` in the web UI folder by default, so the upload folder
+  is `tmp\gradio` there. The web UI does not remove these files, not even after a restart,
+  with one exception: with *Clean up the temporary directory above when starting webui* on
+  (Forge Neo's default; on AUTOMATIC1111 *Cleanup non-default temporary directory when
+  starting webui*, off by default), it deletes at every start the files ending in `.png` (in
+  lower case) inside the *Directory for temporary images*, `tmp\gradio` included, and keeps
+  the JPEG, WEBP, GIF and other files. The content of that folder (if unsure which one, of
+  both) has to be deleted by hand if the originals must not stay on the PC.
 - Documentation: the README and the description at the top of the source file now say that
   the web UI also copies into that folder (`GRADIO_TEMP_DIR`), metadata included, every image
   shown in the **Image Browser**'s gallery and every image selected in it (with its *Use
@@ -550,9 +558,14 @@ versioning follows [SemVer](https://semver.org/).
   a **palette** image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
   TIFF, is rewritten in full colour (RGB, or RGBA with transparency): its pixels stay the
   same, but the file may grow (a PNG often about twice its size, much more for one with few
-  colours or very varied pixels; a TIFF, rewritten with LZW compression, may grow many times
-  over or get smaller, depending on how it was compressed; an 8-bit BMP about three times),
-  and in overwrite mode its smaller palette form is lost.
+  colours or very varied pixels; an 8-bit BMP about three times), and in overwrite mode its
+  smaller palette form is lost.
+- Documentation: the README and the description at the top of the source file now say that
+  **every TIFF**, palette or not, is rewritten with LZW compression: one saved with another
+  compression (ZIP/Deflate, JPEG, CCITT Group 4, LZW with a predictor) may grow, more than ten
+  times for a JPEG-compressed one, or get smaller if it was not compressed, and in overwrite
+  mode its smaller form is lost, so such files are better cleaned into the dedicated folder
+  or as a copy.
 - Documentation: the README and the description at the top of the source file now say that
   **Batch Process** names an upload it cannot clean (e.g. a HEIC photo from a phone) only when
   the web UI lets it through, on AUTOMATIC1111 or with the file dialog set to "All files": on

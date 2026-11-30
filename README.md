@@ -202,7 +202,8 @@ modes**:
   overwritten in the file, which is then compacted so that no older copy of that text stays
   in it either (if the database is busy, the console says so: older copies may stay until it
   is compacted). The copies of the images shown in the Image Browser's gallery that the web
-  UI keeps in its temporary folder (`GRADIO_TEMP_DIR`, see the note below) are not touched.
+  UI keeps in its temporary folder (`GRADIO_TEMP_DIR`, or e.g. `tmp\gradio` in the web UI
+  folder, see the note below) are not touched.
 
 The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 (default: `Metadata Removal`).
@@ -233,15 +234,24 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > copies): they save the clean version into the **dedicated folder** and also offer it as
 > a **downloadable copy** (they cannot overwrite files on your disk, because they don't
 > know their origin). The web UI keeps each uploaded file, metadata included, in its own
-> temporary upload folder (`GRADIO_TEMP_DIR`, by default the `gradio` folder inside the
-> system TEMP folder) and does not remove it, not even after a restart; on Forge Neo this
+> temporary upload folder: `GRADIO_TEMP_DIR` if it is set, otherwise the `gradio` folder
+> inside Python's temporary folder, usually the system TEMP folder. With the Image Browser
+> extension installed, Python's temporary folder is the web UI setting *Directory for
+> temporary images* when that is not empty: on Forge Neo it is `tmp` in the web UI folder by
+> default, so the upload folder is `tmp\gradio` there. The web UI does not remove these files,
+> not even after a restart, with one exception: with *Clean up the temporary directory above
+> when starting webui* on (Forge Neo's default; on AUTOMATIC1111 *Cleanup non-default
+> temporary directory when starting webui*, off by default), it deletes at every start the
+> files ending in `.png` (in lower case) inside the *Directory for temporary images*,
+> `tmp\gradio` included, and keeps the JPEG, WEBP, GIF and other files. On Forge Neo all this
 > also holds for the image given to PNG Info. It also copies there, metadata included, every
 > image shown in the Image Browser's gallery and every image selected in it (with its *Use
 > optimized images in the thumbnail interface* setting on, off by default, the gallery shows
 > thumbnails without metadata, but the image selected with a click, the one *Delete
 > metadata* cleans, is still copied), and *Delete metadata* does not touch those copies, not
-> even in overwrite mode. Delete the content of that folder if the originals must not stay
-> on this PC, also after cleaning images from the Image Browser. The
+> even in overwrite mode. Delete the content of that folder (if unsure which one, of both the
+> `gradio` folder in the system TEMP folder and `tmp\gradio` in the web UI folder) if the
+> originals must not stay on this PC, also after cleaning images from the Image Browser. The
 > web UI removes from the name of an uploaded file
 > every character that is not a letter, a digit, `.`, `_`, `-` or a space, so the clean copy of
 > `photo (2).png` is `photo 2.png` and that of `a, (b).png` is `a b.png` (a name with nothing
@@ -308,10 +318,13 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   are. A palette image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
   TIFF, is rewritten in full colour (RGB, or RGBA when it has transparency): its pixels stay
   the same, but the file may grow (a PNG often about twice its size, much more for one with
-  few colours or very varied pixels; a TIFF, rewritten with LZW compression, may grow many
-  times over or get smaller, depending on how it was compressed; an 8-bit BMP about three
-  times), and in overwrite mode its smaller palette form is lost, so
-  clean such files into the dedicated folder or as a copy to keep it. JPEG is re-encoded with its **original quality settings** (quantization tables and
+  few colours or very varied pixels; an 8-bit BMP about three times), and in overwrite mode
+  its smaller palette form is lost, so clean such files into the dedicated folder or as a
+  copy to keep it. Every TIFF, palette or not, is rewritten with LZW compression: one saved
+  with another compression (ZIP/Deflate, JPEG, CCITT Group 4, LZW with a predictor) may grow,
+  more than ten times for a JPEG-compressed one, or get smaller if it was not compressed; in
+  overwrite mode its smaller form is lost, so clean such files into the dedicated folder or
+  as a copy to keep it. JPEG is re-encoded with its **original quality settings** (quantization tables and
   chroma subsampling), with coding tables made for the image and,
   if it was progressive, still progressive, so it keeps about its size (a chroma subsampling
   the encoder cannot write, 4:4:0 or 4:1:1, and a 4:2:2 photo turned upright by its

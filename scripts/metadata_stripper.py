@@ -141,15 +141,25 @@ three modes (an unknown value counts as the default):
     compacted so that no older copy of that text stays in it; a busy database is logged).
 Single Image, Batch Process and the PNG Info button work on uploads: they always save
 into the dedicated folder, under the name the web UI gave the upload. The web UI keeps each
-uploaded file, metadata included, in its temporary upload folder (GRADIO_TEMP_DIR, by
-default the "gradio" folder inside the system TEMP folder) and does not remove it, not even
-after a restart (on Forge Neo also the image given to PNG Info). It also copies there,
+uploaded file, metadata included, in its temporary upload folder: GRADIO_TEMP_DIR if it is
+set, otherwise the "gradio" folder inside Python's temporary folder, usually the system TEMP
+folder. With the Image Browser extension installed, Python's temporary folder is the web UI
+setting "Directory for temporary images" when that is not empty: on Forge Neo it is "tmp" in
+the web UI folder by default, so the upload folder is the "gradio" folder inside it. The web
+UI does not remove these files, not even after a restart, with one exception: with "Clean up
+the temporary directory above when starting webui" on (Forge Neo's default; on AUTOMATIC1111
+"Cleanup non-default temporary directory when starting webui", off by default), it deletes
+at every start the files ending in ".png" (in lower case) inside the "Directory for
+temporary images", its "gradio" folder included, and keeps the JPEG, WEBP, GIF and other
+files (on Forge Neo all this also holds for the image given to PNG Info). It also copies there,
 metadata included, every image shown in the Image Browser's gallery and every image selected
 in it (with its "Use optimized images in the thumbnail interface" setting on, off by default,
 the gallery shows thumbnails without metadata, but the image selected with a click, the one
 "Delete metadata" cleans, is still copied), and "Delete metadata" does not touch those
-copies, not even in overwrite mode: delete the content of that folder if the originals must
-not stay on this PC, also after cleaning images from the Image Browser. The web UI keeps only
+copies, not even in overwrite mode: delete the content of that folder (if unsure which one,
+of both the "gradio" folder in the system TEMP folder and the one inside "tmp" in the web UI
+folder) if the originals must not stay on this PC, also after cleaning images from the Image
+Browser. The web UI keeps only
 letters, digits,
 ".", "_", "-" and spaces in the name of an upload (the copy of "photo (2).png" is
 "photo 2.png"; a name with nothing left before the extension, e.g. one made only of emoji,
@@ -194,10 +204,13 @@ its depth):
     animated PNG, whose frames are rebuilt with 8, are reported as an error and left as they
     are; a palette PNG, BMP or TIFF, such as a PNG made smaller with pngquant or an 8-bit BMP,
     is rewritten in full colour, RGB or RGBA, with the same pixels, so it may grow: a PNG often
-    about twice, much more for one with few colours or very varied pixels; a TIFF, rewritten
-    with LZW compression, may grow many times over or get smaller, depending on how it was
-    compressed; an 8-bit BMP about three times; and in overwrite mode its palette form
-    is lost); JPEG keeps its own quality settings
+    about twice, much more for one with few colours or very varied pixels; an 8-bit BMP about
+    three times; and in overwrite mode its palette form is lost; every TIFF, palette or not,
+    is rewritten with LZW compression, so one saved with another compression, ZIP/Deflate,
+    JPEG, CCITT Group 4 or LZW with a predictor, may grow, more than ten times for a
+    JPEG-compressed one, or get smaller if it was not compressed, and in overwrite mode its
+    smaller form is lost: clean such files into the dedicated folder or as a copy to keep
+    it); JPEG keeps its own quality settings
     (quantization tables, subsampling) and its progressive layout, with coding tables made
     for the image (about its size; a subsampling Pillow cannot write, 4:4:0 or 4:1:1, and a
     4:2:2 photo turned upright by its orientation get every colour sample, 4:4:4, and may
