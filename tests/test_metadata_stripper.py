@@ -4317,6 +4317,52 @@ class BatchFromDirectory(Base):
         self.assertTrue(raw(ext_dir) == b"notes")
         self.assertEqual(sorted(os.listdir(self.root)), ["Metadata Removal"])
 
+    def test_copy_and_overwrite_modes_clean_without_the_dedicated_folder(self):
+        # They do not use that folder: with a link that leads nowhere, or a file, in its place
+        # they clean as usual. The README said, with no limit to the dedicated-folder mode, that
+        # Batch from Directory and the Image Browser button then "clean nothing".
+        self.system_temp()
+        ext_dir = os.path.join(self.root, "Metadata Removal")
+        target = os.path.dirname(self.path("other-disk", "x"))
+        for kind in ("file", "link"):
+            if kind == "file":
+                with open(ext_dir, "wb") as fh:
+                    fh.write(b"notes")
+            else:
+                os.remove(ext_dir)
+                dir_link(self, target, ext_dir)
+                os.rmdir(target)  # the drive is disconnected
+            for mode in (self.mr.MODE_COPY, self.mr.MODE_OVERWRITE):
+                with self.subTest(kind=kind, mode=mode):
+                    self.opts.mr_output_mode = mode
+                    name = "copy" if mode == self.mr.MODE_COPY else "overwrite"
+                    a, b = (self.path(f"{kind}-{name}-{tool}", "a.png") for tool in ("batch", "button"))
+                    for path in (a, b):
+                        gradient().save(path, pnginfo=png_info(parameters=SECRET))
+                    before = raw(a)
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        status = self.mr.ib_delete_metadata(b)[1]
+                        report = self.mr.clean_directory(os.path.dirname(a), False)
+                        single = self.mr.clean_single(a)[0]
+                    self.assertIn("cleaned: 1", report)
+                    for text in (report, status):
+                        self.assertNotIn("cannot be created", text)
+                        self.assertNotIn("is not available", text)
+                        self.assertNotIn("NOT cleaned", text)
+                    for path in (a, b):
+                        if mode == self.mr.MODE_COPY:
+                            self.assertTrue(raw(path) == before)
+                            self.assertNoSecret(path.replace("a.png", "a_clean.png"))
+                        else:
+                            self.assertNoSecret(path)
+                    # The uploads are saved into the dedicated folder in every mode.
+                    self.assertIn("A temporary folder was used instead.", single)
+        block = next(" ".join(b.split()) for b in text_blocks(repo_text("README.md"))
+                     if "**Dedicated folder name** created in the images root" in b)
+        self.assertIn("clean nothing in dedicated-folder mode", block)
+        self.assertIn("the copy and overwrite modes do not use this folder", block)
+        self.assertNotIn("stops the on-disk operations", block)
+
     def test_copy_mode_checks_the_copies_without_their_original_without_decoding_them(self):
         # Every run decoded each such copy twice before its progress bar started (about 30 ms for
         # a 1024 x 1024 PNG: minutes of waiting for a folder of thousands, on every run).
@@ -9329,6 +9375,15 @@ class PublicTexts(Base):
                                 and "selected with a click" in b and "still copied" in b
                                 for b in blocks), name)
             self.assertFalse(any("unless its" in b for b in blocks), name)
+            # Its thumbnails are JPEG files saved from the opened image, and Pillow writes that
+            # image's comment into them: the thumbnail of a GIF of the web UI (or of a JPEG with a
+            # comment) holds the prompt, stays in the "optimized" folder after "Delete metadata"
+            # and is not a .png. The docs called the thumbnails "without metadata".
+            self.assertFalse(any("thumbnails without metadata" in b for b in blocks), name)
+            self.assertTrue(any("Use optimized images in the thumbnail interface" in b
+                                and re.search(r"[`\"]optimized[`\"]", b)
+                                and re.search(r"thumbnail of a GIF or a JPEG can keep the file's comment", b)
+                                for b in blocks), name)
             # The Image Browser sets Python's temporary folder to the web UI's "Directory for
             # temporary images" when it is not empty ("tmp" in the web UI folder by default on
             # Forge Neo), so the upload folder is tmp\gradio there, and not the one in the system

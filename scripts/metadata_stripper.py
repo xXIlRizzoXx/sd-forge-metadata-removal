@@ -154,13 +154,17 @@ at every start the files ending in ".png" (in lower case) inside the "Directory 
 temporary images", its "gradio" folder included, and keeps the JPEG, WEBP, GIF and other
 files (on Forge Neo all this also holds for the image given to PNG Info). It also copies there,
 metadata included, every image shown in the Image Browser's gallery and every image selected
-in it (with its "Use optimized images in the thumbnail interface" setting on, off by default,
-the gallery shows thumbnails without metadata, but the image selected with a click, the one
-"Delete metadata" cleans, is still copied), and "Delete metadata" does not touch those
-copies, not even in overwrite mode: delete the content of that folder (if unsure which one,
-of both the "gradio" folder in the system TEMP folder and the one inside "tmp" in the web UI
-folder) if the originals must not stay on this PC, also after cleaning images from the Image
-Browser. The web UI keeps only
+in it. With its "Use optimized images in the thumbnail interface" setting on (off by default)
+the gallery shows small JPEG thumbnails, which the Image Browser keeps in the "optimized"
+folder inside Python's temporary folder (inside "tmp" on Forge Neo by default), but the image
+selected with a click, the one "Delete metadata" cleans, is still copied. The thumbnail of a
+GIF or a JPEG can keep the file's comment, and the web UI writes the prompt of a GIF right
+there; being a .jpg, it is not deleted at a start either. "Delete metadata" touches neither
+those copies nor the thumbnails, not even in overwrite mode: delete the content of the upload
+folder and of "optimized" (if unsure which ones, of the "gradio" and "optimized" folders both
+in the system TEMP folder and in "tmp" in the web UI folder) if the originals and their
+prompts must not stay on this PC, also after cleaning images from the Image Browser. The web
+UI keeps only
 letters, digits,
 ".", "_", "-" and spaces in the name of an upload (the copy of "photo (2).png" is
 "photo 2.png"; a name with nothing left before the extension, e.g. one made only of emoji,

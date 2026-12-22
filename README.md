@@ -247,14 +247,18 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > files ending in `.png` (in lower case) inside the *Directory for temporary images*,
 > `tmp\gradio` included, and keeps the JPEG, WEBP, GIF and other files. On Forge Neo all this
 > also holds for the image given to PNG Info. It also copies there, metadata included, every
-> image shown in the Image Browser's gallery and every image selected in it (with its *Use
-> optimized images in the thumbnail interface* setting on, off by default, the gallery shows
-> thumbnails without metadata, but the image selected with a click, the one *Delete
-> metadata* cleans, is still copied), and *Delete metadata* does not touch those copies, not
-> even in overwrite mode. Delete the content of that folder (if unsure which one, of both the
-> `gradio` folder in the system TEMP folder and `tmp\gradio` in the web UI folder) if the
-> originals must not stay on this PC, also after cleaning images from the Image Browser. The
-> web UI removes from the name of an uploaded file
+> image shown in the Image Browser's gallery and every image selected in it. With its *Use
+> optimized images in the thumbnail interface* setting on (off by default) the gallery shows
+> small JPEG thumbnails, which the Image Browser keeps in the `optimized` folder inside
+> Python's temporary folder (`tmp\optimized` on Forge Neo by default), but the image selected
+> with a click, the one *Delete metadata* cleans, is still copied. The thumbnail of a GIF or
+> a JPEG can keep the file's comment, and the web UI writes the prompt of a GIF right there;
+> being a `.jpg`, it is not deleted at a start either. *Delete metadata* touches neither those
+> copies nor the thumbnails, not even in overwrite mode. Delete the content of the upload
+> folder and of `optimized` (if unsure which ones, of the `gradio` and `optimized` folders
+> both in the system TEMP folder and in `tmp` in the web UI folder) if the originals and
+> their prompts must not stay on this PC, also after cleaning images from the Image Browser.
+> The web UI removes from the name of an uploaded file
 > every character that is not a letter, a digit, `.`, `_`, `-` or a space, so the clean copy of
 > `photo (2).png` is `photo 2.png` and that of `a, (b).png` is `a b.png` (a name with nothing
 > left before the extension, e.g. one made only of emoji, gives `cleaned.png`,
@@ -424,16 +428,17 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
 - **Dedicated folder name** created in the images root (default `Metadata Removal`). A
   junction or a symlink you put in the images root under that name (e.g. to keep the copies
   on another disk) is followed, whatever the name. While it leads nowhere (e.g. that disk is
-  disconnected), *Batch from Directory* and the Image Browser button clean nothing and say so,
-  and *Single Image*, *Batch Process* and the PNG Info button save into a temporary folder and
-  say why. A value that is not text (e.g. a number
+  disconnected), *Batch from Directory* and the Image Browser button clean nothing in
+  dedicated-folder mode and say so (the copy and overwrite modes do not use this folder and
+  clean as usual), and *Single Image*, *Batch Process* and the PNG Info button save into a
+  temporary folder and say why. A value that is not text (e.g. a number
   in `config.json` edited by hand, or set through the API) counts as the default. On
   Windows, a name Windows cannot create (with a character such as `:` or `?`, or a device
   name such as `NUL`) falls back to the default, and trailing dots and spaces are dropped.
   On every system, so does a name longer than 255 characters (e.g. a prompt pasted into the
   box by mistake) or the name of a file already in the images root (e.g. `notes.txt`). A
-  file named `Metadata Removal` there stops the on-disk operations in the same way as a link
-  that leads nowhere, with a message that names that file.
+  file named `Metadata Removal` there has the same effect as a link that leads nowhere, with a
+  message that names that file.
 - **Recreate the source subfolder structure** (default **on**): in dedicated-folder mode,
   *Batch from Directory* recreates inside «Metadata Removal» the same folder structure as
   the source (e.g. `2026-05-28/keep/photo.png`). If off, all cleaned images go "flat" into

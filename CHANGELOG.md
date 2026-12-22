@@ -423,10 +423,10 @@ versioning follows [SemVer](https://semver.org/).
 - **Dedicated folder** that is a link (e.g. a junction to another disk) to a location that is
   not available, such as a disconnected drive: *Batch from Directory* listed the same
   "file already exists" error for every image and the Image Browser button said only "Error
-  while cleaning (see console)"; both now stop with one message that names the folder and the
-  cause. *Single Image*, *Batch Process* and the PNG Info button, which then save into a
-  temporary folder, now say why. The same happens, with a message that names the file, when
-  a file named `Metadata Removal` is in the images root.
+  while cleaning (see console)"; in dedicated-folder mode both now stop with one message that
+  names the folder and the cause. *Single Image*, *Batch Process* and the PNG Info button,
+  which then save into a temporary folder, now say why. The same happens, with a message that
+  names the file, when a file named `Metadata Removal` is in the images root.
 - **AUTOMATIC1111** (Gradio 3): the **Metadata Removal** tab was missing (an error at startup)
   and the PNG Info **Remove metadata** button did nothing; both work now, also when
   AUTOMATIC1111 is launched with `--no-gradio-queue` (the tab then has no progress bar).
@@ -531,12 +531,14 @@ versioning follows [SemVer](https://semver.org/).
   both) has to be deleted by hand if the originals must not stay on the PC.
 - Documentation: the README and the description at the top of the source file now say that
   the web UI also copies into that folder (`GRADIO_TEMP_DIR`), metadata included, every image
-  shown in the **Image Browser**'s gallery and every image selected in it (with its *Use
-  optimized images in the thumbnail interface* setting on, off by default, the gallery shows
-  thumbnails without metadata, but the image selected with a click, the one *Delete metadata*
-  cleans, is still copied), and that *Delete metadata* does not touch those copies, not even
-  in overwrite mode: the folder has to be emptied by hand also after cleaning images from the
-  Image Browser.
+  shown in the **Image Browser**'s gallery and every image selected in it. With its *Use
+  optimized images in the thumbnail interface* setting on (off by default) the gallery shows
+  small JPEG thumbnails, which the Image Browser keeps in the `optimized` folder inside
+  Python's temporary folder (`tmp\optimized` on Forge Neo by default), but the image selected
+  with a click, the one *Delete metadata* cleans, is still copied. The thumbnail of a GIF or a
+  JPEG can keep the file's comment, where the web UI writes the prompt of a GIF. *Delete
+  metadata* touches neither those copies nor the thumbnails, not even in overwrite mode: both
+  folders have to be emptied by hand also after cleaning images from the Image Browser.
 - Documentation: the README, the description at the top of the source file and the text at
   the top of the tab now say that the **colour profile** is removed too: the ICC profile of
   PNG, JPEG, WEBP and TIFF files and, for a PNG, its `gAMA`, `cHRM` and `sRGB` colour chunks. The pixel values do not change,
