@@ -149,6 +149,64 @@ def tiff_rgb(samples, bits=(16,), size=(4, 2), description=SECRET):
     return bytes(data)
 
 
+def tiff_grey(*pages, description=SECRET):
+    """A little-endian, uncompressed grey TIFF, one strip per page. pages: (bits per sample, value
+    of PhotometricInterpretation, 0 = zero is white or 1 = zero is black, rows of values); 32 bits
+    are floats, 12 bits are packed two to three bytes, 24 stands for an 8-bit RGB page (each value
+    written three times). Pillow writes no 12-bit and no "zero is white" page."""
+    data = bytearray(b"II*\x00" + struct.pack("<I", 8))
+    desc = description.encode() + b"\x00"
+    for page, (bits, photometric, rows) in enumerate(pages):
+        w, h, samples = len(rows[0]), len(rows), 3 if bits == 24 else 1
+        pixels = b""
+        for row in rows:
+            if bits == 12:
+                packed = "".join(f"{v:012b}" for v in row)
+                packed += "0" * (-len(packed) % 8)  # a row ends on a whole byte
+                pixels += int(packed, 2).to_bytes(len(packed) // 8, "big")
+            else:
+                pixels += struct.pack(f"<{w * samples}{ {8: 'B', 16: 'H', 24: 'B', 32: 'f'}[bits] }",
+                                      *[v for v in row for _ in range(samples)])
+        tags = [(256, 3, 1, w), (257, 3, 1, h), (258, 3, samples, 8 if bits == 24 else bits), (259, 3, 1, 1),
+                (262, 3, 1, photometric), (270, 2, len(desc), None), (273, 4, 1, None), (277, 3, 1, samples),
+                (278, 3, 1, h), (279, 4, 1, len(pixels)), (339, 3, 1, 3 if bits == 32 else 1)]
+        desc_at = len(data) + 2 + 12 * len(tags) + 4
+        bits_at = desc_at + len(desc) + len(desc) % 2
+        pixels_at = bits_at + 6
+        end = pixels_at + len(pixels) + len(pixels) % 2
+        places = {270: desc_at, 273: pixels_at}
+        if samples == 3:
+            places[258] = bits_at
+        data += struct.pack("<H", len(tags))
+        for tag, kind, count, value in tags:
+            if tag in places or kind == 4:
+                data += struct.pack("<HHII", tag, kind, count, places.get(tag, value))
+            else:
+                data += struct.pack("<HHIHH", tag, kind, count, value, 0)
+        data += struct.pack("<I", end if page < len(pages) - 1 else 0)  # the next page
+        data += desc + bytes(len(desc) % 2) + struct.pack("<3H", 8, 8, 8) + pixels + bytes(len(pixels) % 2)
+    return bytes(data)
+
+
+def tiff_shown(path):
+    """(bits per sample, how bright each pixel is shown, from 0 black to 1 white) of every page of
+    a grey TIFF, floats from 0 to 1. Pillow turns the values of an 8-bit "zero is white" page itself,
+    but not those of a 16-bit or float one: there the tag must be read with the values."""
+    im = Image.open(path)
+    try:
+        found = []
+        for i in range(getattr(im, "n_frames", 1)):
+            im.seek(i)
+            white, bits = im.tag_v2[262] == 0 and im.mode != "L", im.tag_v2[258][0]
+            top = 1 if im.mode == "F" else (1 << bits) - 1
+            values = [im.getpixel((x, y)) for y in range(im.size[1]) for x in range(im.size[0])]
+            values = [v[0] if isinstance(v, tuple) else v for v in values]
+            found.append((bits, [(top - v if white else v) / top for v in values]))
+        return found
+    finally:
+        im.close()
+
+
 def mean_diff(a, b):
     """Mean absolute difference per sample of two RGB images of the same size."""
     return sum(ImageStat.Stat(ImageChops.difference(a.convert("RGB"), b.convert("RGB"))).mean) / 3
@@ -1360,6 +1418,67 @@ class CoreCleaning(Base):
             self.assertNoSecret(src)
             self.assertEqual(pages(src), before, mode)
 
+    def test_tiff_whose_zero_is_white_does_not_become_a_negative(self):
+        # A 16-bit or float grey TIFF may store white as zero (PhotometricInterpretation 0). Pillow
+        # reads its values as they are and always writes "zero is black": the clean file was a
+        # negative, reported as cleaned. (Pillow turns the values of an 8-bit one itself.)
+        deep = [[0, 1, 300], [33287, 65000, 65535]]
+        grey, unit = [[0, 1, 90], [128, 200, 255]], [[0.0, 0.125, 0.25], [0.5, 0.75, 1.0]]
+        cases = {"16.tif": [(16, 0, deep)], "16-black.tif": [(16, 1, deep)], "8.tif": [(8, 0, grey)],
+                 "float.tif": [(32, 0, unit)], "float-black.tif": [(32, 1, unit)],
+                 "pages.tif": [(16, 0, deep), (16, 0, deep[::-1])],
+                 "mixed.tif": [(16, 1, deep), (16, 0, deep), (8, 0, grey), (8, 1, grey), (24, 2, grey)],
+                 "float-pages.tif": [(32, 0, unit), (8, 1, grey), (32, 0, unit[::-1]), (8, 0, grey)]}
+        for name, content in cases.items():
+            src = self.path("in", name)
+            with open(src, "wb") as fh:
+                fh.write(tiff_grey(*content))
+            self.assertIn(SECRET_B, raw(src))
+            before = tiff_shown(src)
+            # A copy, in place (overwrite mode), in place again.
+            for n, dst in enumerate((self.path("out", name), src, src)):
+                with self.subTest(name, n=n):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    self.assertEqual(tiff_shown(dst), before)
+        # One tag is written for every page of a file: float pages, whose values cannot be turned
+        # exactly, next to pages of the other kind that Pillow does not turn are left as they are.
+        for name, other in {"a.tif": (32, 1, unit), "b.tif": (24, 2, grey), "c.tif": (16, 1, deep)}.items():
+            src = self.path("left", name)
+            data = tiff_grey((32, 0, unit), other)
+            with open(src, "wb") as fh:
+                fh.write(data)
+            with self.subTest(left=name):
+                with self.assertRaisesRegex(ValueError, "zero is white"):
+                    self.mr.strip_file(src, src)
+                self.assertTrue(raw(src) == data, "the file was rewritten")
+                self.assertEqual(os.listdir(os.path.dirname(src)), [name])  # no temporary file left
+                os.remove(src)
+
+    def test_12bit_grey_tiff_keeps_its_brightness(self):
+        # Pillow reads a 12-bit grey TIFF as values from 0 to 4095 and writes 16 bits per sample:
+        # white came out as 4095 of 65535, an almost black image reported as cleaned.
+        rows = [[0, 1, 2048], [2049, 4094, 4095]]
+        every = [list(range(k, k + 64)) for k in range(0, 4096, 64)]
+        for name, content in {"one.tif": [(12, 1, rows)], "all.tif": [(12, 1, every)],
+                              "pages.tif": [(12, 1, rows), (16, 1, rows), (12, 1, rows[::-1])]}.items():
+            src = self.path("in", name)
+            with open(src, "wb") as fh:
+                fh.write(tiff_grey(*content))
+            for n, dst in enumerate((self.path("out", name), src, src)):  # a copy, in place, again
+                with self.subTest(name, n=n):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    for (bits, _white, page), (mode, size, data) in zip(content, pages(dst)):
+                        self.assertEqual((mode, size), ("I;16", (len(page[0]), len(page))))
+                        got = list(struct.unpack(f"<{size[0] * size[1]}H", data))
+                        want = [v for row in page for v in row]
+                        if bits == 12:
+                            self.assertEqual([v >> 4 for v in got], want)  # every shade is kept
+                            self.assertTrue(all(abs(g - w * 65535 / 4095) <= 1 for g, w in zip(got, want)))
+                        else:  # a real 16-bit page with low values only stays as it is
+                            self.assertEqual(got, want)
+
     def test_multipage_tiff_pages_are_turned_by_their_orientation(self):
         # AUTOMATIC1111 (Pillow 9.5) turns a TIFF page by its EXIF Orientation only when it decodes
         # it, which changes its size: every multi-page TIFF with Orientation 5-8 failed with "images
@@ -2048,6 +2167,31 @@ class CoreCleaning(Base):
                         self.assertEqual(out.format, out_fmt)
                     if out_fmt == "PNG":
                         self.assertTrue(pages(dst, "RGBA") == expected, f"{dst}: pixels, frames or transparency changed")
+
+    def test_animation_in_a_format_not_written_here_named_gif_keeps_looping(self):
+        # Pillow does not tell how often an AVIF or HEIF sequence repeats. Without a number a GIF
+        # plays once (a PNG or a WebP repeats for ever): the clean copy of an endless AVIF animation
+        # named .gif stopped after one round.
+        try:
+            importlib.import_module("pillow_avif")  # AUTOMATIC1111 registers it at startup
+        except ImportError:
+            pass
+        Image.init()
+        if "AVIF" not in Image.SAVE:
+            self.skipTest("this image library cannot write an AVIF")
+        shots = [noise(seed=n) for n in (1, 2, 3)]
+        for name, fmt in (("clip.gif", "GIF"), ("clip.png", "PNG"), ("clip.webp", "WEBP")):
+            src = self.path("in", name)
+            shots[0].save(src, format="AVIF", save_all=True, append_images=shots[1:], duration=100,
+                          exif=exif_bytes())
+            for dst in (self.path("out", name), src):  # a copy, then in place (overwrite mode)
+                with self.subTest(dst):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    with Image.open(dst) as out:
+                        self.assertEqual((out.format, out.n_frames, out.info.get("loop")), (fmt, 3, 0))
+                    if fmt == "GIF":
+                        self.assertIn(b"NETSCAPE2.0", raw(dst))
 
     def test_mislabeled_image_whose_transparency_is_only_in_its_info_becomes_a_png(self):
         # The same rule for an image whose mode has no alpha channel: an XPM icon with a "None"
@@ -3401,6 +3545,25 @@ class AutoClean(Base):
                 im.save(buf, format="PNG", pnginfo=meta)
                 self.assertNotIn(SECRET_B, buf.getvalue())
 
+    def test_images_returned_in_memory_carry_no_comment_of_the_input_image(self):
+        # img2img can hand back the input image itself (ADetailer's "Skip img2img" with nothing
+        # detected). The comment of a JPEG or GIF is held as bytes, and Pillow's JPEG writer copies
+        # it by itself: an API answer in JPEG still held it (the web UI writes a GIF's prompt there).
+        for enabled in (True, False):
+            for fmt in ("JPEG", "GIF"):
+                with self.subTest(fmt, enabled=enabled):
+                    buf = io.BytesIO()
+                    gradient().save(buf, format=fmt, comment=SECRET_B)
+                    image, extra = Image.open(io.BytesIO(buf.getvalue())), Image.open(io.BytesIO(buf.getvalue()))
+                    self.assertEqual(image.info["comment"], SECRET_B)
+                    p, script = self.make_p(enabled)
+                    script.postprocess(p, types.SimpleNamespace(images=[image], extra_images=[extra],
+                                                                infotexts=[SECRET], info=SECRET), enabled)
+                    for im in (image, extra):
+                        out = io.BytesIO()  # as encode_pil_to_base64 of both web UIs writes it
+                        im.convert("RGB").save(out, format="JPEG", exif=exif_bytes("x"), quality=85)
+                        self.assertEqual(SECRET_B in out.getvalue(), not enabled)
+
     def test_images_returned_in_memory_keep_infotext_when_disabled(self):
         p, script = self.make_p(False)
         images, processed = self.returned_images()
@@ -4615,6 +4778,55 @@ class BatchFromDirectory(Base):
         self.assertEqual(spy.call_count, 1)
         self.assertTrue(os.path.islink(link))
         self.assertNoSecret(target)
+
+    def test_overwrite_through_a_link_reports_the_txt_next_to_the_real_image(self):
+        # Only the .txt next to the link was looked for: the prompt stayed in the one next to the
+        # image just rewritten, under a report without a warning.
+        target = self.path("pics", "library", "b&b.png")
+        link = self.file_link(target, self.path("pics", "favorites", "s.png"))
+        real = os.path.realpath(target)
+        txt = os.path.splitext(real)[0] + ".txt"
+        with open(txt, "w", encoding="utf8") as fh:
+            fh.write(SECRET + "\nSteps: 20")
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+
+        def runs():
+            for clean in (lambda: self.mr.clean_directory(os.path.dirname(link), False),
+                          lambda: self.mr.ib_delete_metadata(link)[1]):
+                gradient().save(target, pnginfo=png_info(parameters=SECRET))
+                report = clean()
+                self.assertIn("Done.", report)
+                self.assertNoSecret(target)
+                self.assertIn(SECRET_B, raw(txt))  # never deleted
+                yield report
+
+        for report in runs():
+            self.assertIn("still contain the prompt", report)
+            self.assertIn(f"<code>{html.escape(txt)}</code>", report)  # with its folder: not the link's one
+        # One next to the link too: both are named, that one by its name alone.
+        own = os.path.splitext(link)[0] + ".txt"
+        with open(own, "w", encoding="utf8") as fh:
+            fh.write(SECRET + "\nSteps: 20")
+        for report in runs():
+            self.assertIn("(2):", report)
+            self.assertIn("<code>s.txt</code>", report)
+            self.assertIn(f"<code>{html.escape(txt)}</code>", report)
+        # The folder of both, link and image: each .txt is named once.
+        gradient().save(target, pnginfo=png_info(parameters=SECRET))
+        report = self.mr.clean_directory(os.path.join(self.tmp, "pics"), True)
+        self.assertIn("cleaned: 2", report)
+        self.assertIn("(2):", report)
+        self.assertEqual(report.count("b&amp;b.txt"), 1)
+        # ... also when the .txt next to the link is itself a link to the other one.
+        os.remove(own)
+        self.file_link(txt, own)
+        for report in runs():
+            self.assertIn("(1):", report)
+        # The other modes do not rewrite the image: nothing to say about its .txt.
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY):
+            self.opts.mr_output_mode = mode
+            self.assertNotIn("still contain the prompt", self.mr.clean_directory(os.path.dirname(link), False))
+            self.assertNotIn("still contain the prompt", self.mr.ib_delete_metadata(link)[1])
 
     def test_overwrite_through_a_link_never_changes_the_format_of_the_file_it_points_to(self):
         # A .png link to an AVIF (or HEIC, JXL, TGA) file: that file was rewritten as a PNG under
@@ -7307,6 +7519,45 @@ class UploadsAndButtons(Base):
         result, status = chain[1]["fn"](other)
         self.assertIn("Done.", status)
         self.assertEqual(chain[2]["fn"](other, result), (update, update))
+
+    def test_image_browser_send_to_buttons_get_the_clean_image(self):
+        # The Image Browser's "Send to" buttons read a hidden image component that holds the copy
+        # made when the image was selected: after an overwrite «Send to extras» still sent the old
+        # image, and Extras wrote its prompt into the new file.
+        gr = forge_stubs.gradio
+        button, _status, info, name = self.image_browser_tab()
+        chain = button.events[0].calls
+        self.assertEqual(len(chain), 3)  # without that component: as before
+        self.mr._on_after_component(gr.Image(elem_id="other_image_browser_hidden_image"))  # not this tab's
+        self.mr._on_after_component(gr.Textbox(label="File Name"))  # an unrelated component
+        self.assertEqual(len(chain), 3)
+        hidden = gr.Image(elem_id="t_image_browser_hidden_image")
+        self.mr._on_after_component(hidden)
+        self.assertEqual(len(chain), 4)
+        self.assertEqual(chain[2]["outputs"], [info])
+        self.assertEqual(chain[3]["inputs"], [name, chain[1]["outputs"][0]])
+        self.assertEqual(chain[3]["outputs"], [hidden])
+        update = {"__type__": "update"}
+        src, other = self.path("lib", "a.png"), self.path("lib", "other.png")
+
+        def clean(mode, path=src):
+            for image in (src, other):
+                gradient().save(image, pnginfo=png_info(parameters=SECRET))
+            self.opts.mr_output_mode = mode
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return chain[1]["fn"](path)[0]
+
+        result = clean(self.mr.MODE_OVERWRITE)
+        self.assertEqual(chain[3]["fn"](src, result), src)  # read again from the disk
+        self.assertNoSecret(src)
+        self.assertEqual(chain[3]["fn"](other, result), update)  # another image selected meanwhile
+        self.assertEqual(chain[3]["fn"](src, None), update)  # a click while another clean was running
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY):  # the selected original keeps its prompt
+            self.assertEqual(chain[3]["fn"](src, clean(mode)), update)
+        broken = self.path("lib", "broken.png")
+        with open(broken, "wb") as fh:
+            fh.write(b"not an image")
+        self.assertEqual(chain[3]["fn"](broken, clean(self.mr.MODE_OVERWRITE, broken)), update)
 
     def test_image_browser_click_while_another_image_is_being_cleaned(self):
         # Image A being cleaned (a large PNG: seconds), image B selected and the button clicked

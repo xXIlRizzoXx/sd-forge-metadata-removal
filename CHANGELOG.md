@@ -45,7 +45,9 @@ versioning follows [SemVer](https://semver.org/).
   with the gallery's *Save* or *Zip* button too, but the Zip and the list of files to
   download do not include that `.txt`.
 - Images handed back without a file (gallery previews when saving is off, API images)
-  no longer carry the prompt when the checkbox is on.
+  no longer carry the prompt when the checkbox is on, nor the comment of a JPEG or GIF input
+  image that img2img hands back as it is (e.g. ADetailer's *Skip img2img* with nothing
+  detected), which the API copied into a JPEG answer.
 - The warning for a file **automatic cleaning could not clean** now reaches the UI on
   Forge Neo too: it is shown below the image gallery, once, also with ADetailer enabled, with
   its *Apply only selected scripts* setting on or off (the pop-up never appeared there). It covers the files saved after the generation itself or apart
@@ -114,6 +116,12 @@ versioning follows [SemVer](https://semver.org/).
   listed as an error: it was rewritten with 8 bits per sample (only the high byte of each)
   and reported as cleaned, so in overwrite mode the 16-bit original was lost. 16-bit
   grayscale TIFF pages still keep their depth.
+- A 16-bit or floating-point **grayscale TIFF whose zero is white** (as some scanners and
+  scientific programs write it) keeps its look: it came out as a negative, reported as cleaned.
+  A multi-page TIFF that mixes such floating-point pages with pages of other kinds (not 1 to
+  8-bit grayscale ones) is left as it is and listed as an error.
+- A **12-bit grayscale TIFF** keeps its brightness: it came out almost black, reported as
+  cleaned. It is rewritten with 16 bits per sample, every shade kept apart.
 - A single-page **palette TIFF with an alpha channel** keeps its colours: it was rewritten
   without its palette, so its colours were lost (its pixels turned black on Forge Neo, and
   on AUTOMATIC1111 they took the grey of their palette index), and it was reported as
@@ -130,7 +138,8 @@ versioning follows [SemVer](https://semver.org/).
   they were reduced to 8 bits, although the PNG rewrite is lossless. Only the image size and
   depth, a transparent colour and the pixels are written again, so text placed after the
   header or the transparent colour of such a file (e.g. a prompt) does not stay either.
-- An animated **GIF that plays once** no longer becomes an endless loop.
+- An animated **GIF that plays once** no longer becomes an endless loop. (An AVIF or HEIF
+  animation named `.gif` still loops forever: Pillow does not tell how often it repeats.)
 - An animated **GIF that loops forever** keeps looping when its loop block comes after the
   first frame or is the `ANIMEXTS1.0` variant: Pillow does not read such a block, and the
   cleaned copy played only once.
@@ -333,7 +342,8 @@ versioning follows [SemVer](https://semver.org/).
   next to an image that still holds the prompt (written by the web UI's *save_txt* option) is
   now listed with a warning; the summary said the job was done while the prompt stayed in
   that file (and the Image Browser showed it again as the image's info). It is not deleted:
-  the extension did not create it.
+  the extension did not create it. Through a file symlink, the `.txt` next to the image it
+  points to is listed too.
 - **Overwrite mode** (*Batch from Directory*, the Image Browser button) keeps each image's
   modification date and, on Windows, its *Hidden* flag: every cleaned image got the time of
   the cleaning as its date (a gallery sorted by date put them all on top) and hidden images
@@ -399,6 +409,9 @@ versioning follows [SemVer](https://semver.org/).
   Info* setting): it kept showing the whole old prompt after "Done. Metadata removed … (original
   overwritten)." until the image was selected again. It now says "Nothing found in the image."
   until then (the Image Browser then shows "parameters" and "None" for the clean image).
+- The Image Browser's **Send to** buttons (*Send to extras*, *Send to img2img*, …) send the clean
+  image after **Delete metadata** in overwrite mode: until the image was selected again they
+  sent the copy made when it was selected, and *Extras* wrote its prompt into the new file.
 - The Image Browser **Delete metadata** button on an image in a format it does not clean (e.g.
   AVIF, SVG, a video) now says the image was NOT cleaned: it answered "Select a supported image
   first.", as if nothing were selected. So does a click on an image the Image Browser still

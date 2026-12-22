@@ -131,7 +131,8 @@ three modes (an unknown value counts as the default):
     profile, the dpi, the layers of a Photoshop TIFF, the second image of a JPEG, the video
     of a Motion Photo: see the list of what is removed, below) is lost for good. A
     <name>.txt next to an image that still holds the prompt (the web UI's "save_txt" file)
-    is reported, never deleted; the image keeps its modification date (and on Windows its
+    is reported, never deleted (through a file symlink, also the one next to the image it
+    points to); the Image Browser's "Send to" buttons then send the clean image; the image keeps its modification date (and on Windows its
     Hidden flag), a file symlink has the image it points to rewritten (a file in a format
     not written here, e.g. an AVIF, is reported as an error and left as it is), and an
     image with other names (hard
@@ -205,9 +206,11 @@ its depth):
   - The alpha (transparency) channel, when present, also as a PNG colour key or
     in a 32-bit BMP.
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
-    is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, and a 16-bit
-    animated PNG, whose frames are rebuilt with 8, are reported as an error and left as they
-    are; a palette PNG, BMP or TIFF, such as a PNG made smaller with pngquant or an 8-bit BMP,
+    is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, a 16-bit
+    animated PNG, whose frames are rebuilt with 8, and a multi-page TIFF that mixes float pages
+    whose zero is white with pages of other kinds, except 1 to 8-bit grey, are reported as an
+    error and left as they are; a 12-bit grey TIFF is rewritten with 16 bits per sample, every
+    shade kept; a palette PNG, BMP or TIFF, such as a PNG made smaller with pngquant or an 8-bit BMP,
     is rewritten in full colour, RGB or RGBA, with the same pixels, so it may grow: a PNG often
     about twice, much more for one with few colours or very varied pixels; an 8-bit BMP about
     three times; and in overwrite mode its palette form is lost; every TIFF, palette or not,
@@ -402,6 +405,8 @@ def _build_clean_static(src: Image.Image) -> Image.Image:
 
 _TIFF_DEEP_ERROR = ("16-bit colour TIFF (more than 8 bits per sample): it cannot be rewritten here "
                     "without losing its bit depth, so it is left as it is")
+_TIFF_WHITE_ERROR = ("multi-page TIFF with float pages whose zero is white next to other pages: they cannot "
+                     "be rewritten together here without turning some into a negative, so it is left as it is")
 _APNG_DEEP_ERROR = ("16-bit animated PNG: its frames cannot be rewritten here without losing their "
                     "bit depth, so it is left as it is")
 
@@ -416,6 +421,24 @@ def _tiff_depth_lost(im: Image.Image) -> bool:
         return max(bits) > 8 and im.mode not in ("I", "F") and not im.mode.startswith("I;16")
     except Exception:
         return False
+
+
+def _clean_page(im: Image.Image) -> Image.Image:
+    """_build_clean_static for a still image or a page read from a file: a deep grey TIFF page
+    also keeps its look. Pillow reads two kinds of them without a word on what their values mean
+    and writes them as "zero is black, 16 bits per sample"."""
+    clean = _build_clean_static(im)
+    tags = getattr(im, "tag_v2", None) or {}  # of the current page of a TIFF
+    white = tags.get(262) == 0  # PhotometricInterpretation: zero is white
+    if im.mode.startswith("I;16"):
+        if white:  # 65535 - value (Pillow turns the 1 to 8-bit ones itself)
+            clean = Image.frombytes(clean.mode, clean.size,
+                                    clean.tobytes().translate(bytes(range(255, -1, -1))))
+        elif tags.get(258) in (12, (12,)):  # BitsPerSample: values 0-4095, each shade stays apart
+            clean = clean.point(lambda i: i * (65535 / 4095) + 0.5)
+    elif im.mode == "F" and white:
+        clean.info["zero_is_white"] = True  # no exact turn for floats: strip_file writes the tag
+    return clean
 
 
 def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng: bool = False):
@@ -454,7 +477,7 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng:
             # Pillow 9.5 turns a page by its EXIF Orientation only when it decodes it, which
             # changes its size: decoded first, the page and its copy have the same size.
             im.load()
-            frames.append(_build_clean_static(im))
+            frames.append(_clean_page(im))
             durations.append(0)
             continue
         if grey_key is not None:
@@ -1120,7 +1143,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     do not under Pillow 9.5, whose APNG writer would lose that change; a GIF falls back to one
     clean frame);
     for PNG the rewrite is lossless. A multi-page TIFF keeps every page; a 16-bit colour TIFF
-    raises ValueError (Pillow reads it with 8 bits per sample). The file keeps
+    raises ValueError (Pillow reads it with 8 bits per sample), and so does one that mixes float
+    pages whose zero is white with pages it cannot be written with. The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
     not written here see `kind` below). A file rewritten in place keeps its dates. ext: the
     extension dst_path stands for, when it is a temporary name (default: its own).
@@ -1211,6 +1235,10 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             loop = im.info.get("loop")  # None: a GIF without a loop block plays once
             if loop is None and src_format == "GIF":  # a loop block Pillow does not read (see _gif_walk)
                 loop = _gif_walk(src_path)[1]
+            elif loop is None and src_format not in _FORMAT_EXT:
+                # An AVIF or HEIF sequence (e.g. named .gif): Pillow does not tell how often it
+                # repeats. For ever, as a PNG or WebP without a number does.
+                loop = 0
             # APNG whose still (IDAT) image is not part of the animation: read at frame 0.
             hidden_default = bool(im.info.get("default_image"))
             # A 1/2/4-bit grey APNG's colour key, scaled as in a still image below (0/255 for
@@ -1224,7 +1252,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
         else:
             if src_format == "TIFF" and _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)
-            clean = _build_clean_static(im)
+            clean = _clean_page(im)
             key = clean.info.get("transparency")
             depth = _png_grey_depth(src_path) if src_format == "PNG" and isinstance(key, int) else 0
             if depth in (1, 2, 4):
@@ -1270,6 +1298,13 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             save_kwargs = {"lossless": True, "method": 4, "exact": True}
     elif kind in (".tiff", ".tif"):
         out_format, save_kwargs = "TIFF", {"compression": "tiff_lzw"}  # lossless, avoids huge TIFFs
+        tiff_pages = frames if is_anim else [clean]
+        if any(f.info.get("zero_is_white") for f in tiff_pages):
+            # Written for every page of the file: Pillow turns the values of 1 and 8-bit pages to
+            # match, not those of the other kinds.
+            if not all(f.info.get("zero_is_white") or f.mode in ("1", "L") for f in tiff_pages):
+                raise ValueError(_TIFF_WHITE_ERROR)
+            save_kwargs["tiffinfo"] = {262: 0}
     elif kind == ".bmp":
         out_format, save_kwargs = "BMP", {}
     elif kind == ".gif":
@@ -1733,6 +1768,13 @@ def _params_txt(image_path: str):
             return txt if "Steps: " in fh.read(1 << 20) else None
     except OSError:
         return None
+
+
+def _params_txts(src: str, dst: str) -> list:
+    """The .txt files with generation parameters (see _params_txt) next to an image overwritten as
+    src, each once: also the one next to dst, the image a file symlink src points to."""
+    found = {_canon(txt): txt for txt in map(_params_txt, dict.fromkeys((dst, src))) if txt}
+    return list(found.values())
 
 
 def _has_other_names(path: str) -> bool:
@@ -2323,14 +2365,16 @@ class MetadataRemovalScript(scripts.Script):
 
         # Images handed back in memory also carry the infotext in .info: the gallery writes
         # it into the preview of an image that has no file (saving off), the API into every
-        # base64 image. Drop every text entry.
+        # base64 image. Drop every text entry, and the comment of a JPEG or GIF input image handed
+        # back as it is (bytes): Pillow's JPEG writer copies it by itself into the API's JPEG.
         try:
             returned = list(getattr(processed, "images", None) or [])
             returned += list(getattr(processed, "extra_images", None) or [])
             for img in returned:
                 info = getattr(img, "info", None)
                 if isinstance(info, dict):
-                    for key in [k for k, v in info.items() if isinstance(k, str) and isinstance(v, str)]:
+                    for key in [k for k, v in info.items()
+                                if k == "comment" or (isinstance(k, str) and isinstance(v, str))]:
                         del info[key]
         except Exception:
             traceback.print_exc()
@@ -3253,12 +3297,12 @@ def _clean_directory(input_dir, recursive, progress):
                         linked.setdefault(old or object(), []).append((shown, src))
                     if mode == MODE_OVERWRITE:
                         rewritten.append((src, dst))
-                txt = _params_txt(src) if mode == MODE_OVERWRITE else None
-                # Named once: x.png and its JPG copy x.jpg ("export_for_4chan") share x.txt.
-                if txt and os.path.normcase(txt) not in seen_txt:
-                    seen_txt.add(os.path.normcase(txt))
-                    sidecars.append(txt)
-                    _log(f"Batch from Directory: this .txt file still holds the prompt (left untouched): {txt}")
+                for txt in _params_txts(src, dst) if mode == MODE_OVERWRITE else []:
+                    # Named once: x.png and its JPG copy x.jpg ("export_for_4chan") share x.txt.
+                    if _canon(txt) not in seen_txt:
+                        seen_txt.add(_canon(txt))
+                        sidecars.append(txt)
+                        _log(f"Batch from Directory: this .txt file still holds the prompt (left untouched): {txt}")
             ok += 1
             if _residual_metadata(dst):
                 residual.append(dst)
@@ -3878,8 +3922,7 @@ def ib_delete_metadata(img_file_name):
         sidecar = []
         if mode == MODE_OVERWRITE:
             note = f"Metadata removed from <code>{html.escape(os.path.basename(path))}</code> (original overwritten)."
-            txt = _params_txt(path)
-            sidecar = [txt] if txt else []
+            sidecar = _params_txts(path, dst)
         elif mode == MODE_FOLDER:
             saved = "Identical clean copy already" if reused else "Cleaned copy saved"
             note = (f"{saved} in <code>{html.escape(ext_dir)}</code> "
@@ -3890,7 +3933,8 @@ def ib_delete_metadata(img_file_name):
         if mode == MODE_OVERWRITE and not residual:
             _image_browser_forget([path, dst])
         box = _read_geninfo(path) if mode == MODE_OVERWRITE else gr.update()
-        return box, _msg("<b>Done.</b> " + note + _residual_block(residual) + _sidecar_block(sidecar)
+        return box, _msg("<b>Done.</b> " + note + _residual_block(residual)
+                         + _sidecar_block(sidecar, os.path.dirname(path))
                          + _hardlink_block(linked), "warn" if residual or sidecar or linked else "info")
     except Exception:
         _log(f"ERROR cleaning from Image Browser: {img_file_name}")
@@ -3988,9 +4032,18 @@ def _ib_show_info_add(current, result):
     return box, f"<div><p><b>parameters</b></p><p>{html.escape(box).replace(chr(10), '<br>')}</p></div>"
 
 
+def _ib_show_file(current, result):
+    """Image Browser button, after the last step: the path of the overwritten image for the Image
+    Browser's hidden image, whose copy (made when the image was selected) its «Send to» buttons
+    use: they would send the old image, prompt included. Only when _ib_show_info shows the new
+    «Generation Info». The Image Browser then reads the info again, as when it is selected."""
+    return current if isinstance(_ib_show_info(current, result), str) else gr.update()
+
+
 # State to hook the Image Browser components as they are created.
 _IB = {"last_base": None, "pending": {}}
 _DEL_SUFFIX = "_image_browser_del_img_btn"
+_HIDDEN_SUFFIX = "_image_browser_hidden_image"
 
 
 def _on_after_component(component, **kwargs):
@@ -3999,7 +4052,8 @@ def _on_after_component(component, **kwargs):
     For each of its tabs the Image Browser creates, in this order: the Delete button
     (elem_id "<base>_image_browser_del_img_btn"), the "Additional Generation Info" HTML box,
     the "Generation Info" Textbox, then the "File Name" Textbox (which holds the path). We
-    capture these components (the HTML box only when it is there) and wire the click.
+    capture these components (the HTML box only when it is there) and wire the click. The hidden
+    image (elem_id "<base>_image_browser_hidden_image") comes later: it gets a step of its own.
     Everything in try/except: if something doesn't match, the Image Browser stays intact.
     """
     try:
@@ -4068,6 +4122,13 @@ def _on_after_component(component, **kwargs):
             _IB["last_base"] = base
             return
 
+        if eid.endswith(_HIDDEN_SUFFIX):
+            wired = _IB["pending"].get(eid[: -len(_HIDDEN_SUFFIX)], {}).pop("wired", None)
+            if wired:
+                last_step, inputs = wired
+                last_step.then(fn=_ib_show_file, inputs=inputs, outputs=[component], show_progress="hidden")
+            return
+
         base = _IB["last_base"]
         if not base:
             return
@@ -4089,7 +4150,7 @@ def _on_after_component(component, **kwargs):
             # "File Name" is the last of the three: now we wire the button.
             if entry["button"] is not None and entry["info"] is not None:
                 result = gr.State(None)  # [cleaned file, its new «Generation Info»] of the last click
-                entry["button"].click(
+                last_step = entry["button"].click(
                     # Immediate "in progress" feedback: the box becomes visible and Gradio
                     # draws the loading animation on it while it works. (A click while an
                     # image is still being cleaned starts nothing: said here.)
@@ -4106,6 +4167,7 @@ def _on_after_component(component, **kwargs):
                     inputs=[component, result],
                     outputs=[entry["info"]] + ([entry["info_add"]] if entry["info_add"] is not None else []),
                 )
+                entry["wired"] = (last_step, [component, result])  # for the hidden image, created later
                 # Another image selected: the message about the previous one goes.
                 component.change(fn=lambda: "", outputs=[entry["status"]], show_progress="hidden")
             _IB["last_base"] = None  # close the matching window for this tab

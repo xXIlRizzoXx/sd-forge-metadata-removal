@@ -198,7 +198,9 @@ modes**:
   because those names still lead to the old file with its metadata (*Batch from Directory*
   names it with its subfolder, and the console lists all of them). A `.txt` file
   with the same name that holds the prompt (written by the web UI's *save_txt* option) is
-  left as it is: the summary and the Image Browser button warn about it. The Image Browser's
+  left as it is: the summary and the Image Browser button warn about it (through a file
+  symlink, also about the one next to the image it points to). The Image Browser's *Send to*
+  buttons then send the clean image. The Image Browser's
   own index (its *EXIF keyword search* and the sorting by parameters) forgets the old
   parameters of the rewritten images, and the text of the rows removed from its database is
   overwritten in the file, which is then compacted so that no older copy of that text stays
@@ -321,7 +323,9 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   is **lossless**. A 16-bit colour TIFF (e.g. a photo exported from a raw converter) and a
   16-bit animated PNG (e.g. exported by a video tool) are the exceptions: they cannot be
   rewritten without losing their bit depth, so they are listed as an error and left as they
-  are. A palette image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
+  are. So is a multi-page TIFF that mixes floating-point pages whose zero is white with pages of
+  other kinds (not 1 to 8-bit grayscale ones), which cannot be written together. A 12-bit
+  grayscale TIFF is rewritten with 16 bits per sample (every shade is kept). A palette image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
   TIFF, is rewritten in full colour (RGB, or RGBA when it has transparency): its pixels stay
   the same, but the file may grow (a PNG often about twice its size, much more for one with
   few colours or very varied pixels; an 8-bit BMP about three times), and in overwrite mode
@@ -370,7 +374,8 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   (as Forge Neo writes it) is also cleaned as it is stored, so it may display sideways: the
   AVIF plugin there does not read that box (a rotation in the AVIF's EXIF is applied).
 - **Animated images** (GIF/WEBP/APNG) keep **all frames**, timings and the loop (a GIF
-  that plays once still plays once, a GIF with transparency keeps its see-through and its
+  that plays once still plays once, an AVIF or HEIF animation under another name such as `.gif`
+  loops forever, a GIF with transparency keeps its see-through and its
   opaque pixels apart also on AUTOMATIC1111, e.g. a black outline on a see-through
   background, blinking text or see-through frames after a fully opaque first frame, an
   APNG's still image for viewers without animation support stays out of the animation, and
