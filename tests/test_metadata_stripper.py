@@ -2456,6 +2456,46 @@ class CoreCleaning(Base):
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
         self.assertIn("parameters", self.mr._residual_metadata(src))
 
+    def test_residual_check_detects_every_kind_of_metadata(self):
+        # The check after a cleaning is the last safety net: each file holds one kind only.
+        from PIL import TiffImagePlugin
+
+        def after_pixels(kind, data):  # a chunk Pillow reads only once the pixels are decoded
+            src = self.path("in", "still.png")
+            gradient().save(src)
+            return raw(src)[:-12] + png_chunk(kind, data) + raw(src)[-12:]  # before IEND
+
+        def tiff(tag):
+            ifd = TiffImagePlugin.ImageFileDirectory_v2()
+            if tag in (700, 33723, 37510):  # XMP, IPTC, UserComment: bytes, not text
+                ifd.tagtype[tag] = 1 if tag == 700 else 7
+            ifd[tag] = SECRET_B if tag in ifd.tagtype else SECRET
+            return {"tiffinfo": ifd}
+
+        samples = [
+            ("exif.jpg", "exif", {"exif": exif_bytes()}),
+            ("exif.webp", "exif", {"exif": exif_bytes()}),
+            ("comment.jpg", "comment", {"comment": SECRET_B}),
+            ("comment.gif", "comment", {"comment": SECRET_B}),
+            ("xmp.webp", "xmp", {"xmp": f"<x:xmpmeta>{SECRET}</x:xmpmeta>".encode()}),
+            ("text.png", "note", after_pixels(b"tEXt", b"note\0" + SECRET_B)),  # not in _LEAK_KEYS
+            ("exif.png", "exif", after_pixels(b"eXIf", exif_bytes()[6:])),  # seen by getexif() only
+        ] + [(f"{tag}.tif", f"tiff:{tag}", tiff(tag)) for tag in (270, 305, 315, 33432, 700, 33723, 37510)]
+        for name, key, content in samples:
+            with self.subTest(name=name):
+                src = self.path("in", name)
+                if isinstance(content, bytes):
+                    with open(src, "wb") as fh:
+                        fh.write(content)
+                else:
+                    gradient().save(src, **content)
+                self.assertIn(key, self.mr._residual_metadata(src))
+        for ext in ("png", "jpg", "webp", "gif", "tif"):
+            with self.subTest(clean=ext):
+                src = self.path("in", "clean." + ext)
+                gradient().save(src)
+                self.assertEqual(self.mr._residual_metadata(src), [])
+
 
 # --------------------------------------------------------------------------- auto-clean
 class AutoClean(Base):
@@ -3043,6 +3083,33 @@ class AutoClean(Base):
         self.assertEqual(p._mr_failed, [path])
         self.done(p, script)
         self.assertEqual(len(forge_stubs.WARNINGS), 1)
+
+    def test_file_not_rewritten_here_that_still_holds_xmp_or_a_comment_is_reported(self):
+        # The same with only an XMP or only a comment left in the file. The orientation tag alone
+        # is not a prompt. The files are read by their content, whatever their name.
+        orientation = Image.Exif()
+        orientation[0x0112] = 6
+        xmp = PngImagePlugin.PngInfo()  # not a JPEG: Pillow 9.5 does not read its XMP
+        xmp.add_itxt("XML:com.adobe.xmp", f"<x:xmpmeta>{SECRET}</x:xmpmeta>")
+        for name, reported, saved in (
+                ("00020-1.heif", True, {"format": "PNG", "pnginfo": xmp}),
+                ("00021-1.avif", True, {"format": "GIF", "comment": SECRET_B}),
+                ("00022-1.jxl", False, {"format": "JPEG", "exif": orientation.tobytes()})):
+            with self.subTest(name=name):
+                forge_stubs.WARNINGS.clear()
+                p, script = self.make_p(True)
+                path = self.out("txt2img-images", name)
+                params = forge_stubs.ImageSaveParams(gradient(), p, path, {"parameters": SECRET})
+                for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
+                    fn(params)
+                gradient().save(path, **saved)
+                with contextlib.redirect_stdout(io.StringIO()) as console:
+                    for fn in forge_stubs.REGISTERED.get("on_image_saved", []):
+                        fn(params)
+                self.assertEqual("was saved without metadata" in console.getvalue(), not reported)
+                self.assertEqual(p._mr_failed, [path] if reported else [])
+                self.done(p, script)
+                self.assertEqual(len(forge_stubs.WARNINGS), int(reported))
 
     def test_real_jxl_save_copy_of_a_gallery_file_holds_no_prompt(self):
         self.plugin_or_skip(".jxl", "pillow_jxl")  # Forge Neo
@@ -4896,8 +4963,10 @@ class BatchFromDirectory(Base):
         # copying every image found into the images root).
         scan = mock.patch.object(self.mr, "_collect_folder_files", side_effect=AssertionError("drive scanned"))
         with scan:
-            report = self.mr.clean_directory(root, True)
-        self.assertIn("Refusing", report)
+            for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY, self.mr.MODE_OVERWRITE):
+                self.opts.mr_output_mode = mode
+                with self.subTest(mode=mode):
+                    self.assertIn("Refusing", self.mr.clean_directory(root, True))
 
     @unittest.skipUnless(os.name == "nt", "drive letters exist on Windows only")
     def test_bare_drive_letter_with_subfolders_is_refused(self):
@@ -4919,7 +4988,7 @@ class BatchFromDirectory(Base):
 
         drive = os.path.splitdrive(os.getcwd())[0]
         with mock.patch.object(self.mr, "_collect_folder_files", collect):
-            for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER):
+            for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER, self.mr.MODE_COPY):
                 self.opts.mr_output_mode = mode
                 for typed in (drive, drive.lower(), drive + "."):
                     with self.subTest(mode=mode, typed=typed):
@@ -4964,7 +5033,7 @@ class BatchFromDirectory(Base):
             self.skipTest("the drive's administrative share is not reachable here")
         scan = mock.patch.object(self.mr, "_collect_folder_files", side_effect=AssertionError("share scanned"))
         with scan:
-            for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER):
+            for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_FOLDER, self.mr.MODE_COPY):
                 self.opts.mr_output_mode = mode
                 for typed in (share + "\\", share):
                     with self.subTest(mode=mode, typed=typed):
