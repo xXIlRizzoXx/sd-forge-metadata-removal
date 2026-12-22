@@ -83,7 +83,9 @@ The extension works in **four places**:
      folder: with it off, a folder without images of its own says its subfolders were not
      scanned). Images in a format it
      cannot clean (AVIF, JXL, HEIF), videos (only automatic cleaning cleans one, and only a
-     Wan video on Forge Neo) and folders it cannot read are listed in the summary;
+     Wan video on Forge Neo) and folders it cannot read are listed in the summary; an image it
+     cannot open (e.g. on Windows with long paths off, its default, one whose path has 260
+     characters or more) is listed among the errors;
      every file the summary names (e.g. an image that could not be cleaned or that still holds
      metadata) is named with its subfolder, and the console lists all of them. The summary,
      and every other final message of a run (e.g. "No supported images found"), names the
@@ -347,10 +349,9 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   uses) is not looked for: both stay in a file left as it is. A GIF
   animation without transparency whose frames each show at most 256 colours (e.g. made with
   Pillow, as most Stable Diffusion tools make them) keeps its exact colours, and so does a GIF
-  with transparency, still or animated, whose frames each show at most 255 colours (except,
-  on Forge Neo, an animation whose first frame has see-through pixels); the GIF encoder
-  reduces the colours of any other GIF again (one whose small update frames each carry their
-  own palette, e.g. made with gifski, or such an animation on Forge Neo), so it may shift in
+  with transparency, still or animated, whose frames each show at most 255 colours; the GIF
+  encoder reduces the colours of any other GIF again (e.g. one whose small update frames each
+  carry their own palette, as gifski makes them), so it may shift in
   colour, and a smooth gradient may turn into a few visible bands. Any animated GIF may also grow, many times over (more than ten times): above all
   one with transparency, and on AUTOMATIC1111 also one without transparency that stores only
   the pixels that change between frames (e.g. made with a recent Pillow).

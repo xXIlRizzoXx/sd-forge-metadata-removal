@@ -66,8 +66,10 @@ versioning follows [SemVer](https://semver.org/).
   its exact frames stay exact (the file may grow). **JPEG** files keep their original
   quality settings (quantization tables and chroma subsampling), with coding tables made for
   the image and, if they were progressive, still progressive, instead of being re-encoded at
-  quality 95 (they grew and lost more detail). A photo turned a quarter upright by its EXIF
-  orientation (e.g. taken upright with a phone) gets its quantization tables turned with its
+  quality 95 (they grew and lost more detail). So does a JPEG that numbers its quantization
+  tables in an unusual way (not 0, 1, …): it was refused ("None or too many quantization
+  tables") or written with its tables swapped or one of them lost. A photo turned a quarter
+  upright by its EXIF orientation (e.g. taken upright with a phone) gets its quantization tables turned with its
   pixels, so it loses no more detail than one stored upright (they were kept as stored, and
   such a photo lost more detail). A chroma subsampling the encoder cannot write
   (4:4:0, 4:1:1) and a 4:2:2 photo turned upright by its EXIF orientation get every colour
@@ -136,9 +138,8 @@ versioning follows [SemVer](https://semver.org/).
   (e.g. made with Pillow, as most Stable Diffusion tools make them) keep their exact colours:
   every frame shifted in colour. So do **GIF** files with transparency, still or animated,
   whose frames each show at most 255 colours: the encoder reduced them with a lossy method,
-  and a gradient of 200 shades came out as 13 visible bands (on Forge Neo an animation whose
-  first frame has see-through pixels still is). The GIF encoder still reduces the colours of
-  any other GIF again: one whose small update frames each carry their own palette (e.g. made
+  and a gradient of 200 shades came out as 13 visible bands. The GIF encoder still reduces the
+  colours of any other GIF again: one whose small update frames each carry their own palette (e.g. made
   with gifski) may shift in colour, and a smooth gradient may turn into a few visible bands.
   Any animated GIF may also still
   grow when it is cleaned, many times over (more than ten times): above all one with
@@ -153,7 +154,9 @@ versioning follows [SemVer](https://semver.org/).
   opaque and whose later frames have see-through areas was written so that viewers which
   clear a frame to the background colour (e.g. tools built on Pillow, not web browsers)
   showed those areas as opaque, and cleaning the clean file again (e.g. in overwrite mode)
-  made them opaque for good: they now stay see-through in every viewer.
+  made them opaque for good; so was, on AUTOMATIC1111, one whose visible part is a full
+  rectangle in some frames (e.g. a box sliding over a see-through background). They now stay
+  see-through (except around a fully opaque later frame that uses all 256 colours).
 - **APNG** files whose still image is meant only for viewers without animation support
   keep it out of the animation (it became a visible first frame on every loop).
 - **APNG** frames look as they do in a browser (on AUTOMATIC1111 an APNG whose transparency
@@ -276,7 +279,13 @@ versioning follows [SemVer](https://semver.org/).
 - **Batch from Directory** with *Include subfolders* off says that the subfolders of a folder
   without images of its own were not scanned and to turn the option on: on a folder such as
   `txt2img-images`, whose images both web UIs save into dated subfolders by default, it said
-  only "No supported images found in this directory." and the prompts stayed.
+  only "No supported images found in this directory." and the prompts stayed. For the root of
+  a drive, which is refused with the option on, it says to choose one of its subfolders.
+- **Batch from Directory** lists as an error, with its name, an image its folder shows but that
+  cannot be opened (e.g. on Windows with long paths off, its default, one whose path has 260
+  characters or more, as after a parent folder was renamed): it was skipped without a word, the
+  summary said "errors: 0" and the image kept its prompt. The Image Browser button names a too
+  long path among the reasons why such a file was not cleaned.
 - **Batch from Directory** on Forge Neo shows its summary also when it names a file whose
   name holds half an emoji (Windows) or bytes that are not UTF-8 (Linux): such characters are
   shown as `\udXXX` codes. Gradio 4 could not send that summary and showed a generic error

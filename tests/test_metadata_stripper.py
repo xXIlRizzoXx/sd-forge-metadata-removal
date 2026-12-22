@@ -664,6 +664,66 @@ class CoreCleaning(Base):
                     self.assertEqual(JpegImagePlugin.get_sampling(b), 0)  # 4:4:4: every colour sample
                     self.assertLess(mean_diff(b, a), 7)
 
+    def test_jpeg_with_unusual_quantization_table_numbers_keeps_its_tables(self):
+        # A JPEG may give its tables any number from 0 to 3 and use them in any order: Pillow was
+        # handed them by number, so a file using 2 and 3 was refused ("None or too many
+        # quantization tables", the prompt stayed), luma 1 + chroma 0 came out swapped and
+        # with 0 + 2 the colour lost its own table, all reported as cleaned.
+        def renumber(path, numbers, unused=None):
+            """Give the tables 0, 1, ... of a JPEG other numbers; add a table no component uses."""
+            data, pos = bytearray(raw(path)), 2
+            while data[pos + 1] != 0xDA:  # up to the start of the scan
+                kind, size = data[pos + 1], struct.unpack(">H", data[pos + 2:pos + 4])[0]
+                if kind == 0xDB:
+                    for at in range(pos + 4, pos + 2 + size, 65):  # number, 64 values
+                        data[at] = numbers[data[at]]
+                elif kind == 0xC0:
+                    for c in range(data[pos + 9]):  # id, sampling factors, table number
+                        data[pos + 12 + 3 * c] = numbers[data[pos + 12 + 3 * c]]
+                pos += 2 + size
+            if unused is not None:
+                data[2:2] = b"\xff\xdb" + struct.pack(">HB", 67, unused) + bytes([99] * 64)
+            with open(path, "wb") as fh:
+                fh.write(data)
+
+        def used(im):  # the table of each component, in order
+            return [list(im.quantization[c[3]]) for c in im.layer]
+
+        colour, sideways = Image.Exif(), Image.Exif()
+        colour[0x010E] = sideways[0x010E] = SECRET
+        sideways[0x0112] = 6  # turned a quarter: the tables are turned too
+        cases = [(mode, exif, numbers, unused)
+                 for mode, exif in (("RGB", colour), ("RGB", sideways))
+                 for numbers, unused in (((1, 0), None), ((0, 2), None), ((1, 2), None), ((2, 3), None), ((0, 1), 2))]
+        cases += [("L", colour, (1,), None), ("L", sideways, (3,), 0)]
+        for n, (mode, exif, numbers, unused) in enumerate(cases):
+            with self.subTest(mode=mode, turned=exif is sideways, numbers=numbers, unused=unused):
+                plain, src = self.path("in", f"{n}-plain.jpg"), self.path("in", f"{n}.jpg")
+                for path in (plain, src):
+                    gradient(size=(64, 48)).convert(mode).save(path, quality=85, exif=exif.tobytes())
+                renumber(src, numbers, unused)
+                with Image.open(plain) as a, Image.open(src) as b:
+                    self.assertEqual(used(b), used(a))
+                    self.assertEqual(b.tobytes(), a.tobytes())  # the same picture
+                self.mr.strip_file(plain, self.path("out", f"{n}-plain.jpg"))
+                dst = self.path("out", f"{n}.jpg")
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                with Image.open(self.path("out", f"{n}-plain.jpg")) as a, Image.open(dst) as b:
+                    self.assertEqual(used(b), used(a))
+                    self.assertTrue(b.tobytes() == a.tobytes(), "not the pixels of the usual numbers")
+        # The first and the last component share a table the middle one does not use.
+        src = self.path("in", "010.jpg")
+        gradient(size=(64, 48)).save(src, quality=85, exif=colour.tobytes())
+        data = bytearray(raw(src))
+        data[data.index(b"\xff\xc0") + 18] = 0  # the table of the third component (it used 1)
+        with open(src, "wb") as fh:
+            fh.write(data)
+        self.mr.strip_file(src, self.path("out", "010.jpg"))
+        with Image.open(src) as a, Image.open(self.path("out", "010.jpg")) as b:
+            self.assertEqual([c[3] for c in a.layer], [0, 1, 0])
+            self.assertEqual(used(b), used(a))
+
     def test_optimized_or_progressive_jpeg_does_not_grow(self):
         # JPEGs from a camera, a phone, the web or an image editor have Huffman tables made for
         # the image and are often progressive: they were rewritten with the standard tables as
@@ -849,13 +909,6 @@ class CoreCleaning(Base):
         # (for good in overwrite mode). Pillow 12.3 (Forge Neo) writes the first two right.
         from PIL import ImageDraw
 
-        buf = io.BytesIO()  # the writer of this host, probed as the extension must probe it
-        Image.new("RGBA", (1, 1), (0, 0, 0, 255)).save(
-            buf, format="GIF", save_all=True, append_images=[Image.new("RGBA", (1, 1), (0, 0, 0, 0))])
-        buf.seek(0)
-        with Image.open(buf) as probe:
-            self.assertEqual(self.mr._gif_writer_sees_alpha(), probe.n_frames == 2)
-
         def frame(paint, key=(0, 0, 0)):
             # One palette for every frame of a source, and no blank frame after the first: both
             # writers then compare indices and write the source right. 0 is see-through (black
@@ -888,6 +941,13 @@ class CoreCleaning(Base):
             "blink": [frame(text, white), frame(dot, white), frame(text, white), frame(dot, white)],
             "blank first": [frame(lambda d: None), sticker(1), sticker(3)],
             "opaque first": [frame(lambda d: d.rectangle((0, 0, 39, 29), fill=1)), sticker(1), sticker(2)],
+            # The visible part of each frame is a full rectangle: cropped to it, a frame uses no
+            # see-through entry, and Pillow 9.5 did not declare one when it shrank the palettes.
+            # The area cleared around it then read as opaque, and a second cleaning made it so.
+            "slider": [frame(lambda d, k=k: d.rectangle((2 + 4 * k, 5, 15 + 4 * k, 20), fill=40)) for k in range(5)],
+            "growing band": [frame(lambda d, k=k: d.rectangle((0, 5 + k, 39, 29), fill=40 + k)) for k in range(5)],
+            "opaque between": [sticker(0), frame(lambda d: d.rectangle((0, 0, 39, 29), fill=50)), sticker(2),
+                               frame(lambda d: d.rectangle((0, 0, 39, 29), fill=60)), sticker(3)],
         }
 
         def read(path):
@@ -898,35 +958,33 @@ class CoreCleaning(Base):
                     out.append((im.convert("RGBA").tobytes(), im.info.get("duration")))
                 return out
 
-        writers = [None] + ([False] if self.mr._gif_writer_sees_alpha() else [])
-        for sees_alpha in writers:  # this host's writer; on Pillow 12 also the colour-only branch
-            for name, frames in cases.items():
-                tag = f"{name} (colour-only writer forced)" if sees_alpha is False else name
-                src = self.path("gif", name.replace(" ", "_") + ".gif")
-                frames[0].save(src, save_all=True, append_images=frames[1:], duration=200, loop=0,
-                               transparency=0, disposal=2, optimize=False, comment=SECRET_B)
-                before = read(src)
-                self.assertEqual(len(before), len(frames), name)  # the source itself is right
-                # A copy, in place, then the clean file cleaned again: Pillow 12.3's own writer
-                # gave an opaque first frame no see-through entry, so Pillow (and any viewer that
-                # clears to the background colour) read the later see-through areas as opaque,
-                # and a second cleaning (e.g. overwrite mode again) made them opaque for good.
-                for dst in (self.path("out", os.path.basename(src)), src, src):
-                    with contextlib.nullcontext() if sees_alpha is None else \
-                            mock.patch.object(self.mr, "_gif_writer_sees_alpha", return_value=sees_alpha):
-                        self.mr.strip_file(src, dst)
-                    self.assertNoSecret(dst)
-                    after = read(dst)
-                    self.assertEqual([d for _, d in after], [d for _, d in before], f"{tag}: frames merged")
-                    for i, ((a, _), (b, _)) in enumerate(zip(before, after)):
-                        fa, fb = Image.frombytes("RGBA", (40, 30), a), Image.frombytes("RGBA", (40, 30), b)
-                        self.assertTrue(fa.getchannel("A").tobytes() == fb.getchannel("A").tobytes(),
-                                        f"{tag} frame {i}: pixels lost or gained")
-                        seen = Image.new("RGBA", fa.size)
-                        seen.paste(fa, (0, 0), fa.getchannel("A"))
-                        shown = Image.new("RGBA", fb.size)
-                        shown.paste(fb, (0, 0), fb.getchannel("A"))
-                        self.assertTrue(seen.tobytes() == shown.tobytes(), f"{tag} frame {i}: colours changed")
+        for name, frames in cases.items():
+            src = self.path("gif", name.replace(" ", "_") + ".gif")
+            frames[0].save(src, save_all=True, append_images=frames[1:], duration=200, loop=0,
+                           transparency=0, disposal=2, optimize=False, comment=SECRET_B)
+            before = read(src)
+            self.assertEqual(len(before), len(frames), name)  # the source itself is right
+            for f, (data, _) in zip(frames, before):
+                clear = Image.frombytes("RGBA", f.size, data).getchannel("A").histogram()[0]
+                self.assertEqual(clear, f.histogram()[0], name)
+            # A copy, in place, then the clean file cleaned again: Pillow 12.3's own writer
+            # gave an opaque first frame no see-through entry, so Pillow (and any viewer that
+            # clears to the background colour) read the later see-through areas as opaque,
+            # and a second cleaning (e.g. overwrite mode again) made them opaque for good.
+            for dst in (self.path("out", os.path.basename(src)), src, src):
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                after = read(dst)
+                self.assertEqual([d for _, d in after], [d for _, d in before], f"{name}: frames merged")
+                for i, ((a, _), (b, _)) in enumerate(zip(before, after)):
+                    fa, fb = Image.frombytes("RGBA", (40, 30), a), Image.frombytes("RGBA", (40, 30), b)
+                    self.assertTrue(fa.getchannel("A").tobytes() == fb.getchannel("A").tobytes(),
+                                    f"{name} frame {i}: pixels lost or gained")
+                    seen = Image.new("RGBA", fa.size)
+                    seen.paste(fa, (0, 0), fa.getchannel("A"))
+                    shown = Image.new("RGBA", fb.size)
+                    shown.paste(fb, (0, 0), fb.getchannel("A"))
+                    self.assertTrue(seen.tobytes() == shown.tobytes(), f"{name} frame {i}: colours changed")
 
     def test_gif_with_transparency_keeps_its_exact_shades(self):
         # A GIF with see-through pixels reached the GIF encoder as RGBA, which it reduces with a
@@ -947,26 +1005,24 @@ class CoreCleaning(Base):
                 found.append(v.tobytes())
             return found
 
-        cases = [("still.gif", [holed], None),
-                 ("opaque_first.gif", [shades, holed, holed_low], None),
-                 # The writer of AUTOMATIC1111 (Pillow 9.5), also for a see-through first frame.
-                 ("clear_first.gif", [holed, holed_low, shades], False)]
-        for name, frames, sees_alpha in cases:
+        cases = [("still.gif", [holed]),
+                 ("opaque_first.gif", [shades, holed, holed_low]),
+                 # An animated sticker: on Forge Neo (Pillow 12 or later) it was still reduced.
+                 ("clear_first.gif", [holed, holed_low, shades, holed])]
+        for name, frames in cases:
             src = self.path("gif", name)
             with open(src, "wb") as fh:
                 fh.write(gif_file((w, h), [(f, palette, 100) for f in frames], SECRET_B))
             before = visible(src)
             self.assertEqual(len(before), len(frames), name)
             self.assertIn(b"\0\0\0\0", before[-1 if name == "opaque_first.gif" else 0], name)
-            dst = self.path("out", name)
-            with contextlib.nullcontext() if sees_alpha is None else \
-                    mock.patch.object(self.mr, "_gif_writer_sees_alpha", return_value=sees_alpha):
+            for dst in (self.path("out", name), src, src):  # a copy, in place, then cleaned again
                 self.mr.strip_file(src, dst)
-            self.assertNoSecret(dst)
-            after = visible(dst)
-            self.assertEqual(len(after), len(before), name)
-            for i, (a, b) in enumerate(zip(before, after)):
-                self.assertTrue(a == b, f"{name} frame {i}: shades or transparency changed")
+                self.assertNoSecret(dst)
+                after = visible(dst)
+                self.assertEqual(len(after), len(before), name)
+                for i, (a, b) in enumerate(zip(before, after)):
+                    self.assertTrue(a == b, f"{name} frame {i}: shades or transparency changed")
 
     def test_transparent_gif_animation_with_blank_frames_is_written_whole(self):
         # A blinking sticker: every second frame has nothing visible. For the writer of Pillow
@@ -982,7 +1038,7 @@ class CoreCleaning(Base):
             return f
 
         blank = Image.new("RGBA", (48, 40), (0, 0, 0, 0))
-        palette_frames, _ = self.mr._gif_keyed_frames([sticker(4), blank, sticker(14), blank])
+        palette_frames = self.mr._gif_keyed_frames([sticker(4), blank, sticker(14), blank])
         keys = [tuple(p.getpalette()[:3]) for p in palette_frames]  # entry 0 is the see-through one
         self.assertEqual([p.info.get("transparency") for p in palette_frames], [0, 0, 0, 0])
         self.assertEqual(keys[0], keys[2])
@@ -992,8 +1048,7 @@ class CoreCleaning(Base):
             visible = {tuple(p.getpalette()[3 * i:3 * i + 3]) for i in set(p.getdata()) if i}
             self.assertFalse(visible & {keys[0], keys[1]}, visible)
 
-        # The same animation as a file, through strip_file: this host's writer and, on Pillow 12,
-        # also the colour-only branch.
+        # The same animation as a file, through strip_file.
         def indices(x):
             f = Image.new("P", (48, 40), 0)
             ImageDraw.Draw(f).ellipse((x, 4, x + 30, 34), fill=2, outline=1, width=3)
@@ -1013,33 +1068,29 @@ class CoreCleaning(Base):
                 durations.append(im.info.get("duration"))
         self.assertEqual(len(before), 4)
         self.assertEqual(durations, [200, 300, 200, 300])
-        writers = [None] + ([False] if self.mr._gif_writer_sees_alpha() else [])
-        for sees_alpha in writers:
-            dst = self.path("out", f"blink_{sees_alpha}.gif")
-            with contextlib.nullcontext() if sees_alpha is None else \
-                    mock.patch.object(self.mr, "_gif_writer_sees_alpha", return_value=sees_alpha):
-                self.mr.strip_file(src, dst)
-            self.assertNoSecret(dst)
-            canvas, boxes = gif_layout(raw(dst))  # every block readable up to the end of the file
-            self.assertEqual(canvas, (48, 40))
-            self.assertEqual(len(boxes), 4, boxes)
-            for left, top, w, h in boxes:
-                self.assertTrue(w > 0 and h > 0 and left + w <= 48 and top + h <= 40, boxes)
-            with Image.open(dst) as im:
-                got = []
-                for i in range(im.n_frames):
-                    im.seek(i)
-                    got.append(im.info.get("duration"))
-            self.assertEqual(got, durations, sees_alpha)
-            after = pages(dst, "RGBA")
-            self.assertEqual(len(after), 4)
-            for i, ((_, _, a), (_, _, b)) in enumerate(zip(before, after)):
-                fa, fb = Image.frombytes("RGBA", (48, 40), a), Image.frombytes("RGBA", (48, 40), b)
-                self.assertTrue(fa.getchannel("A").tobytes() == fb.getchannel("A").tobytes(), f"frame {i}")
-                seen, shown = Image.new("RGBA", fa.size), Image.new("RGBA", fb.size)
-                seen.paste(fa, (0, 0), fa.getchannel("A"))
-                shown.paste(fb, (0, 0), fb.getchannel("A"))
-                self.assertTrue(seen.tobytes() == shown.tobytes(), f"frame {i}: colours changed")
+        dst = self.path("out", "blink.gif")
+        self.mr.strip_file(src, dst)
+        self.assertNoSecret(dst)
+        canvas, boxes = gif_layout(raw(dst))  # every block readable up to the end of the file
+        self.assertEqual(canvas, (48, 40))
+        self.assertEqual(len(boxes), 4, boxes)
+        for left, top, w, h in boxes:
+            self.assertTrue(w > 0 and h > 0 and left + w <= 48 and top + h <= 40, boxes)
+        with Image.open(dst) as im:
+            got = []
+            for i in range(im.n_frames):
+                im.seek(i)
+                got.append(im.info.get("duration"))
+        self.assertEqual(got, durations)
+        after = pages(dst, "RGBA")
+        self.assertEqual(len(after), 4)
+        for i, ((_, _, a), (_, _, b)) in enumerate(zip(before, after)):
+            fa, fb = Image.frombytes("RGBA", (48, 40), a), Image.frombytes("RGBA", (48, 40), b)
+            self.assertTrue(fa.getchannel("A").tobytes() == fb.getchannel("A").tobytes(), f"frame {i}")
+            seen, shown = Image.new("RGBA", fa.size), Image.new("RGBA", fb.size)
+            seen.paste(fa, (0, 0), fa.getchannel("A"))
+            shown.paste(fb, (0, 0), fb.getchannel("A"))
+            self.assertTrue(seen.tobytes() == shown.tobytes(), f"frame {i}: colours changed")
 
     def test_apng_text_removed_frames_kept(self):
         src = self.path("in", "anim.png")
@@ -3980,6 +4031,15 @@ class BatchFromDirectory(Base):
         self.assertIn("No supported images found", report)
         self.assertIn("«Include subfolders»", report)
         self.assertIn("cleaned: 2", self.mr.clean_directory(folder, True))
+        # The root of a drive is refused with subfolders on: the option must not be advised there.
+        # (The test folder made to look like a root: no real drive is read.)
+        real_canon, root = self.mr._canon, os.path.normcase(os.path.abspath(os.sep))
+        with mock.patch.object(self.mr, "_canon", lambda p: root if p == folder else real_canon(p)):
+            report = self.mr.clean_directory(folder, False)
+            self.assertIn("No supported images found", report)
+            self.assertIn("Its subfolders were not scanned: choose one of them", report)
+            self.assertNotIn("Include subfolders", report)
+            self.assertIn("Refusing to scan a whole drive root", self.mr.clean_directory(folder, True))
         # A folder without subfolders, or whose only one is the dedicated folder: no such hint.
         empty = os.path.dirname(self.path("empty", "x"))
         self.assertNotIn("Include subfolders", self.mr.clean_directory(empty, False))
@@ -5440,6 +5500,82 @@ class BatchFromDirectory(Base):
                 self.assertNotIn("lost.png", report)
                 self.assertNotIn("#3b82f6", report)  # not the all-good colour
         self.assertNotIn("offline-link", self.mr.clean_directory(folder, False))  # no subfolders: not entered
+
+    @contextlib.contextmanager
+    def unreachable(self, *paths):
+        """Make every access to these files fail, as Windows does with a path of 260 characters
+        or more when its long paths are off (the default): only their folder still lists them."""
+        lost = {os.path.normcase(p) for p in paths}
+        gone = FileNotFoundError(2, "No such file or directory")
+
+        def hit(path):
+            return isinstance(path, str) and os.path.normcase(path) in lost
+
+        def raising(real):
+            def call(path, *args, **kwargs):
+                if hit(path):
+                    raise gone
+                return real(path, *args, **kwargs)
+            return call
+
+        def false(real):
+            return lambda path: False if hit(path) else real(path)
+
+        with contextlib.ExitStack() as stack:
+            for name in ("stat", "lstat"):
+                stack.enter_context(mock.patch.object(os, name, raising(getattr(os, name))))
+            for name in ("isfile", "exists", "lexists", "islink", "isdir"):
+                stack.enter_context(mock.patch.object(os.path, name, false(getattr(os.path, name))))
+            stack.enter_context(mock.patch("builtins.open", raising(open)))
+            yield
+
+    def test_an_image_whose_path_cannot_be_opened_is_an_error_not_skipped(self):
+        # An image listed by its folder that Windows cannot open (a path of 260 characters or more
+        # with long paths off, e.g. after a parent folder was renamed) was dropped without a word:
+        # "Images found: 1 — cleaned: 1 — errors: 0" in blue while it kept its prompt.
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY, self.mr.MODE_OVERWRITE):
+            for recursive in (False, True):
+                with self.subTest(mode=mode, recursive=recursive):
+                    self.opts.mr_output_mode = mode
+                    folder = tempfile.mkdtemp(dir=self.tmp)
+                    ok, long, avif = (os.path.join(folder, n) for n in ("ok.png", "long.png", "long.avif"))
+                    for p in (ok, long):
+                        gradient().save(p, pnginfo=png_info(parameters=SECRET))
+                    with open(avif, "wb") as fh:
+                        fh.write(b"never decoded")
+                    before, console = raw(long), io.StringIO()
+                    with self.unreachable(long, avif), contextlib.redirect_stdout(console):
+                        report = self.mr.clean_directory(folder, recursive)
+                    self.assertIn("Images found: 2 — cleaned: 1 — errors: 1", report)
+                    self.assertIn("<code>long.png</code> — cannot be opened", report)
+                    self.assertIn("long.avif", report)
+                    self.assertNotIn("#3b82f6", report)  # not the all-good colour
+                    self.assertIn(f"ERROR on {long}: cannot be opened", console.getvalue())
+                    self.assertIn(avif, console.getvalue())
+                    self.assertEqual(raw(long), before)
+                    want = {self.mr.MODE_COPY: ["long.avif", "long.png", "ok.png", "ok_clean.png"]}
+                    self.assertEqual(files_in(folder), want.get(mode, ["long.avif", "long.png", "ok.png"]))
+        # Alone in the folder: not "No supported images found".
+        os.remove(ok)
+        with self.unreachable(long, avif), contextlib.redirect_stdout(io.StringIO()):
+            report = self.mr.clean_directory(folder, False)
+        self.assertNotIn("No supported images found", report)
+        self.assertIn("errors: 1", report)
+        # A subfolder and a file of another type are no images, reachable or not.
+        with open(os.path.join(folder, "notes.txt"), "w") as fh:
+            fh.write("x")
+        os.mkdir(os.path.join(folder, "sub"))
+        with self.unreachable(os.path.join(folder, "notes.txt"), os.path.join(folder, "sub")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertIn("Images found: 1 — cleaned: 1 — errors: 0", self.mr.clean_directory(folder, False))
+
+    @unittest.skipUnless(os.name == "nt", "the 259-character limit is Windows' own")
+    def test_image_browser_button_names_a_path_too_long_for_windows(self):
+        # With long paths off such a file cannot be opened: it was said to be moved or deleted only.
+        long = os.path.join(self.tmp, "a" * 120, "b" * 120, "x.png")
+        self.assertGreater(len(long), 259)
+        self.assertIn("too long for Windows", self.mr.ib_delete_metadata(long)[1])
+        self.assertNotIn("too long", self.mr.ib_delete_metadata(self.path("lib", "gone.png"))[1])
 
     def test_input_folder_that_cannot_be_read_gives_the_same_error_with_subfolders(self):
         folder = self.make_folder()

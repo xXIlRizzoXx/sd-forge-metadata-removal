@@ -68,8 +68,9 @@ What it adds:
          images of its own says its subfolders were not scanned, e.g. txt2img-images with
          its dated subfolders). Images in a format it cannot clean
          (AVIF, JXL, HEIF), videos (only auto-clean cleans one: a Wan video, on Forge Neo)
-         and folders it cannot read are listed in the summary; every file the summary names (e.g. an image that failed or still
-         holds metadata) is named with its subfolder (all of them in the console). The
+         and folders it cannot read are listed in the summary, an image it cannot open (e.g.
+         a path too long for Windows) among the errors; every file the summary names (e.g. an
+         image that failed or still holds metadata) is named with its subfolder (all of them in the console). The
          summary and every other final message name the folder; one folder at a time (a
          click while a folder is still being cleaned starts nothing and says so, also as a
          pop-up; a summary appears only in the browser tab that started its run).
@@ -227,10 +228,9 @@ its depth):
     stay); a
     GIF animation without transparency whose frames each show at most
     256 colours keeps its exact colours, and so does a GIF with transparency, still or
-    animated, whose frames each show at most 255 colours (not, on Forge Neo, an animation
-    whose first frame has see-through pixels); the GIF encoder reduces the colours of any
-    other GIF again, e.g. one whose update frames carry their own palettes, as gifski
-    makes them, or that animation on Forge Neo: it may shift in colour, a smooth gradient
+    animated, whose frames each show at most 255 colours; the GIF encoder reduces the
+    colours of any other GIF again, e.g. one whose update frames carry their own palettes, as
+    gifski makes them: it may shift in colour, a smooth gradient
     may turn into a few bands; any animated GIF may also grow, many times over (more than ten times),
     above all one with transparency and, on AUTOMATIC1111, also one without that stores
     only the pixels that change between frames.
@@ -522,29 +522,6 @@ def _apng_alpha_lost(frames, first: int) -> bool:
     return False
 
 
-_gif_alpha_writer = []  # the probe's result, once it has run
-
-
-def _gif_writer_sees_alpha() -> bool:
-    """True if Pillow's GIF writer compares frames with their alpha (Pillow 12). Pillow 9.5
-    compares the colours of frames whose palettes differ: a see-through pixel and an opaque one
-    of the same colour (e.g. black) count as unchanged, so an opaque outline at the edge of a
-    frame is left out of it and a frame that changes only in transparency is merged into the one
-    before. Probed once, by writing two frames that differ only in alpha (a failed probe is not kept)."""
-    if _gif_alpha_writer:
-        return _gif_alpha_writer[0]
-    try:
-        buf = io.BytesIO()
-        Image.new("RGBA", (1, 1), (0, 0, 0, 255)).save(
-            buf, format="GIF", save_all=True, append_images=[Image.new("RGBA", (1, 1), (0, 0, 0, 0))])
-        buf.seek(0)
-        with Image.open(buf) as im:
-            _gif_alpha_writer.append(getattr(im, "n_frames", 1) == 2)
-    except Exception:
-        return False  # the frames are then given in palette form
-    return _gif_alpha_writer[0]
-
-
 def _gif_exact_palette(img: Image.Image):
     """A palette copy of an RGBA image with every colour exact, and the index of its see-through
     entry (None when no pixel is see-through); None when its pixels are not all fully see-through
@@ -580,15 +557,18 @@ def _gif_exact_palette(img: Image.Image):
 
 
 def _gif_keyed_frames(frames):
-    """Palette copies of the RGBA frames of a GIF with transparency, for a writer that compares
-    colours only.
+    """Palette copies of the RGBA frames of an animated GIF with transparency, for either writer:
+    Pillow 9.5's compares frames by their colours only, the one of Pillow 12 reduces RGBA frames
+    with a lossy octree.
 
-    Each frame is reduced to a palette as that writer does itself, but its see-through entry
-    comes first and gets a colour no visible pixel of the animation has: the writer then tells
+    Each frame keeps its colours exactly when it can (see _gif_exact_palette), and is reduced as
+    the writer does itself otherwise. Its see-through entry comes first and gets a colour no visible pixel of the animation has: the writer then tells
     a see-through pixel from an opaque one. A frame with nothing visible after the first gets a
     second such colour, or the writer would find it equal to its background and write a broken
-    file. Returns the palette frames and whether the writer may shrink their palettes (not when
-    the first frame has no see-through pixel: the entry the writer clears frames to would go).
+    file. A fully opaque frame gets an unused see-through entry too, if its palette has room (the
+    first frame always): Pillow reads the areas cleared around a frame without one as opaque. The
+    palettes hold no other unused colour: the writer must not shrink them (optimize=False), as
+    Pillow 9.5 then drops the see-through entry of a frame whose cropped area does not use it.
     """
     adaptive = getattr(Image, "Palette", Image).ADAPTIVE
     work, used = [], set()
@@ -615,22 +595,21 @@ def _gif_keyed_frames(frames):
         work.append((p, pal, live, clear))
     free = ((i >> 16, (i >> 8) & 255, i & 255) for i in range(len(used) + 2))
     key, blank_key = [c for c in free if c not in used][:2]
-    out, shrink = [], True
+    out = []
     for j, (p, pal, live, clear) in enumerate(work):
-        added = j == 0 and not clear  # an unused see-through entry at 0, the one frames are cleared to
+        added = not clear and len(live) < 256  # an unused see-through entry at 0, the one frames are cleared to
         order = clear[:1] + [i for i in live if i not in clear[:1]]
         if added:
             order = [min(set(range(256)) - set(live))] + live
-            shrink = False
         p = p.remap_palette(order)
         colour = blank_key if clear and len(order) == 1 and j > 0 else key
         rgb = []
         for n, i in enumerate(order):
             rgb += colour if not pal[4 * i + 3] or (added and n == 0) else tuple(pal[4 * i:4 * i + 3])
         p.putpalette(rgb)
-        p.info = {"transparency": 0} if clear or j == 0 else {}
+        p.info = {"transparency": 0} if clear or added else {}
         out.append(p)
-    return out, shrink
+    return out
 
 
 # Formats that support multiple frames (for animated images)
@@ -1210,6 +1189,13 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
         # A JPEG keeps its own quantization tables and subsampling (no added loss from a
         # different quality) and its progressive layout.
         qtables = getattr(im, "quantization", None) if src_format in ("JPEG", "MPO") else None
+        used = [c[3] for c in getattr(im, "layer", None) or []]  # the table number of each component
+        if qtables and used and all(n in qtables for n in used):
+            # Pillow gives its writer's tables to the components in order, the last one also to
+            # the components left: listed as the components use them, whatever their numbers.
+            while len(used) > 1 and qtables[used[-1]] == qtables[used[-2]]:
+                used.pop()
+            qtables = {i: qtables[n] for i, n in enumerate(used)}
         sampling = _jpeg_sampling(im) if qtables else -1
         progressive = bool(qtables) and bool(im.info.get("progressive") or im.info.get("progression"))
         # An MPO (phone JPEG with a second MPF image) is written as its primary image only.
@@ -1310,21 +1296,21 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             anim_kwargs = dict(save_kwargs)
             anim_kwargs.update(save_all=True, append_images=frames[1:], duration=durations)
             first_frame = frames[0]
-            if out_format == "GIF" and not gif_opaque and len(frames) > 1 and (
-                    not _gif_writer_sees_alpha() or frames[0].getchannel("A").getextrema()[0] == 255):
+            if out_format == "GIF" and not gif_opaque and len(frames) > 1:
                 # Pillow 9.5 (e.g. on AUTOMATIC1111) would drop opaque pixels of the colour it
                 # gives see-through ones (a black outline) and merge a frame that changes only in
-                # transparency (blinking black text) into the one before. Pillow 12 would give an
-                # opaque first frame no see-through entry: a viewer that clears a frame to the
-                # background colour (Pillow itself, so also a second cleaning) shows the
-                # see-through areas of the later frames as opaque.
+                # transparency (blinking black text) into the one before. Pillow 12 would reduce
+                # the colours of RGBA frames (200 shades became 13) and give an opaque frame no
+                # see-through entry: a viewer that clears a frame to the background colour (Pillow
+                # itself, so also a second cleaning) shows the see-through areas of the later
+                # frames as opaque.
                 try:
-                    keyed, shrink = _gif_keyed_frames(frames)
+                    keyed = _gif_keyed_frames(frames)
                 except Exception:  # e.g. a Pillow older than 9.1 (no RGBA palettes): written as before
                     keyed = None
                 if keyed:
                     first_frame = keyed[0]
-                    anim_kwargs.update(append_images=keyed[1:], optimize=shrink)
+                    anim_kwargs.update(append_images=keyed[1:], optimize=False)
             if loop is not None:  # left out, not None: Pillow 9.5 cannot write loop=None
                 anim_kwargs["loop"] = loop
             if out_format == "GIF":
@@ -2660,6 +2646,14 @@ def _canon(path: str) -> str:
     return os.path.normcase(path)
 
 
+def _is_drive_root(path: str) -> bool:
+    """True for a drive root (C:\\, D:\\, \\\\server\\share, /), also when a link leads there. Raises
+    OSError or ValueError for a path that cannot be resolved."""
+    norm = os.path.abspath(path)
+    # _canon also without the long-path prefix: Python 3.10 sees no root in \\?\UNC\server\share\
+    return any(os.path.dirname(f) == f for f in (norm, os.path.realpath(norm), _canon(path)))
+
+
 def _is_within(canon_path: str, canon_folder: str) -> bool:
     """True if canon_path is canon_folder or lies inside it (both from _canon)."""
     return (canon_path.rstrip(os.sep) + os.sep).startswith(canon_folder.rstrip(os.sep) + os.sep)
@@ -2716,6 +2710,12 @@ def _dangling_folder_link(path: str) -> bool:
     return attrs is None or bool(attrs & 0x10)  # FILE_ATTRIBUTE_DIRECTORY
 
 
+# The error of an image its folder lists but the system finds nothing at (Windows says "No such
+# file or directory", as for a missing one).
+_UNREACHABLE = ("cannot be opened, although its folder lists it (e.g. a path of 260 characters or more while "
+                "Windows long paths are off, a disconnected drive, or a file removed meanwhile)")
+
+
 def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_dir=None,
                           skipped=None, unreadable=None, copies=None):
     """List the supported images. Skip files with the suffix (copy mode; they are added to
@@ -2728,7 +2728,8 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
     are added to `skipped`; subfolders that cannot be listed (or that are a link to a whole drive,
     to a folder above the input folder, or a link that leads nowhere) to `unreadable`, as
     (path, reason). An input folder that cannot be listed raises,
-    as without subfolders."""
+    as without subfolders. A file its folder lists but that cannot be reached (see
+    _UNREACHABLE) is listed as any other: its cleaning gives an error with its name."""
     found = []
     skip_c = _canon(skip_dir) if skip_dir else None
     skip_id = _dir_id(skip_dir) if skip_dir else None
@@ -2785,11 +2786,13 @@ def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_d
         dirs[:] = keep
         for fn in fnames:
             full = os.path.join(root, fn)
-            if not (os.path.isfile(full) and _is_supported(full)):
+            # (a link to a missing file does exist: it is still skipped)
+            is_file = os.path.isfile(full) or not os.path.lexists(full)
+            if not (is_file and _is_supported(full)):
                 if recursive and _dangling_folder_link(full):
                     not_listed(full, "the link leads nowhere (missing target or disconnected drive)")
                 elif (skipped is not None and os.path.splitext(fn)[1].lower() in _LISTED_EXTS
-                        and os.path.isfile(full)):
+                        and is_file):
                     skipped.append(full)
                 continue
             if skip_suffix and os.path.splitext(fn)[0].endswith(skip_suffix):
@@ -3117,14 +3120,12 @@ def _clean_directory(input_dir, recursive, progress):
     # scan the whole drive creating a flood of copies. Also when a link leads there.
     if bool(recursive):
         try:
-            norm = os.path.abspath(input_dir)
-            # _canon also without the long-path prefix: Python 3.10 sees no root in \\?\UNC\server\share\
-            forms = (norm, os.path.realpath(norm), _canon(input_dir))
+            whole_drive = _is_drive_root(input_dir)
         except (OSError, ValueError) as e:  # e.g. realpath of \\?\GLOBALROOT\... on Python 3.13
             return _msg(
                 _folder_line(input_dir) + "Cannot read the directory (permissions or unavailable path):"
                 f"<br><code>{html.escape(str(e))}</code>", "err")
-        if any(os.path.dirname(f) == f for f in forms):  # a drive root (C:\, D:\, \\server\share, /)
+        if whole_drive:
             return _msg(
                 _folder_line(input_dir) + "Refusing to scan a whole drive root with subfolders. Choose a more "
                 "specific folder, or turn off «Include subfolders».", "err")
@@ -3185,8 +3186,11 @@ def _clean_directory(input_dir, recursive, progress):
                          "it holds the clean copies.")
             if not recursive and _has_subfolder(input_dir, skip_c):
                 # The web UIs save into dated subfolders by default (txt2img-images\<date>).
-                head += (" Its subfolders were not scanned: turn on «Include subfolders» to clean "
-                         "the images inside them.")
+                if _is_drive_root(input_dir):  # refused with subfolders on (see above)
+                    head += " Its subfolders were not scanned: choose one of them to clean the images inside it."
+                else:
+                    head += (" Its subfolders were not scanned: turn on «Include subfolders» to clean "
+                             "the images inside them.")
         return _msg(_folder_line(input_dir) + head + _copies_block(dirty, suffix, input_dir, damaged)
                     + _skipped_block(skipped, input_dir)
                     + _unreadable_block(unreadable, input_dir), "warn")
@@ -3212,6 +3216,8 @@ def _clean_directory(input_dir, recursive, progress):
     for i, src in enumerate(_tqdm(files, desc="[Metadata Removal] Directory", unit="img")):
         progress(i / n, desc=f"Cleaning metadata ({i + 1}/{n})")
         try:
+            if not os.path.lexists(src):
+                raise OSError(_UNREACHABLE)
             if mode == MODE_FOLDER:
                 # path relative to the input folder, recreated inside the dedicated folder
                 # (or just the name, flat)
@@ -3804,10 +3810,12 @@ def ib_delete_metadata(img_file_name):
                                      "its output folders can be cleaned.", "err")
         if not os.path.isfile(path):
             # Still shown by the Image Browser, but moved or deleted outside it (or on a drive
-            # that is not connected now).
-            _log(f"Image Browser: {path} not cleaned: the file is not there any more")
-            return gr.update(), _msg(f"<code>{html.escape(os.path.basename(path))}</code> was NOT cleaned: the "
-                                     "file is not there any more (moved, deleted or on a disconnected drive).",
+            # that is not connected now). Windows with long paths off says the same of a long path.
+            why = "the file is not there any more (moved, deleted or on a disconnected drive)"
+            if os.name == "nt" and len(os.path.abspath(path)) > 259:
+                why += ", or its path is too long for Windows (260 characters or more)"
+            _log(f"Image Browser: {path} not cleaned: {why}")
+            return gr.update(), _msg(f"<code>{html.escape(os.path.basename(path))}</code> was NOT cleaned: {why}.",
                                      "warn")
         if not _is_supported(path):
             # The Image Browser also lists formats this extension does not rewrite (AVIF, SVG, videos).
