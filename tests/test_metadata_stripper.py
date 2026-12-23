@@ -4974,10 +4974,14 @@ class AutoClean(Base):
         # but the last one kept the prompt, and nothing was reported.
         self.opts.outdir_videos = ""
         frames = 81  # a Wan video: its frames are the batch, one video per Batch count
-        # The last pass has the web UI set to write .mkv videos (video_container); .mp4 is the default.
-        for number, ext in ((False, "mp4"), (True, "mp4"), (False, "mkv")):
-            names = tuple(f"{name}.{ext}" for name in (1234, 1315, 1396, 7))
+        # The last two passes have the web UI set to write .mkv videos (video_container); .mp4 is the
+        # default. With "Save Images to Subdirectory" off (last pass) the prompt is in the name too.
+        for number, ext, dirs in ((False, "mp4", True), (True, "mp4", True),
+                                  (False, "mkv", True), (False, "mkv", False)):
+            tail = "" if dirs else f"-{SECRET}"
+            names = tuple(f"{name}{tail}.{ext}" for name in (1234, 1315, 1396, 7))
             self.opts.save_images_add_number = number
+            self.opts.save_to_dirs = dirs
             if ext != "mp4":
                 self.opts.video_container = ext
             videos = {name: self.write_video(name) for name in names}  # left by an earlier run
@@ -7872,6 +7876,8 @@ class UploadsAndButtons(Base):
         dst = os.path.join(self.root, "Metadata Removal", "photo.png")
         self.assertNoSecret(dst)
         self.assertEqual(download.get("value"), dst)
+        self.assertNotIn("still detected", status)  # no false alarm on a clean file
+        self.assertIn("#3b82f6", status)  # the all-good colour
 
     def test_fallback_folder_for_uploads_is_reused(self):
         # When the dedicated folder cannot be created, every upload made a NEW temporary
@@ -7962,6 +7968,8 @@ class UploadsAndButtons(Base):
         self.assertEqual(len(files.get("value")), 2)
         for dst in files.get("value"):
             self.assertNoSecret(dst)
+        self.assertNotIn("still detected", status)  # no false alarm on a clean file
+        self.assertIn("#3b82f6", status)  # the all-good colour
 
     def test_batch_process_names_the_uploads_it_cannot_clean(self):
         # An upload it cannot clean (a phone's HEIC photo: Gradio 3 lets any file through, and
@@ -8151,6 +8159,8 @@ class UploadsAndButtons(Base):
         dst = download.get("value")
         self.assertEqual(os.path.basename(dst), "00061-332599617.png")
         self.assertNoSecret(dst)
+        self.assertNotIn("still detected", status)  # no false alarm on a clean file
+        self.assertIn("#3b82f6", status)  # the all-good colour
 
     def test_pnginfo_button_keeps_a_cut_name_after_its_last_dot(self):
         # Forge Neo cuts a long upload name to 200 bytes from its end, extension included: for a
