@@ -5969,7 +5969,32 @@ class BatchFromDirectory(Base):
             report = self.mr.clean_directory(folder, True)
         self.assertEqual(listed, [])
         self.assertIn("cleaned: 3", report)
-        self.assertIn("whole-drive", report)
+        self.assertIn("<code>whole-drive</code> — a link to a whole drive", report)
+
+    def test_link_to_another_whole_drive_is_not_followed(self):
+        # The drive of the test above also holds the scanned folder, and a link to a folder that
+        # contains it is left out anyway. Here a temp folder passes for the root of another drive.
+        folder = self.make_folder()
+        far = self.path("other-drive", "pics", "far.png")
+        gradient().save(far, pnginfo=png_info(parameters=SECRET))
+        before = raw(far)
+        drive = os.path.join(self.tmp, "other-drive")
+        dir_link(self, drive, os.path.join(folder, "other"))
+        real_canon, drive_c = self.mr._canon, self.mr._canon(drive)
+        fake_root = "q:\\" if os.name == "nt" else "//"
+
+        def canon(path):
+            path = real_canon(path)
+            if not self.mr._is_within(path, drive_c):
+                return path
+            return fake_root + path[len(drive_c):].lstrip(os.sep)
+
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        with mock.patch.object(self.mr, "_canon", canon):
+            report = self.mr.clean_directory(folder, True)
+        self.assertTrue(raw(far) == before, "an image of the other drive was written over")
+        self.assertIn("cleaned: 3", report)
+        self.assertIn("<code>other</code> — a link to a whole drive", report)
 
     # Folders that cannot be listed, and images in formats that cannot be cleaned.
     def blocked(self, *folders):
@@ -8988,6 +9013,9 @@ class StealthInfotext(Base):
         # Every report says so: uploads, Batch from Directory, the PNG Info and Image Browser buttons.
         status, _, _ = self.mr.clean_single(src)
         self.assertIn("still detected", status)
+        status, _ = self.mr.clean_batch([src])
+        self.assertIn("still detected", status)
+        self.assertIn("rgb.png</code></li>", status)
         self.assertIn("still detected", self.mr.clean_directory(os.path.dirname(src), False))
         _, status = self.mr.pnginfo_clean(img.copy(), "rgb.png")
         self.assertIn("still detected", status)
