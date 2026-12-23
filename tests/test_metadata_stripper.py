@@ -9807,10 +9807,11 @@ class UploadsAndButtons(Base):
         self.assertIn("Done.", status)
         self.assertEqual(chain[2]["fn"](other, result), (update, update))
 
-    def test_image_browser_send_to_buttons_get_the_clean_image(self):
+    def test_image_browser_button_signals_an_overwrite(self):
         # The Image Browser's "Send to" buttons read a hidden image component that holds the copy
         # made when the image was selected: after an overwrite «Send to extras» still sent the old
-        # image, and Extras wrote its prompt into the new file.
+        # image, and Extras wrote its prompt into the new file. The button's last step has it loaded
+        # again (see the next test).
         gr = forge_stubs.gradio
         button, _status, info, name = self.image_browser_tab()
         chain = button.events[0].calls
@@ -9818,65 +9819,153 @@ class UploadsAndButtons(Base):
         self.mr._on_after_component(gr.Image(elem_id="other_image_browser_hidden_image"))  # not this tab's
         self.mr._on_after_component(gr.Textbox(label="File Name"))  # an unrelated component
         self.assertEqual(len(chain), 3)
-        hidden = gr.Image(elem_id="t_image_browser_hidden_image")
-        self.mr._on_after_component(hidden)
+        self.mr._on_after_component(gr.Image(elem_id="t_image_browser_hidden_image"))
         self.assertEqual(len(chain), 4)
         self.assertEqual(chain[2]["outputs"], [info])
-        self.assertEqual(chain[3]["inputs"], [name, chain[1]["outputs"][0]])
-        self.assertEqual(chain[3]["outputs"], [hidden])
+        self.assertEqual(chain[3]["inputs"], [chain[1]["outputs"][0]])
+        self.assertEqual(self.mr._IB["signals"], chain[3]["outputs"])
         update = {"__type__": "update"}
-        src, other = self.path("lib", "a.png"), self.path("lib", "other.png")
+        src, broken = self.path("lib", "a.png"), self.path("lib", "broken.png")
+        with open(broken, "wb") as fh:
+            fh.write(b"not an image")
 
         def clean(mode, path=src):
-            for image in (src, other):
-                gradient().save(image, pnginfo=png_info(parameters=SECRET))
+            gradient().save(src, pnginfo=png_info(parameters=SECRET))
             self.opts.mr_output_mode = mode
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 return chain[1]["fn"](path)[0]
 
-        result = clean(self.mr.MODE_OVERWRITE)
-        self.assertEqual(chain[3]["fn"](src, result), src)  # read again from the disk
+        self.assertIsInstance(chain[3]["fn"](clean(self.mr.MODE_OVERWRITE)), str)
         self.assertNoSecret(src)
-        self.assertEqual(chain[3]["fn"](other, result), update)  # another image selected meanwhile
-        self.assertEqual(chain[3]["fn"](src, None), update)  # a click while another clean was running
+        self.assertEqual(chain[3]["fn"](None), update)  # a click while another clean was running
         for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY):  # the selected original keeps its prompt
-            self.assertEqual(chain[3]["fn"](src, clean(mode)), update)
-        broken = self.path("lib", "broken.png")
-        with open(broken, "wb") as fh:
-            fh.write(b"not an image")
-        self.assertEqual(chain[3]["fn"](broken, clean(self.mr.MODE_OVERWRITE, broken)), update)
+            self.assertEqual(chain[3]["fn"](clean(mode)), update)
+        self.assertEqual(chain[3]["fn"](clean(self.mr.MODE_OVERWRITE, broken)), update)
+
+    def image_browser_page(self, in_page=lambda component: True):
+        """The tab of the extension and two tabs of the Image Browser ("t", "all") on a page with
+        the web UI's footer. Returns the two tabs' (File Name, hidden image, Generation Info), the
+        button of "t" and that of Batch from Directory. in_page: whether a component is in the page."""
+        gr, tabs = forge_stubs.gradio, []
+        self.mr.on_ui_tabs()
+        parts = forge_stubs.COMPONENTS
+        after = parts[next(i for i, c in enumerate(parts) if c.label == "Input directory"):]
+        batch = next(c for c in after if c.args == ("Clean metadata",))
+        for base in ("t", "all"):
+            self.mr._on_after_component(gr.Button("Delete", elem_id=base + "_image_browser_del_img_btn"))
+            info, name = gr.Textbox(label="Generation Info"), gr.Textbox(label="File Name")
+            hidden = gr.Image(elem_id=base + "_image_browser_hidden_image")
+            for component in (info, name, hidden):
+                self.mr._on_after_component(component)
+            tabs.append((name, hidden, info))
+        for i, component in enumerate(parts):
+            component._id = i
+        context = types.ModuleType("gradio.context")
+        context.Context = types.SimpleNamespace(root_block=types.SimpleNamespace(
+            blocks={c._id: c for c in parts if in_page(c)}))
+        with mock.patch.dict(sys.modules, {"gradio.context": context}):
+            self.mr._on_after_component(gr.HTML(elem_id="footer"))
+        return tabs, self.mr._IB["pending"]["t"]["button"], batch
+
+    def test_image_browser_loads_the_selected_images_again_in_every_tab(self):
+        # The same image selected in two tabs of the Image Browser, or one cleaned by Batch from
+        # Directory: «Send to extras» still sent the copy made when it was selected, prompt included.
+        update = {"__type__": "update"}
+        tabs, button, batch = self.image_browser_page()
+        relays = [last["outputs"][0].events[0].calls[0]["outputs"][0]
+                  for last in (button.events[0].calls[-1], batch.events[0].calls[-1])]
+        self.assertIs(relays[0], relays[1])  # both cleanings reach every tab
+        # One chain: the old copies go first, all together, then the tabs one after the other (Gradio 3
+        # loses large messages sent together), then the correction.
+        event, = relays[0].events
+        forget, first, second, last = event.calls
+        names, images, infos = (list(column) for column in zip(*tabs))
+        self.assertEqual((forget["inputs"], forget["outputs"]), (names, images + infos))
+        for step, name, image in zip((first, second), names, images):
+            self.assertEqual((step["inputs"], step["outputs"][1:]), ([name], [image]))
+        sents = [first["outputs"][0], second["outputs"][0]]
+        self.assertEqual((last["inputs"], last["outputs"]), (sents + names, sents + images))
+        src, other = self.path("lib", "a.png"), self.path("lib", "other.png")
+        for image in (src, other):
+            gradient().save(image, pnginfo=png_info(parameters=SECRET))
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY):  # the originals are left as they are
+            self.opts.mr_output_mode = mode
+            self.assertEqual(self.mr._dir_signal(), update)
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        self.assertIsInstance(self.mr._dir_signal(), str)
+        before = first["fn"](src)[0]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.mr._ib_clean(src)
+        self.assertNoSecret(src)
+        # The copy of the cleaned image and its box leave the page at once: a large image can take
+        # seconds to arrive on Gradio 3, or never do. The other image, not cleaned, keeps its own.
+        self.assertEqual(forget["fn"](src, other), [None, update, "", update])
+        sent, image = first["fn"](src)
+        self.assertEqual(image, src)
+        sent_other, image = second["fn"](other)
+        self.assertEqual(image, other)
+        # The last step does nothing, unless another image was selected meanwhile, or the same one
+        # was cleaned after the first step had read it.
+        self.assertEqual(last["fn"](sent, sent_other, src, other), [sent, sent_other, update, update])
+        self.assertEqual(last["fn"](sent, sent_other, other, other), [sent_other, sent_other, other, update])
+        self.assertEqual(last["fn"](before, sent_other, src, other), [sent, sent_other, src, update])
+        # Nothing selected, a file that is gone, a format not cleaned.
+        for name in ("", None, self.path("lib", "gone.png"), self.path("lib", "v.mp4")):
+            self.assertEqual(forget["fn"](name, src), [update, None, update, ""])
+            self.assertEqual(first["fn"](name), [None, update])
+        # --hide-ui-dir-config: only images in the output folders, as the button.
+        inside = os.path.join(self.root, "in.png")
+        gradient().save(inside)
+        forge_stubs.CMD_OPTS.hide_ui_dir_config = True
+        self.assertEqual(forget["fn"](src, inside), [update, None, update, ""])
+        self.assertEqual(first["fn"](src), [None, update])
+        self.assertEqual(first["fn"](inside)[1], inside)
+
+    def test_image_browser_tabs_that_are_not_in_the_page_are_left_out(self):
+        # A tab hidden in the Settings is not in the page: an event that names its components breaks it.
+        def signals(button, batch):
+            return [len(b.events[0].calls[-1]["outputs"][0].events) for b in (button, batch)]
+        for gone, wired in (((), [1, 1]), (("all",), [1, 1]), (("t", "all"), [0, 0])):
+            with self.subTest(gone=gone):
+                self.setUp()
+                ids = [base + "_image_browser_hidden_image" for base in gone]
+                tabs, button, batch = self.image_browser_page(lambda c: c.elem_id not in ids)
+                self.assertEqual(signals(button, batch), wired)
+                if wired[0]:
+                    relay, = button.events[0].calls[-1]["outputs"][0].events[0].calls[0]["outputs"]
+                    self.assertEqual(relay.events[0].calls[0]["inputs"], [t[0] for t in tabs[:2 - len(gone)]])
 
     def test_docs_say_what_the_image_browser_shows_and_sends_after_an_overwrite(self):
         def flat(text):
             return " ".join(text.split())
 
-        # After an overwrite the Image Browser reads the info again (see _ib_show_file): without
+        # After an overwrite the Image Browser reads the info again (see _ib_reload): without
         # parameters in the image, the text of a .txt with the same name goes into «Generation
         # Info». The docs said only that the box is emptied, as if the cleaning had failed.
         readme = repo_text("README.md")
         button = flat(readme.split('3. **"Delete metadata" button in the Image Browser**')[1].split("\n4. **")[0])
         self.assertIn("If a `.txt` file with the same name is next to the image", button)
         self.assertIn("can then show its text in *Generation Info*", button)
-        for fn in (self.mr.ib_delete_metadata, self.mr._ib_show_info_add, self.mr._ib_show_file):
+        for fn in (self.mr.ib_delete_metadata, self.mr._ib_show_info_add, self.mr._ib_reload):
             with self.subTest(fn=fn.__name__):
                 self.assertIn("«Generation Info»", flat(fn.__doc__))
                 self.assertIn("the text of a .txt with the same name", flat(fn.__doc__))
-        # Only the button gives the "Send to" buttons the clean image: after Batch from Directory
-        # they send the copy made when the image was selected, prompt included.
-        # So does another of its tabs (e.g. "All") where the same image was already selected: each has
-        # its own copy, and the button changes the one of the tab where it was clicked.
+        # The "Send to" buttons get the clean image in every tab of the Image Browser (see _ib_reload),
+        # but only in the browser tab where the cleaning was started.
         for name, text in (("README.md", flat(readme).replace("*", "")),
                            ("module docstring", flat(self.mr.__doc__).replace('"', ""))):
             with self.subTest(text=name):
-                self.assertNotIn("Send to buttons then send the clean image", text)
-                self.assertRegex(text, r"After Delete metadata,? the Image Browser's Send to buttons send the clean "
-                                       r"image in the Image Browser tab where it was clicked; after Batch from "
-                                       r"Directory, or in another of its tabs \(e\.g\. All\) [^.]*selected again")
+                self.assertRegex(text, r"When Delete metadata or Batch from Directory ends, the images selected in "
+                                       r"the tabs of the Image Browser are loaded again, so its Send to buttons "
+                                       r"send the clean image")
+                self.assertRegex(text, r"in another (one|browser tab) an image (that was )?already selected must "
+                                       r"be selected again first")
         entry = flat(repo_text("CHANGELOG.md").split("- The Image Browser's **Send to** buttons")[1]
                      .split("\n- ")[0]).replace("*", "")
-        self.assertIn("in the Image Browser tab where it was clicked", entry)
-        self.assertRegex(entry, r"After Batch from Directory, or in another of its tabs \(e\.g\. All\) [^.]*"
-                                r"selected again")
+        self.assertIn("after Delete metadata and Batch from Directory in overwrite mode, in every tab", entry)
+        self.assertRegex(entry, r"In another browser tab [^.]*selected again")
+        for text in (flat(readme).replace("*", ""), entry):  # Gradio 3 loses large messages
+            self.assertRegex(text, r"large image (\([^)]*\) )?(on AUTOMATIC1111|may not reach)[^.]*no image")
 
     def test_image_browser_click_while_another_image_is_being_cleaned(self):
         # Image A being cleaned (a large PNG: seconds), image B selected and the button clicked
@@ -11306,7 +11395,7 @@ class Settings(Base):
                     button, box = after[at:at + 2]  # the button and the message below it
                     values = {"Input directory": folder, "Include subfolders": recursive}
                     shown = []
-                    for call in button.events[0].calls:
+                    for call in button.events[0].calls[:2]:  # the third: see the Image Browser's tests
                         self.assertEqual(call.get("outputs"), [box])
                         shown.append(call["fn"](*[values[c.label] for c in call.get("inputs", [])]))
                     self.assertIn("Cleaning metadata", shown[0])
@@ -11324,7 +11413,7 @@ class Settings(Base):
         self.assertEqual([fn for fn in handlers if takes_progress(fn)], [])
         folder = os.path.dirname(self.path("in", "a.png"))
         gradient().save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=SECRET))
-        clean_dir = handlers[-1]  # Batch from Directory, the last step of the last button
+        clean_dir = handlers[-2]  # Batch from Directory, the last button (its last step: _dir_signal)
         self.assertIn("cleaned: 1", clean_dir(folder, False))
         self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "a.png"))
         # Gradio 4 (Forge Neo) has no such check: the progress bar stays.

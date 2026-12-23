@@ -501,11 +501,12 @@ versioning follows [SemVer](https://semver.org/).
   overwritten)." until the image was selected again. It now says "Nothing found in the image."
   until then (the Image Browser then shows "parameters" and "None" for the clean image).
 - The Image Browser's **Send to** buttons (*Send to extras*, *Send to img2img*, …) send the clean
-  image after **Delete metadata** in overwrite mode, in the Image Browser tab where it was
-  clicked: until the image was selected again they sent the copy made when it was selected, and
-  *Extras* wrote its prompt into the new file. After *Batch from Directory*, or in another of its
-  tabs (e.g. *All*) where the same image was already selected, the image must still be selected
-  again first. The Image Browser also reads the image's information again after the button: with a
+  image after **Delete metadata** and **Batch from Directory** in overwrite mode, in every tab of
+  the Image Browser (e.g. also in *All*): until the image was selected again they sent the copy made
+  when it was selected, and *Extras* wrote its prompt into the new file. In another browser tab than
+  the one where the cleaning was started, the image must still be selected again first; so must a
+  large image on AUTOMATIC1111 that does not reach the page again (no image is sent until then). The
+  Image Browser also reads the image's information again after the cleaning: with a
   `.txt` of the same name next to the image, *Generation Info* can show the text of that file.
 - The Image Browser **Delete metadata** button on an image in a format it does not clean (e.g.
   AVIF, SVG, a video) now says the image was NOT cleaned: it answered "Select a supported image
