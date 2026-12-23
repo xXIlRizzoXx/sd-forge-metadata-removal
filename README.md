@@ -197,9 +197,8 @@ modes**:
   (`upload_clean.png` next to `upload.png`).
 - **Overwrite the original image** → rewrites the file directly, no copies. What the cleaning
   removes besides the text (the colour profile, the print resolution, the layers of a
-  Photoshop TIFF or of a PSD with another name, the second image of a JPEG such as an Ultra
-  HDR gain map, the video of a Motion Photo: see *What is removed*) is then lost for good. The
-  file keeps
+  Photoshop TIFF, the second image of a JPEG such as an Ultra HDR gain map, the video of a
+  Motion Photo: see *What is removed*) is then lost for good. The file keeps
   its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
   It keeps its permissions too: on Windows an image readable only by you stays so, also while it
   is being cleaned, and one whose permissions cannot be given to the clean file (e.g. on some
@@ -328,11 +327,8 @@ below):
   keeps it.
 - **What a file holds next to its image**: only the image itself is written again. The
   **layers** of a TIFF saved with them by Photoshop (or by another editor that stores them
-  the same way), or of a Photoshop PSD file with another name (e.g. `.png`), are dropped and
-  the flattened image stays (a PSD saved without one, *Maximize Compatibility* off, or with a
-  channel that the web UI's image library does not read, e.g. the transparency of a grayscale
-  one, or of an RGB one that also holds a saved selection, is listed
-  as an error and left as it is); a JPEG that holds a second image
+  the same way) are dropped and the flattened image stays (a Photoshop PSD file is never
+  rewritten: see *What is kept*); a JPEG that holds a second image
   (**MPF**, e.g. the HDR gain map of an *Ultra HDR* phone photo, the second view of a 3D
   photo, a large preview) keeps only its main image, so an Ultra HDR photo shows in SDR (less
   bright) on an HDR screen; the short video of a **Motion Photo** (stored after the end of the
@@ -446,6 +442,11 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   of different sizes (e.g. a HEIC file with two photos saved as `.jpg`) cannot become an
   animation without cropping some: it is listed as an error and left as it is (with a `.tif`
   name each picture becomes a page).
+  A **Photoshop file** (PSD) with such a name (e.g. `.png`) is never rewritten: it would lose
+  any layers, and the web UI's image library does not always read its picture faithfully. It is
+  listed as an error and left as it is, metadata included: export it as a PNG or JPEG from a
+  photo editor and clean that image (do not use the PNG Info button for it: that one gets the
+  picture already read by the web UI, so its copy can look different).
   A HEIC or JXL image is opened only where the web UI has their plugin (Forge Neo): on
   AUTOMATIC1111 one saved as `.jpg` is listed as an error and left as it is.
 - The **file permissions** of a file that is rewritten (on Windows, who can open or change it);

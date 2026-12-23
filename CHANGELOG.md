@@ -125,15 +125,14 @@ versioning follows [SemVer](https://semver.org/).
   whose frames are kept as stored: it may display sideways. On AUTOMATIC1111 an AVIF whose
   rotation is stored only as a rotation box (as Forge Neo writes it) is cleaned as it is
   stored too, so it may display sideways: the AVIF plugin there does not read that box.
-- A **Photoshop file (PSD)** with two or more layers under another name (e.g. `.jpg` or
-  `.png`) is rewritten as its merged image: it always failed with "attempt to seek outside
-  sequence" and kept its metadata. A PSD saved without its merged image (*Maximize
-  Compatibility* off) is left as it is and listed as an error: only the blank image Photoshop
-  stores in its place could be written. So is a PSD with a channel that the web UI's image
-  library does not read (a grayscale one with transparency, an RGB one with transparency and a
-  saved selection): it was rewritten without its transparency and reported as cleaned, so in
-  overwrite mode the transparency was lost. A black and white one (*Bitmap* mode, e.g. a scan
-  or line art) no longer comes out as its negative.
+- A **Photoshop file (PSD)** with an image's name (e.g. `.jpg` or `.png`) is now always left as
+  it is and listed as an error that says what to do: export it as a PNG or JPEG from a photo
+  editor and clean that image. One with two or more layers already failed, with "attempt to seek
+  outside sequence". Most others were rewritten and reported as cleaned, but the web UI's image
+  library does not always read their picture faithfully: a saved selection became transparency,
+  the transparency of a grayscale file was lost, soft edges turned whitish, a black and white
+  file (*Bitmap* mode) came out as its negative, and one saved without its merged image
+  (*Maximize Compatibility* off) as a blank image. In overwrite mode the picture was then lost.
 - A file with several pictures of **different sizes** under another name (on Forge Neo e.g. a
   HEIC file with two photos saved as `.jpg` or `.png`) is left as it is and listed as an error: it
   was reported as cleaned, but named `.jpg`, `.webp`, `.bmp` or `.tif` only its first photo was

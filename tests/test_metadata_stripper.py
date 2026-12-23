@@ -36,7 +36,7 @@ import zlib
 from unittest import mock
 
 from PIL import (Image, ImageChops, ImageDraw, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin,
-                 PsdImagePlugin, TiffImagePlugin, features)
+                 TiffImagePlugin, features)
 
 import forge_stubs
 
@@ -3294,164 +3294,50 @@ class CoreCleaning(Base):
                     self.assertTrue(fills or unreadable or why == self.mr._BUDGET_ERROR, f"{name}: {why}")
         self.assertGreater(refused, 100)  # the huge frames are really there
 
-    def test_flat_psd_named_gif_still_cleans(self):
-        # A Photoshop file without layers saved as .gif is cleaned into a GIF. The image library
-        # numbers a PSD's frames from 1, so moving it to frame 0 fails: the frames of a still
-        # image are not visited.
-        w, h = 4, 3
-        src = self.path("in", "flat.gif")
-        with open(src, "wb") as fh:
-            fh.write(b"8BPS" + struct.pack(">H6xHIIHH", 1, 3, h, w, 8, 3) + struct.pack(">III", 0, 0, 0)
-                     + struct.pack(">H", 0) + bytes(range(w * h)) * 3)
-        with Image.open(src) as im:
-            self.assertEqual(im.format, "PSD")
-        dst = self.path("out", "flat.gif")
-        self.mr.strip_file(src, dst)
-        with Image.open(dst) as out:
-            self.assertEqual((out.format, out.size, getattr(out, "n_frames", 1)), ("GIF", (w, h), 1))
-
-    def layered_psd(self, layers, merged=None, grey=False, extra=()):
-        """A 6x4 Photoshop file of one colour, (200, 100, 50), whose layers have other colours.
-        merged: what its version resource says of the merged image (None: no such resource).
-        grey: a greyscale one, of the value 200. extra: the bytes of each further channel of the
-        merged image, its transparency first (the layers' number is then negative)."""
+    def photoshop_file(self, mode=3, planes=(200, 100, 50), bits=8, layers=0, version=1):
+        """A 6x4 Photoshop file with XMP. mode: 0 Bitmap, 1 greyscale, 3 RGB, 4 CMYK. planes: the value
+        of each channel of its merged image, any transparency or saved selection last. layers: their
+        number, negative when the first further channel is the transparency."""
         w, h = 6, 4
-        n_colours = 1 if grey else 3
-        records = b"".join(struct.pack(">4iH", 0, 0, h, w, n_colours)
-                           + b"".join(struct.pack(">hI", c, 2 + w * h) for c in range(n_colours))
-                           + b"8BIMnorm" + bytes((255, 0, 0, 0)) + struct.pack(">III", 12, 0, 0) + b"\x02L%d\0" % n
-                           for n in range(layers))
-        pixels = b"".join(struct.pack(">H", 0) + bytes([40 * n + 20 * c]) * (w * h)
-                          for n in range(layers) for c in range(n_colours))
-        info = struct.pack(">h", -layers if extra else layers) + records + pixels
-        info += b"\0" * (len(info) % 2)
+        record = (struct.pack(">4iH", 0, 0, h, w, 1) + struct.pack(">hI", 0, 2 + w * h) + b"8BIMnorm"
+                  + bytes((255, 0, 0, 0)) + struct.pack(">III", 12, 0, 0) + b"\x02L1\0")
+        info = (struct.pack(">h", layers) + record * abs(layers)
+                + (struct.pack(">H", 0) + bytes(w * h)) * abs(layers))
         section = struct.pack(">I", len(info)) + info + struct.pack(">I", 0) if layers else b""
+        xmp = SECRET_B + b"\0" * (len(SECRET_B) % 2)
+        resources = b"8BIM" + struct.pack(">HHI", 1060, 0, len(xmp)) + xmp
+        row = (w * bits + 7) // 8
+        return (b"8BPS" + struct.pack(">H6xHIIHH", version, len(planes), h, w, bits, mode) + struct.pack(">I", 0)
+                + struct.pack(">I", len(resources)) + resources
+                + struct.pack(">I" if version == 1 else ">Q", len(section)) + section
+                + struct.pack(">H", 0) + b"".join(bytes([v]) * (row * h) for v in planes))
 
-        def resource(number, data):
-            return b"8BIM" + struct.pack(">HHI", number, 0, len(data)) + data + b"\0" * (len(data) % 2)
-
-        resources = resource(1060, b"<x:xmpmeta>" + SECRET_B + b"</x:xmpmeta>")
-        if merged is not None:
-            resources += resource(1057, struct.pack(">I?", 1, merged) + bytes(8) + struct.pack(">I", 1))
-        return (b"8BPS" + struct.pack(">H6xHIIHH", 1, n_colours + len(extra), h, w, 8, 1 if grey else 3)
-                + struct.pack(">I", 0)
-                + struct.pack(">I", len(resources)) + resources + struct.pack(">I", len(section)) + section
-                + struct.pack(">H", 0) + b"".join(bytes([v]) * (w * h) for v in (200, 100, 50)[:n_colours])
-                + b"".join(extra))
-
-    def test_psd_with_layers_under_another_name_becomes_its_merged_image(self):
-        # The image library counts the layers of a Photoshop file as frames, numbered from 1: one with
-        # two layers or more was taken for an animation and always failed with "attempt to seek
-        # outside sequence", keeping its metadata.
-        formats = {".gif": "GIF", ".jpg": "JPEG", ".png": "PNG", ".tif": "TIFF", ".bmp": "BMP", ".webp": "WEBP"}
-        for layers in (0, 1, 2, 3):
-            for ext, fmt in formats.items():
-                src = self.path("in", "drawing" + ext)
-                with open(src, "wb") as fh:
-                    fh.write(self.layered_psd(layers, merged=True if layers == 3 else None))
-                with Image.open(src) as im:
-                    self.assertEqual((im.format, im.n_frames), ("PSD", layers))
-                for dst in (self.path("out", "drawing" + ext), src):  # a copy, then in place
-                    with self.subTest(dst, layers=layers):
-                        self.mr.strip_file(src, dst)
-                        self.assertNoSecret(dst)
-                        with Image.open(dst) as out:
-                            self.assertEqual((out.format, out.size, getattr(out, "n_frames", 1)), (fmt, (6, 4), 1))
-                            self.assertLess(mean_diff(out, Image.new("RGB", (6, 4), (200, 100, 50))), 4)
-
-    def test_psd_saved_without_its_merged_image_is_refused(self):
-        # Photoshop without "Maximize Compatibility" writes a blank placeholder instead of the merged
-        # image, and says so in the version resource: overwrite mode would leave only the placeholder.
-        for layers in (1, 2):
-            with self.subTest(layers=layers):
-                src = self.path("lib", "drawing.png")
-                with open(src, "wb") as fh:
-                    fh.write(self.layered_psd(layers, merged=False))
-                before = raw(src)
-                with self.assertRaisesRegex(ValueError, "without its merged image"):
-                    self.mr.strip_file(src, src)
-                self.assertEqual(raw(src), before)
-                self.assertEqual(os.listdir(os.path.dirname(src)), ["drawing.png"])
-
-    def test_psd_with_a_channel_the_image_library_does_not_read_is_refused(self):
-        # Pillow reads the transparency of a Photoshop file only when it has exactly four channels
-        # (RGB and one more): a greyscale one with transparency, or an RGB one with transparency and
-        # a saved selection, was rewritten fully opaque and reported as cleaned.
-        see_through, selection = (bytes(12) + b"\xff" * 12), bytes(range(24))
-        cases = {"grey": (True, (see_through,)), "rgb": (False, (see_through, selection))}
-        for name, (grey, extra) in cases.items():
-            for layers in (0, 1, 2):
-                for ext in (".png", ".gif", ".tif"):
-                    with self.subTest(name, layers=layers, ext=ext):
-                        src = self.path(f"{name}{layers}{ext[1:]}", "drawing" + ext)
-                        with open(src, "wb") as fh:
-                            fh.write(self.layered_psd(layers, grey=grey, extra=extra))
-                        with Image.open(src) as im:
-                            self.assertEqual((im.format, im.mode), ("PSD", "L" if grey else "RGB"))
-                        before = raw(src)
-                        with self.assertRaisesRegex(ValueError, "Photoshop file with an extra channel"):
-                            self.mr.strip_file(src, src)
-                        self.assertEqual(raw(src), before)
-                        self.assertEqual(os.listdir(os.path.dirname(src)), ["drawing" + ext])
-        # The ones Pillow reads whole are still cleaned: greyscale, and RGB with its transparency.
-        for grey, extra, mode in ((True, (), "L"), (False, (see_through,), "RGBA")):
-            for layers in (0, 1, 2):
-                with self.subTest(mode, layers=layers):
-                    src = self.path("in", "drawing.png")
-                    with open(src, "wb") as fh:
-                        fh.write(self.layered_psd(layers, grey=grey, extra=extra))
-                    self.mr.strip_file(src, src)
-                    self.assertNoSecret(src)
-                    with Image.open(src) as out:
-                        self.assertEqual((out.format, out.mode, out.size), ("PNG", mode, (6, 4)))
-                        if extra:
-                            self.assertEqual(out.getchannel("A").tobytes(), see_through)
-
-    def test_bitmap_psd_keeps_its_black_and_white(self):
-        # A Photoshop file in Bitmap mode (1 bit per pixel) stores black as 1, which Pillow reads as
-        # white: under another name (e.g. a scan named .png) it was rewritten as its negative.
-        w, h = 20, 4  # not a multiple of 8: each row ends with unused bits
-        row = b"\xff\xc0\x00"  # 10 black pixels, then 10 white ones
-        resource = b"8BIM" + struct.pack(">HHI", 1060, 0, len(SECRET_B)) + SECRET_B + b"\0" * (len(SECRET_B) % 2)
-        head = (b"8BPS" + struct.pack(">H6xHIIHH", 1, 1, h, w, 1, 0)
-                + struct.pack(">II", 0, len(resource)) + resource + struct.pack(">I", 0))
-        bodies = {"raw": struct.pack(">H", 0) + row * h,
-                  "packbits": struct.pack(">H", 1) + struct.pack(">H", 4) * h + (b"\x02" + row) * h}
-        expected = bytes(([0] * 10 + [255] * 10) * h)
-
-        def check(path, lossy=False):
-            self.assertNoSecret(path)
-            with Image.open(path) as out:
-                self.assertEqual(out.size, (w, h))
-                got = out.convert("L").tobytes()
-            if lossy:
-                self.assertLess(max(abs(a - b) for a, b in zip(got, expected)), 40)
-            else:
-                self.assertEqual(got, expected)
-
-        for name, body in bodies.items():
-            for ext in (".png", ".jpg", ".tif", ".gif", ".bmp", ".webp"):
+    def test_photoshop_file_under_another_name_is_left_as_it_is(self):
+        # The image library reads only the merged image of a Photoshop file, and not faithfully: a saved
+        # selection became transparency, the transparency of a greyscale one was lost, soft edges kept
+        # the white they are stored blended with, a Bitmap one came out as its negative. Its layers would
+        # go too. Every one is refused, also those that library cannot open, before it sees them.
+        files = {"grey": (1, (200,)), "rgb": (3, (200, 100, 50)), "selection": (3, (200, 100, 50, 0)),
+                 "rgb 2 layers": (3, (200, 100, 50), 8, 2), "transparent": (3, (227, 177, 152, 128), 8, -1),
+                 "grey transparent": (1, (200, 128), 8, -2), "cmyk": (4, (255, 155, 55, 255)),
+                 "bitmap": (0, (255,), 1), "16 bits": (3, (200, 100, 50), 16),
+                 "large document": (3, (200, 100, 50), 8, 0, 2)}
+        for name, args in files.items():
+            data = self.photoshop_file(*args)
+            for ext in (".png", ".jpg", ".webp", ".gif", ".tif", ".bmp"):
                 src = self.path(name, "drawing" + ext)
                 with open(src, "wb") as fh:
-                    fh.write(head + body)
-                with Image.open(src) as im:
-                    self.assertEqual((im.format, im.mode), ("PSD", "1"))
-                for dst in (self.path("out", name + ext), src, src):  # a copy, in place, then again
-                    with self.subTest(dst):
-                        self.mr.strip_file(src, dst)
-                        check(dst, lossy=ext in (".jpg", ".webp"))
-        # An image library that reads such a file right is not corrected.
-        real = PsdImagePlugin._maketile
-
-        def right(*args):
-            return [t._replace(args="1;I") if hasattr(t, "_replace") else t[:3] + ("1;I",) for t in real(*args)]
-
-        src = self.path("later", "drawing.png")
-        with open(src, "wb") as fh:
-            fh.write(head + bodies["raw"])
-        with mock.patch.object(PsdImagePlugin, "_maketile", right):
-            self.mr.strip_file(src, src)
-        check(src)
+                    fh.write(data)
+                out = self.path("out", "drawing" + ext)
+                for dst in (src, out):  # in place, then a copy
+                    with self.subTest(name, dst=dst):
+                        with mock.patch.object(Image, "open", side_effect=AssertionError("opened")), \
+                                self.assertRaisesRegex(ValueError, "Photoshop file .*Export it as a PNG or JPEG"):
+                            self.mr.strip_file(src, dst)
+                        self.assertEqual(raw(src), data)
+                        self.assertEqual(os.listdir(os.path.dirname(src)), ["drawing" + ext])
+                        self.assertEqual(os.listdir(os.path.dirname(out)), [])
+                os.remove(src)
 
     def test_pictures_of_different_sizes_are_not_written_as_an_animation(self):
         # A HEIC file with several photos (Forge Neo) under another name: Pillow counts them as
@@ -9094,7 +8980,7 @@ class UploadsAndButtons(Base):
         gradient(size=(16, 16)).save(png, format="PNG", pnginfo=png_info(parameters=SECRET))
         png = png.getvalue()
         icon = struct.pack("<3H4B2H2I", 0, 1, 1, 16, 16, 0, 0, 1, 24, len(png), 22) + png
-        for fmt, data in (("PSD", CoreCleaning.layered_psd(self, 0)), ("ICO", icon)):
+        for fmt, data in (("PSD", CoreCleaning.photoshop_file(self)), ("ICO", icon)):
             with self.subTest(fmt):
                 self.assertIn(SECRET_B, data)
                 self.opts.mr_output_mode = self.mr.MODE_COPY
@@ -9107,8 +8993,13 @@ class UploadsAndButtons(Base):
                 self.assertIn("<code>a_clean.png</code>", self.mr.clean_directory(folder, False))
                 _, status = self.mr.ib_delete_metadata(own)
                 self.assertNotIn("already a clean copy", status)
-                self.assertNoSecret(os.path.join(folder, "a_clean_clean.png"))
-                self.assertEqual(self.mr._removable_metadata(os.path.join(folder, "a_clean_clean.png")), [])
+                copied = os.path.join(folder, "a_clean_clean.png")
+                if fmt == "PSD":  # never rewritten: the button says why
+                    self.assertIn("Photoshop file", status)
+                    self.assertFalse(os.path.exists(copied))
+                else:
+                    self.assertNoSecret(copied)
+                    self.assertEqual(self.mr._removable_metadata(copied), [])
                 # Its original appears: the file is still the user's own.
                 gradient().save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=SECRET))
                 report = self.mr.clean_directory(folder, False)
@@ -9122,7 +9013,12 @@ class UploadsAndButtons(Base):
                     fh.write(data)
                 _, status = self.mr.ib_delete_metadata(kept)
                 self.assertNotIn("is already in the dedicated folder", status)
-                self.assertNoSecret(os.path.join(os.path.dirname(kept), fmt + "_1.png"))
+                copied = os.path.join(os.path.dirname(kept), fmt + "_1.png")
+                if fmt == "PSD":
+                    self.assertIn("Photoshop file", status)
+                    self.assertFalse(os.path.exists(copied))
+                else:
+                    self.assertNoSecret(copied)
                 self.assertEqual(raw(kept), data)
 
     def test_image_browser_button_does_not_decode_an_image_over_the_size_limit(self):

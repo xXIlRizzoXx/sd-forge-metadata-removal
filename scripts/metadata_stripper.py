@@ -139,7 +139,7 @@ three modes (an unknown value counts as the default):
     nor in the overwrite one: Batch from Directory and the Image Browser button treat it as
     any other folder.
   - "Overwrite the original image": what the cleaning removes besides the text (the colour
-    profile, the dpi, the layers of a Photoshop TIFF or of a PSD with another name, the second
+    profile, the dpi, the layers of a Photoshop TIFF, the second
     image of a JPEG, the video of a Motion Photo: see the list of what is removed, below) is lost for good. A
     <name>.txt next to an image that still holds the prompt (the web UI's "save_txt" file)
     is reported, never deleted (through a file symlink, also the one next to the image it
@@ -211,9 +211,8 @@ the pixels, see below):
           and a TIFF's resolution tags are not written again (a BMP gets the usual 96 dpi):
           a 300 dpi scan comes out without its stated resolution; in overwrite mode it is lost.
   - What a file holds next to its image : only the image is written again. The layers of a
-          TIFF saved with them by Photoshop (tag 37724) or of a PSD with another name (e.g. .png)
-          are dropped, the flattened image stays (a PSD saved without one, or with a channel
-          that Pillow does not read, is refused);
+          TIFF saved with them by Photoshop (tag 37724) are dropped, the flattened image stays (a
+          Photoshop file, PSD, with an image's name, e.g. .png, is refused: see _open_unmapped);
           a JPEG with a second image (MPF: the HDR gain map of an Ultra HDR phone photo, the
           second view of a 3D photo) keeps its main image only; the video of a Motion Photo
           (after the end of the JPEG) is removed. In overwrite mode they are lost.
@@ -298,9 +297,10 @@ its depth):
   - The real format of a file whose name says otherwise (e.g. a PNG named .jpg; one in a
     format not written here, e.g. an AVIF or ICO named .jpg, follows its name, or becomes a
     PNG where that would lose its transparency or frames, e.g. half-transparent pixels under
-    a GIF name; one with several pictures of different sizes, e.g. a HEIC with two photos on
-    Forge Neo (AUTOMATIC1111 opens no HEIC), is listed as an error and left as it is, unless
-    its name is a TIFF one), and the permissions of a file that is rewritten.
+    a GIF name; a Photoshop file, PSD, is reported as an error and left as it is; one with
+    several pictures of different sizes, e.g. a HEIC with two photos on Forge Neo (AUTOMATIC1111
+    opens no HEIC), is listed as an error and left as it is, unless its name is a TIFF one), and
+    the permissions of a file that is rewritten.
 
 Dependencies: only Pillow, already included in Forge. No extra install (videos
 use the ffmpeg the web UI itself needs to write them).
@@ -456,11 +456,9 @@ _CHANGED_ERROR = ("the image was changed or replaced while it was being cleaned:
                   "is, clean it again")
 _APNG_DEEP_ERROR = ("16-bit animated PNG: its frames cannot be rewritten here without losing their "
                     "bit depth, so it is left as it is")
-_PSD_UNMERGED_ERROR = ("Photoshop file saved without its merged image (\"Maximize Compatibility\" off): "
-                       "only a blank one could be written, so it is left as it is")
-_PSD_CHANNEL_ERROR = ("Photoshop file with an extra channel (e.g. its transparency, or a saved selection) that the "
-                      "image library of this web UI does not read: it cannot be rewritten here without losing it, "
-                      "so it is left as it is")
+_PSD_ERROR = ("Photoshop file (PSD), whatever its name says: rewritten here it would lose any layers and its "
+              "picture could change, so it is left as it is, metadata included. Export it as a PNG or JPEG from "
+              "a photo editor and clean that image")
 _FRAME_SIZES_ERROR = ("file with several pictures of different sizes (e.g. a HEIC file with more than one photo): "
                       "they cannot be written as the frames of one animation without cropping some, so it is left "
                       "as it is")
@@ -1223,21 +1221,6 @@ def _orientation_turn(im: Image.Image):
         return None
 
 
-def _psd_unmerged(im: Image.Image) -> bool:
-    """True for a Photoshop file saved without its merged image ("Maximize Compatibility" off): its
-    version resource says so (the byte after its number), and a blank image stands in its place."""
-    return any(r[0] == 1057 and r[2][4:5] == b"\0" for r in getattr(im, "resources", None) or ())
-
-
-def _psd_channel_lost(im: Image.Image, path: str) -> bool:
-    """True for a Photoshop file that stores more channels than Pillow reads: it skips, without a
-    word, the transparency of a greyscale one, and of an RGB one that also holds a saved selection
-    (it reads a fourth channel only when there is no fifth)."""
-    with open(path, "rb") as fh:
-        head = fh.read(14)  # its last two bytes: the number of channels
-    return int.from_bytes(head[12:14], "big") > len(im.getbands())
-
-
 # Linux/macOS: files have permission bits (Windows only a read-only flag, which must not be
 # copied onto a temporary file).
 _POSIX = os.name == "posix"
@@ -1423,7 +1406,13 @@ def _keep_file_dates(tmp: str, st) -> None:
 def _open_unmapped(fh, path: str) -> Image.Image:
     """Image.open of an open file object, never by name: Pillow then does not memory-map the file
     (see strip_file; Pillow 12 also decodes a mapped TIFF page turned by an EXIF Orientation of
-    5-8 into scrambled pixels). A file it cannot read is named by its path, as by name."""
+    5-8 into scrambled pixels). A file it cannot read is named by its path, as by name.
+    A Photoshop file, under any name, raises ValueError before Pillow sees it: Pillow reads only a
+    preview of it, and not a faithful one (a saved selection becomes transparency, soft edges keep
+    the white they were blended with, some channels and the look of some modes are lost)."""
+    if fh.read(4) == b"8BPS":
+        raise ValueError(_PSD_ERROR)
+    fh.seek(0)
     try:
         return Image.open(fh)
     except Image.UnidentifiedImageError:
@@ -1446,9 +1435,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     behind it (see _tiff_photo_lost), a grey one whose values would change sign (see
     _tiff_sign_lost), an RLE-compressed BMP that Pillow 9.5 misreads (see _bmp_rle_misread) and a
     TIFF that mixes float
-    pages whose zero is white with pages it cannot be written with, and a PSD under another name
-    that was saved without its merged image (see _psd_unmerged) or with a channel that Pillow does
-    not read (see _psd_channel_lost). So does a file with pictures of different sizes (a HEIC one
+    pages whose zero is white with pages it cannot be written with, and every Photoshop file, under
+    any name (see _open_unmapped). So does a file with pictures of different sizes (a HEIC one
     with several photos, under another name), unless it becomes a TIFF: the frames of an animation
     have one size. The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
@@ -1490,12 +1478,6 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
         for tile in getattr(im, "tile", None) or ():  # (decoder, box, offset, args), until loaded
             if tile[0] == "bmp_rle" and not _bmp_rle_reader_ok() and _bmp_rle_misread(src_path, tile[2], tile[3][1]):
                 raise ValueError(_BMP_RLE_ERROR)
-        if im.format == "PSD" and _psd_unmerged(im):
-            raise ValueError(_PSD_UNMERGED_ERROR)
-        if im.format == "PSD" and _psd_channel_lost(im, src_path):
-            raise ValueError(_PSD_CHANNEL_ERROR)
-        # A PSD in Bitmap mode stores black as 1: read by Pillow as plain "1" (not "1;I"), it is a negative.
-        psd_negative = im.format == "PSD" and im.mode == "1" and any(t[3] == "1" for t in im.tile)
         im.load()
         src_format = im.format
         # Written in its real format: converting a mislabeled file by its name would drop
@@ -1507,8 +1489,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             # 32-bit TGA or ICO) loses nothing in a JPEG, and as a PNG it would be several times the size.
             see_through = "transparency" in im.info or (
                 im.mode in ("RGBA", "LA", "PA") and im.getchannel("A").getextrema()[0] < 255)
-            # The "frames" of a PSD are its layers (numbered from 1): opened, it is their merged image.
-            animated = src_format != "PSD" and getattr(im, "n_frames", 1) > 1
+            animated = getattr(im, "n_frames", 1) > 1
             # A GIF keeps only fully see-through or fully opaque pixels: half-transparent ones
             # (e.g. the soft edge of an AVIF sticker named .gif) would become opaque. Every frame
             # of an animation is looked at: a fade can start from an opaque one.
@@ -1517,7 +1498,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 count = getattr(im, "n_frames", 1) if animated else 1
                 budget = _MAX_ANIM_TOTAL_PIXELS
                 for i in range(count if count <= _MAX_FRAMES else 0):  # more are refused below
-                    if count > 1:  # a still image is not moved (a PSD has no frame 0)
+                    if count > 1:  # a still image is not moved
                         im.seek(i)
                     budget -= im.size[0] * im.size[1]
                     if count > 1 and budget < 0:  # refused below too (_clean_frames)
@@ -1543,9 +1524,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             qtables = {i: qtables[n] for i, n in enumerate(used)}
         sampling = _jpeg_sampling(im) if qtables else -1
         progressive = bool(qtables) and bool(im.info.get("progressive") or im.info.get("progression"))
-        # An MPO (phone JPEG with a second MPF image) is written as its primary image only, a PSD
-        # (one with another name) as its merged image, without the layers.
-        is_anim = (src_format not in ("MPO", "PSD") and getattr(im, "is_animated", False)
+        # An MPO (phone JPEG with a second MPF image) is written as its primary image only.
+        is_anim = (src_format != "MPO" and getattr(im, "is_animated", False)
                    and getattr(im, "n_frames", 1) > 1)
         if is_anim:
             if src_format == "PNG" and (_png16_colour(src_path) or _png_grey_depth(src_path) == 16):
@@ -1585,9 +1565,6 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             if src_format == "TIFF" and _tiff_sign_lost(im):
                 raise ValueError(_TIFF_SIGN_ERROR)
             clean = _clean_page(im)
-            if psd_negative:
-                from PIL import ImageChops
-                clean = ImageChops.invert(clean)
             key = clean.info.get("transparency")
             depth = _png_grey_depth(src_path) if src_format == "PNG" and isinstance(key, int) else 0
             if depth in (1, 2, 4):
@@ -4521,7 +4498,7 @@ def ib_delete_metadata(img_file_name):
         what = f" <code>{html.escape(name)}</code>" if name else ""
         # Other errors: "see console", which has their traceback.
         why = (_why(e) if _long_path_error(e) or isinstance(e, MemoryError)
-               or str(e) in (_GONE_ERROR, _CHANGED_ERROR) else "")
+               or str(e) in (_GONE_ERROR, _CHANGED_ERROR, _PSD_ERROR) else "")
         if why:
             return gr.update(), _msg(f"{what.strip()} was NOT cleaned: {html.escape(why)}.", "err")
         return gr.update(), _msg(f"Error while cleaning{what} (see console).", "err")
