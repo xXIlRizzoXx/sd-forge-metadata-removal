@@ -214,7 +214,13 @@ modes**:
   parameters of the rewritten images, and the text of the rows removed from its database is
   overwritten in the file, which is then compacted so that no older copy of that text stays
   in it either (if the database is busy, the console says so: older copies may stay until it
-  is compacted). The copies of the images shown in the Image Browser's gallery that the web
+  is compacted). Only the rows under the image's current path are removed: when an image was
+  moved, renamed or deleted after the Image Browser had listed it (its own buttons that move
+  images included), the rows of its old path stay in that database (`wib.sqlite3` in the
+  images-browser extension's folder), prompt included. Its *Rebuild exif cache* does not remove them:
+  to be rid of them, delete that file with the web UI closed (the Image Browser's rankings and
+  saved directories are lost with it).
+  The copies of the images shown in the Image Browser's gallery that the web
   UI keeps in its temporary folder (`GRADIO_TEMP_DIR`, or e.g. `tmp\gradio` in the web UI
   folder, see the note below) are not touched.
 
@@ -341,8 +347,9 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   other kinds (not 1 to 8-bit grayscale ones), which cannot be written together. A 12-bit
   grayscale TIFF is rewritten with 16 bits per sample (every shade is kept). A palette image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
   TIFF, is rewritten in full colour (RGB, or RGBA when it has transparency): its pixels stay
-  the same (on AUTOMATIC1111 some RLE-compressed BMP files, a rare kind, are instead listed as an
-  error and left as they are, because the image library there reads them with wrong pixels), but the
+  the same (some RLE-compressed BMP files, a rare kind, are instead listed as an error and left as
+  they are: on both web UIs one that the image library cannot read whole, e.g. with an empty row or
+  an end before the last row, and on AUTOMATIC1111 also one that it reads with wrong pixels), but the
   file may grow (a PNG often about twice its size, much more for one with
   few colours or very varied pixels; an 8-bit BMP about three times), and in overwrite mode
   its smaller palette form is lost, so clean such files into the dedicated folder or as a

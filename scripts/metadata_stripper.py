@@ -150,7 +150,9 @@ three modes (an unknown value counts as the default):
     console): those names still lead to the old file. The Image Browser's
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones
     (the text of its removed database rows is overwritten in the file, and the file is then
-    compacted so that no older copy of that text stays in it; a busy database is logged).
+    compacted so that no older copy of that text stays in it; a busy database is logged). The
+    rows of an image moved, renamed or deleted after the Image Browser had listed it stay in
+    that database under its old path, prompt included.
 Single Image, Batch Process and the PNG Info button work on uploads: they always save
 into the dedicated folder, under the name the web UI gave the upload. The web UI keeps each
 uploaded file, metadata included, in its temporary upload folder: GRADIO_TEMP_DIR if it is
@@ -227,7 +229,8 @@ its depth):
     is rewritten in full colour, RGB or RGBA, with the same pixels (on AUTOMATIC1111 an
     RLE-compressed BMP that skips pixels, or that has 4 bits per pixel and a run of an odd number
     of single pixels, which Pillow 9.5 misreads, is instead reported as an error and left as it
-    is), so it may grow: a PNG often
+    is, as is on both web UIs one that Pillow cannot read whole, e.g. with an empty row or an end
+    before the last row), so it may grow: a PNG often
     about twice, much more for one with few colours or very varied pixels; an 8-bit BMP about
     three times; and in overwrite mode its palette form is lost; every TIFF, palette or not,
     is rewritten with LZW compression, so one saved with another compression, ZIP/Deflate,

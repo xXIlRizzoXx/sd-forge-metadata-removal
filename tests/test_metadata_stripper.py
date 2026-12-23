@@ -1723,6 +1723,35 @@ class CoreCleaning(Base):
                     self.assertIn(f"cleaned: {len(whole)} — errors: {len(cases)}", report)
                     self.assertIn("RLE-compressed BMP", report)
 
+    def test_rle_bmp_the_library_cannot_read_whole_is_left_as_it_is(self):
+        # A row written only as its end, or data that ends before the last row, fails to load on both
+        # hosts. The CHANGELOG said that every RLE-compressed BMP not misread is cleaned.
+        for name, bits, data in (("empty-row.bmp", 8, [6, 3, 0, 0, 0, 0, 6, 5, 0, 1]),
+                                 ("empty-row-4.bmp", 4, [6, 0x33, 0, 0, 0, 0, 6, 0x55, 0, 1]),
+                                 ("ends-early.bmp", 8, [6, 3, 0, 0, 6, 5, 0, 1])):
+            src = self.path("rle-short", name)
+            with open(src, "wb") as fh:
+                fh.write(bmp_rle(bits, (6, 3), bytes(data)))
+            before = raw(src)
+            for dst in (self.path("rle-short_out", name), src):  # a copy, then in place
+                with self.subTest(name, dst=dst):
+                    with self.assertRaises((OSError, ValueError)):
+                        self.mr.strip_file(src, dst)
+                    self.assertTrue(raw(src) == before, "the file was rewritten")
+                    self.assertEqual(os.path.exists(dst), dst == src)
+        found = 0
+        for name, text in (("README.md", repo_text("README.md")),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                           ("module docstring", self.mr.__doc__)):
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if "RLE-compressed BMP" in block:
+                    found += 1
+                    self.assertNotIn("Other RLE-compressed BMP files are cleaned.", block, name)
+                    self.assertIn("an empty row", block, name)
+                    self.assertIn("both web UIs", block, name)
+        self.assertGreaterEqual(found, 3)
+
     def test_multipage_tiff_pages_are_turned_by_their_orientation(self):
         # AUTOMATIC1111 (Pillow 9.5) turns a TIFF page by its EXIF Orientation only when it decodes
         # it, which changes its size: every multi-page TIFF with Orientation 5-8 failed with "images
@@ -10797,6 +10826,24 @@ class PublicTexts(Base):
                     self.assertIn("AUTOMATIC1111", block, name)
                     self.assertIn('"All files"', block, name)
         self.assertGreaterEqual(found, 3)
+
+    def test_docs_say_the_image_browser_keeps_the_rows_of_an_image_moved_before_the_cleaning(self):
+        # The Image Browser moves an image without touching its database: the rows of the old path
+        # keep the prompt, and only those of the path being rewritten are removed. The docs said
+        # that no older copy of that text stays in the database.
+        found = 0
+        for name, text in (("README.md", repo_text("README.md")),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                           ("module docstring", self.mr.__doc__)):
+            for block in text_blocks(text):
+                block = " ".join(block.split())
+                if "Image Browser" in block and "compacted" in block:
+                    found += 1
+                    self.assertRegex(block, r"moved, renamed or deleted .*old path", name)
+                    if name == "README.md":  # what removes them, and the button that does not
+                        self.assertIn("`wib.sqlite3`", block)
+                        self.assertIn("*Rebuild exif cache* does not remove them", block)
+        self.assertEqual(found, 3)
 
 
 if __name__ == "__main__":

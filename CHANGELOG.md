@@ -145,7 +145,9 @@ versioning follows [SemVer](https://semver.org/).
 - On AUTOMATIC1111, an **RLE-compressed BMP** that the image library there misreads (one that skips
   pixels, or has 4 bits per pixel and a run of an odd number of single pixels) is left as it is and
   listed as an error: it was rewritten with wrong pixels, at times almost blank, and reported as
-  cleaned, so in overwrite mode the image was lost. Other RLE-compressed BMP files are cleaned.
+  cleaned, so in overwrite mode the image was lost. On both web UIs, one that the image library
+  cannot read whole (e.g. with an empty row or an end before the last row) is still listed as an
+  error and left as it is.
 - A **16-bit animated PNG** (e.g. exported by a video tool) is left as it is and listed as an
   error too: its frames were rewritten with 8 bits per sample (and an alpha channel) and
   reported as cleaned. A 16-bit PNG with a single frame keeps its 16 bits. The text at the
@@ -387,7 +389,9 @@ versioning follows [SemVer](https://semver.org/).
   a text editor still finds it), and the file is then compacted (`VACUUM`), which also removes
   the older copies of that text SQLite had already left there (pages it reorganised while the
   Image Browser wrote its rows, rows it deleted and wrote again on *Rebuild exif cache*). A
-  busy database is left as it is and the console says so.
+  busy database is left as it is and the console says so. The rows of an image moved, renamed or
+  deleted after the Image Browser had listed it stay there under its old path, prompt included
+  (the README says how to be rid of them).
 - **Copy mode**: images whose name ends with the copy suffix, skipped as clean copies, are
   now counted in the summary, and one that still holds metadata a new cleaning would remove
   while its original is not next to it is named (it was never mentioned); a folder holding
