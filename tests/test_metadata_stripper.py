@@ -3662,7 +3662,8 @@ class AutoClean(Base):
         # also while a generation runs (Agent Scheduler's Save and Zip, "Load from" in the Extensions
         # tab): from then on the images saved without the job's p (SD Upscale's "Save to Extras",
         # PiD, the copy of the init image) kept the prompt, without a warning.
-        task = forge_stubs.progress
+        task, lock = forge_stubs.progress, forge_stubs.call_queue.queue_lock._lock
+        lock.acquire()  # held by the web UI for the whole generation
         self.start_job()
         task.current_task = "task(1)"
         p, script = self.make_p(True)
@@ -3685,6 +3686,7 @@ class AutoClean(Base):
         self.assertIn(SECRET_B, raw(path))
         # Nor is one made once the generation is over, or on a host without modules.progress.
         task.current_task = None
+        lock.release()
         path = self.out("extras-images", "00003.png")
         ForgeSave(self.mr)(gradient(), path, None)
         self.assertIn(SECRET_B, raw(path))
@@ -3695,6 +3697,42 @@ class AutoClean(Base):
             self.assertIn(SECRET_B, raw(path))
             self.start_job()
             path = self.out("extras-images", "00005.png")
+            ForgeSave(self.mr)(gradient(), path, None)
+            self.assertNoSecret(path)
+
+    def test_save_without_p_after_an_api_generation_that_failed_is_untouched(self):
+        # The API of both hosts skips finish_task when the generation stops with an error: the id of
+        # its task stays until the next generation. A rating given meanwhile in the Image Browser
+        # ("Save ranking in image's pnginfo" on), from the same worker thread, then lost the prompt
+        # of the user's own image.
+        task, queue = forge_stubs.progress, forge_stubs.call_queue
+        with queue.queue_lock._lock:
+            self.start_job()
+            task.current_task = "task(1)"
+            p, script = self.make_p(True)
+            path = self.out("extras-images", "00000.png")
+            ForgeSave(self.mr)(gradient(), path, None)
+            self.assertNoSecret(path)
+            self.end_job()
+        path = self.out("library", "photo.png")
+        ForgeSave(self.mr)(gradient(), path, None)
+        self.assertIn(SECRET_B, raw(path))
+        self.assertIsNone(self.mr._running_job_p())
+        # A host whose lock is a plain threading.Lock.
+        queue.queue_lock = threading.Lock()
+        path = self.out("library", "photo2.png")
+        ForgeSave(self.mr)(gradient(), path, None)
+        self.assertIn(SECRET_B, raw(path))
+        with queue.queue_lock:
+            self.assertIs(self.mr._running_job_p(), p)
+        # Where the lock cannot be read the task id alone decides: no prompt of a running job escapes.
+        queue.queue_lock = object()
+        path = self.out("extras-images", "00001.png")
+        ForgeSave(self.mr)(gradient(), path, None)
+        self.assertNoSecret(path)
+        with mock.patch.dict(sys.modules, {"modules.call_queue": None}), \
+                mock.patch.object(forge_stubs.modules, "call_queue", None):
+            path = self.out("extras-images", "00002.png")
             ForgeSave(self.mr)(gradient(), path, None)
             self.assertNoSecret(path)
 

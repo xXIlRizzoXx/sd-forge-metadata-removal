@@ -2536,15 +2536,24 @@ def _job_running() -> bool:
     """True while the web UI runs a job. Its state alone does not tell: wrap_gradio_call, on both
     hosts, empties job and job_count at the end of every button it wraps, also while a generation
     runs (e.g. Agent Scheduler's Save, "Load from" in the Extensions tab). It leaves alone the id
-    of the running task, which the UI, the API and Agent Scheduler set and clear."""
+    of the running task, which the UI, the API and Agent Scheduler set and clear. The API does not
+    clear it when the generation stops with an error: it counts only while the lock they all hold
+    for the whole generation is taken."""
     state = getattr(shared, "state", None)
     if getattr(state, "job", None) or getattr(state, "job_count", 0):
         return True
     try:
         from modules import progress
-        return getattr(progress, "current_task", None) is not None
+        if getattr(progress, "current_task", None) is None:
+            return False
     except Exception:
         return False
+    try:
+        from modules.call_queue import queue_lock
+        # Both hosts' FIFOLock keeps a threading.Lock inside; it has no locked() of its own.
+        return bool(getattr(queue_lock, "_lock", queue_lock).locked())
+    except Exception:  # a host without that lock: rather clean one image too many than leave a prompt
+        return True
 
 
 def _running_job_p():

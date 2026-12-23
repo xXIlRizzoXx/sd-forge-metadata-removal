@@ -22,6 +22,7 @@ import importlib.util
 import os
 import string
 import sys
+import threading
 import types
 
 EXT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -198,6 +199,10 @@ script_loading = types.ModuleType("modules.script_loading")
 images = types.ModuleType("modules.images")
 progress = types.ModuleType("modules.progress")
 progress.current_task = None  # the id of the generation that is running (UI, API, Agent Scheduler)
+call_queue = types.ModuleType("modules.call_queue")
+# The lock held for a whole generation (the hosts' FIFOLock, of which only the inner lock is
+# modelled); load_extension makes a new, free one.
+call_queue.queue_lock = types.SimpleNamespace(_lock=threading.Lock())
 images.FilenameGenerator = FilenameGenerator
 script_loading.loaded_scripts = {}  # script path -> module of every script the web UI loaded
 shared.opts, shared.OptionInfo, shared.state, shared.cmd_opts = OPTS, OptionInfo, STATE, CMD_OPTS
@@ -209,7 +214,7 @@ for _cb in ("on_image_saved", "on_before_image_saved", "on_ui_tabs", "on_ui_sett
             (lambda name: lambda fn: REGISTERED.setdefault(name, []).append(fn))(_cb))
 modules.shared, modules.scripts, modules.script_callbacks = shared, scripts, script_callbacks
 modules.script_loading = script_loading
-modules.images, modules.progress = images, progress
+modules.images, modules.progress, modules.call_queue = images, progress, call_queue
 
 
 def load_extension(images_root: str, gradio_version: str = "4.40.0"):
@@ -224,6 +229,7 @@ def load_extension(images_root: str, gradio_version: str = "4.40.0"):
         "modules.script_loading": script_loading,
         "modules.images": images,
         "modules.progress": progress,
+        "modules.call_queue": call_queue,
     })
     for key in list(vars(OPTS)):
         if key != "_infos":
@@ -231,6 +237,7 @@ def load_extension(images_root: str, gradio_version: str = "4.40.0"):
     OPTS._infos.clear()
     STATE.job, STATE.job_timestamp, STATE.job_count, STATE.time_start = "", "0", 0, None
     progress.current_task = None
+    call_queue.queue_lock = types.SimpleNamespace(_lock=threading.Lock())
     shared.cmd_opts = CMD_OPTS
     CMD_OPTS.hide_ui_dir_config = CMD_OPTS.no_gradio_queue = False
     gradio.__version__ = gradio_version
