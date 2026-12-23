@@ -3413,6 +3413,31 @@ class AutoClean(Base):
         self.assertNoSecret(copy)  # still cleaned: it belongs to a generation with the checkbox on
         self.assertNoSecret(other)
 
+    def test_save_copies_after_two_upscale_clicks_are_both_clean(self):
+        # Two images upscaled one after the other with the checkbox on, saved only then: the gallery
+        # still has the timestamp of the first generation (checkbox off), so each copy is recognised
+        # by the text of its own click, not of the last one only.
+        first_ts = "20260919160000"
+        self.start_job(ts=first_ts, start=6000.0)
+        self.make_p(False)
+        self.end_job()
+        infos = [SECRET + f"\nSteps: 20, Seed: {n}, Hires upscale: 2" for n in (1, 2)]
+        for n, info in enumerate(infos, 1):
+            self.start_job(ts=f"20260919160{n}00", start=6000.0 + 60 * n)
+            p, script = type("P", (), {"txt2img_upscale": True})(), self.mr.MetadataRemovalScript()
+            script.process(p, True)
+            script.postprocess(p, types.SimpleNamespace(images=[], extra_images=[], infotexts=[info], info=info,
+                                                        comments=""), True)
+            self.end_job()
+        gallery = types.SimpleNamespace(job_timestamp=first_ts, infotexts=infos + [SECRET])
+        for n, info in enumerate(infos):
+            with self.subTest(n=n):
+                self.assertNoSecret(ForgeSave(self.mr)(gradient(), self.out("log", "images", f"{n}.png"), gallery,
+                                                       info=info))
+        # An image neither click made still follows its own generation (checkbox off).
+        path = ForgeSave(self.mr)(gradient(), self.out("log", "images", "other.png"), gallery, info=SECRET)
+        self.assertIn(SECRET_B, raw(path))
+
     def test_save_copies_of_every_image_of_an_upscale_click_with_a_script_are_clean(self):
         # The Upscale button runs the script selected in txt2img (X/Y/Z plot, Prompts from file) on
         # copies of its p, one per cell or line: each copy's postprocess replaced the infotexts
@@ -4115,7 +4140,8 @@ class AutoClean(Base):
         # image replaces the one of an earlier generation, but its .txt with the prompt stayed next
         # to the clean image, and nothing said so (the 1.0.0 deleted it).
         self.opts.save_txt = True
-        info, other = (f"{SECRET} {n}\nNegative prompt: x\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
+        # The accent: the web UI writes the .txt in UTF-8, not in the encoding of the system.
+        info, other = (f"{SECRET} caffè {n}\nNegative prompt: x\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
         # later: save_txt when it is made again; turned off since, the .txt stayed unseen.
         for host, later in (("forge", True), ("a1111", True), ("forge", False), ("a1111", False)):
             folder = f"txt2img-{host}-{later}"
@@ -4308,10 +4334,11 @@ class AutoClean(Base):
         self.opts.save_txt, self.opts.mr_remove_sidecar_txt = True, False
         p, script = self.make_p(True)
         path = self.out("txt2img-images", "00012-123.png")
-        ForgeSave(self.mr)(gradient(), path, p)
+        info = SECRET + " caffè 猫"  # in UTF-8, as both web UIs write it
+        ForgeSave(self.mr)(gradient(), path, p, info=info)
         self.done(p, script)
         self.assertNoSecret(path)
-        self.assertEqual(self.read_text(self.out("txt2img-images", "00012-123.txt")), SECRET + "\n")
+        self.assertEqual(self.read_text(self.out("txt2img-images", "00012-123.txt")), info + "\n")
 
     def test_sidecar_txt_kept_for_another_infotext_section_when_the_setting_is_off(self):
         # Forge Neo's SD Upscale with "Save to Extras folder instead": no p, section "extras".
@@ -4470,6 +4497,9 @@ class AutoClean(Base):
         images = [gradient(), gradient(), gradient()]
         for im in images:
             im.info["parameters"] = SECRET
+        # An img2img input image handed back as it is keeps its own texts too (here a ComfyUI PNG).
+        images[1].info.update(prompt=SECRET, workflow=SECRET)
+        images[2].info["Comment"] = SECRET
         processed = types.SimpleNamespace(images=images[:2], extra_images=[images[2], object()], comments="")
         return images, processed
 
@@ -4548,7 +4578,9 @@ class AutoClean(Base):
         return path
 
     def test_videos_of_the_job_are_saved_without_metadata(self):
-        self.opts.outdir_videos = ""  # the host saves videos (outdir_samples wins, as in the host)
+        # Both folders set, as on Forge Neo with one output folder for all images: outdir_videos has a
+        # default there, and outdir_samples wins.
+        self.opts.outdir_videos = os.path.join(self.tmp, "videos")
         older = self.write_video("00000-1.mp4")
         p, script = self.make_p(True)
         videos = [self.write_video("00001-1.mp4"), self.write_video("00002-1.mkv")]  # Batch count 2
@@ -7827,8 +7859,15 @@ class UploadsAndButtons(Base):
         with Image.open(dst) as out:
             self.assertEqual((out.format, getattr(out, "n_frames", 1)), ("PNG", 1))
         self.assertNoSecret(dst)
-        download, _ = self.mr.pnginfo_clean(gradient("RGBA"), "photo.jpg")  # a JPEG, as Gradio 4 hands it over
+        handed = gradient("RGBA")  # Forge Neo (Gradio 4) hands every upload over in RGBA, a JPEG too
+        handed.putpixel((0, 0), (255, 0, 0, 255))
+        self.assertEqual(handed.getchannel("A").getextrema(), (0, 255))
+        download, _ = self.mr.pnginfo_clean(handed, "photo.jpg")
         self.assertEqual(os.path.basename(download.get("value")), "photo.png")
+        # The README says the transparency is lost on AUTOMATIC1111 only.
+        with Image.open(download.get("value")) as out:
+            self.assertEqual(out.mode, "RGBA")
+            self.assertTrue(out.tobytes() == handed.tobytes(), "the saved pixels changed")
         doc = " ".join(self.mr.__doc__.split())
         self.assertTrue("PNG of the first frame" in doc, "module docstring")
 
