@@ -21,7 +21,9 @@ versioning follows [SemVer](https://semver.org/).
   checkbox was on for that click or for the generation it upscaled, and so is the copy of
   every image of a script selected for that click (each cell and the grid of *X/Y/Z plot*,
   each line of *Prompts from file*; on Forge Neo the grid only when grids are saved
-  automatically, the default).
+  automatically, the default). These copies are clean also when AUTOMATIC1111's *Interrogate
+  CLIP* button is clicked while the generation runs, which changes the number that links them
+  to it.
 - **Automatic cleaning**: the **JPG copy of large images** (*Save copies of large images
   as JPG*, on by default) no longer keeps the prompt in its EXIF: the web UI is now told
   to write no infotext at all when the checkbox is on. The JPG copy of a large img2img input
@@ -32,6 +34,8 @@ versioning follows [SemVer](https://semver.org/).
 - **Automatic cleaning** of **AVIF** and **HEIF** outputs: the file no longer keeps the colour
   profile (ICC) of an img2img input image that comes back as it is (e.g. ADetailer's *Skip
   img2img* with nothing detected). PNG, JPEG and WEBP outputs were already saved without it.
+  Nor does a HEIF output keep the other metadata blocks of a HEIF input image, which its writer
+  copied into the file too.
 - **Automatic cleaning** of **AVIF/JXL** outputs: they are saved without the prompt, also
   the gallery's *Save* copy in JXL of an image whose gallery file still holds the prompt in
   its EXIF (the JXL writer copies the EXIF of the image it is given, and rebuilds a JPEG
@@ -106,7 +110,8 @@ versioning follows [SemVer](https://semver.org/).
   page upright also when its EXIF orientation turns it sideways (e.g. a rotated scan): only
   the first page was kept, converted to RGBA, and 16-bit pages turned white.
 - **Photos with an EXIF orientation** (e.g. from a phone, also JPEGs with a second MPF
-  image, and an AVIF image with a rotation named `.jpg`, `.png` or `.webp`) stay upright:
+  image, and an AVIF image with a rotation, or a JPEG XL image made losslessly from such a
+  JPEG, named `.jpg`, `.png` or `.webp`) stay upright:
   the orientation tag is removed with the rest of the metadata, so
   it is now applied to the pixels (the cleaned image displayed sideways or upside down). A
   16-bit colour PNG is kept bit for bit instead: its tag is removed but its pixels are not
@@ -114,6 +119,15 @@ versioning follows [SemVer](https://semver.org/).
   whose frames are kept as stored: it may display sideways. On AUTOMATIC1111 an AVIF whose
   rotation is stored only as a rotation box (as Forge Neo writes it) is cleaned as it is
   stored too, so it may display sideways: the AVIF plugin there does not read that box.
+- A **Photoshop file (PSD)** with two or more layers under another name (e.g. `.jpg` or
+  `.png`) is rewritten as its merged image: it always failed with "attempt to seek outside
+  sequence" and kept its metadata. A PSD saved without its merged image (*Maximize
+  Compatibility* off) is left as it is and listed as an error: only the blank image Photoshop
+  stores in its place could be written.
+- An error without a text of its own now says what happened: when the PC ran out of memory on
+  a large image, the summary listed `big.png — ` without a reason and *Single Image* showed only
+  "Error: ". It now says that there is not enough free memory and what to do; the Image Browser
+  button says it too.
 - An **uncompressed TIFF** (grayscale, palette, RGBA, CMYK or 16-bit grayscale) that its
   EXIF orientation turns sideways keeps its picture on Forge Neo: a single-page one was
   rewritten with scrambled pixels (the Pillow version of Forge Neo misreads such a file when

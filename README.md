@@ -192,8 +192,9 @@ modes**:
   (`upload_clean.png` next to `upload.png`).
 - **Overwrite the original image** → rewrites the file directly, no copies. What the cleaning
   removes besides the text (the colour profile, the print resolution, the layers of a
-  Photoshop TIFF, the second image of a JPEG such as an Ultra HDR gain map, the video of a
-  Motion Photo: see *What is removed*) is then lost for good. The file keeps
+  Photoshop TIFF or of a PSD with another name, the second image of a JPEG such as an Ultra
+  HDR gain map, the video of a Motion Photo: see *What is removed*) is then lost for good. The
+  file keeps
   its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
   On Windows an image with permissions of its own (e.g. readable only by you) gets those of its
   folder: to keep them, use one of the other two modes, which leave the original as it is (the
@@ -319,7 +320,9 @@ below):
   keeps it.
 - **What a file holds next to its image**: only the image itself is written again. The
   **layers** of a TIFF saved with them by Photoshop (or by another editor that stores them
-  the same way) are dropped and the flattened image stays; a JPEG that holds a second image
+  the same way), or of a Photoshop PSD file with another name (e.g. `.png`), are dropped and
+  the flattened image stays (a PSD saved without one, *Maximize Compatibility* off, is listed
+  as an error and left as it is); a JPEG that holds a second image
   (**MPF**, e.g. the HDR gain map of an *Ultra HDR* phone photo, the second view of a 3D
   photo, a large preview) keeps only its main image, so an Ultra HDR photo shows in SDR (less
   bright) on an HDR screen; the short video of a **Motion Photo** (stored after the end of the

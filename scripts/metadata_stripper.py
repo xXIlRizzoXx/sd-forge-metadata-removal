@@ -135,8 +135,8 @@ three modes (an unknown value counts as the default):
     nor in the overwrite one: Batch from Directory and the Image Browser button treat it as
     any other folder.
   - "Overwrite the original image": what the cleaning removes besides the text (the colour
-    profile, the dpi, the layers of a Photoshop TIFF, the second image of a JPEG, the video
-    of a Motion Photo: see the list of what is removed, below) is lost for good. A
+    profile, the dpi, the layers of a Photoshop TIFF or of a PSD with another name, the second
+    image of a JPEG, the video of a Motion Photo: see the list of what is removed, below) is lost for good. A
     <name>.txt next to an image that still holds the prompt (the web UI's "save_txt" file)
     is reported, never deleted (through a file symlink, also the one next to the image it
     points to). After "Delete metadata" the Image Browser's "Send to" buttons send the clean
@@ -206,7 +206,8 @@ the pixels, see below):
           and a TIFF's resolution tags are not written again (a BMP gets the usual 96 dpi):
           a 300 dpi scan comes out without its stated resolution; in overwrite mode it is lost.
   - What a file holds next to its image : only the image is written again. The layers of a
-          TIFF saved with them by Photoshop (tag 37724) are dropped, the flattened image stays;
+          TIFF saved with them by Photoshop (tag 37724) or of a PSD with another name (e.g. .png)
+          are dropped, the flattened image stays (a PSD saved without one is refused);
           a JPEG with a second image (MPF: the HDR gain map of an Ultra HDR phone photo, the
           second view of a 3D photo) keeps its main image only; the video of a Motion Photo
           (after the end of the JPEG) is removed. In overwrite mode they are lost.
@@ -439,6 +440,8 @@ _GONE_ERROR = ("the image was moved, renamed or deleted while it was being clean
                "(moved or renamed, it still holds its metadata)")
 _APNG_DEEP_ERROR = ("16-bit animated PNG: its frames cannot be rewritten here without losing their "
                     "bit depth, so it is left as it is")
+_PSD_UNMERGED_ERROR = ("Photoshop file saved without its merged image (\"Maximize Compatibility\" off): "
+                       "only a blank one could be written, so it is left as it is")
 
 
 def _tiff_depth_lost(im: Image.Image) -> bool:
@@ -1171,9 +1174,11 @@ def _orientation_turn(im: Image.Image):
     named .jpg) has its rotation box reported as the Orientation by Pillow's AVIF plugin, its
     pixels as stored; pillow_heif turns a HEIF itself. The pillow_avif plugin of
     AUTOMATIC1111 reports only a rotation in the AVIF's EXIF, not the rotation box: such an
-    AVIF is cleaned as it is stored.
+    AVIF is cleaned as it is stored. A JPEG XL (one with another name) made losslessly from a
+    JPEG is read as that JPEG, its pixels as stored (im.jpeg); the decoder turns any other one.
     """
-    if im.format not in ("JPEG", "MPO", "PNG", "WEBP", "AVIF"):
+    if (im.format not in ("JPEG", "MPO", "PNG", "WEBP", "AVIF")
+            and not (im.format == "JXL" and getattr(im, "jpeg", False))):
         return None
     try:
         t = getattr(Image, "Transpose", Image)  # Image.Transpose: Pillow >= 9.1
@@ -1181,6 +1186,12 @@ def _orientation_turn(im: Image.Image):
                 6: t.ROTATE_270, 7: t.TRANSVERSE, 8: t.ROTATE_90}.get(im.getexif().get(0x0112))
     except Exception:
         return None
+
+
+def _psd_unmerged(im: Image.Image) -> bool:
+    """True for a Photoshop file saved without its merged image ("Maximize Compatibility" off): its
+    version resource says so (the byte after its number), and a blank image stands in its place."""
+    return any(r[0] == 1057 and r[2][4:5] == b"\0" for r in getattr(im, "resources", None) or ())
 
 
 # Linux/macOS: files have permission bits (Windows only a read-only flag, which must not be
@@ -1267,7 +1278,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     Pillow does not read (see _tiff_channel_lost), a grey one whose values would change sign (see
     _tiff_sign_lost), an RLE-compressed BMP that Pillow 9.5 misreads (see _bmp_rle_misread) and a
     TIFF that mixes float
-    pages whose zero is white with pages it cannot be written with. The file keeps
+    pages whose zero is white with pages it cannot be written with, and a PSD under another name
+    that was saved without its merged image (see _psd_unmerged). The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
     not written here see `kind` below). A file rewritten in place keeps its dates; one moved or
     deleted meanwhile raises OSError and is not written back. ext: the
@@ -1307,6 +1319,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
         for tile in getattr(im, "tile", None) or ():  # (decoder, box, offset, args), until loaded
             if tile[0] == "bmp_rle" and not _bmp_rle_reader_ok() and _bmp_rle_misread(src_path, tile[2], tile[3][1]):
                 raise ValueError(_BMP_RLE_ERROR)
+        if im.format == "PSD" and _psd_unmerged(im):
+            raise ValueError(_PSD_UNMERGED_ERROR)
         im.load()
         src_format = im.format
         # Written in its real format: converting a mislabeled file by its name would drop
@@ -1318,7 +1332,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             # 32-bit TGA or ICO) loses nothing in a JPEG, and as a PNG it would be several times the size.
             see_through = "transparency" in im.info or (
                 im.mode in ("RGBA", "LA", "PA") and im.getchannel("A").getextrema()[0] < 255)
-            animated = getattr(im, "n_frames", 1) > 1
+            # The "frames" of a PSD are its layers (numbered from 1): opened, it is their merged image.
+            animated = src_format != "PSD" and getattr(im, "n_frames", 1) > 1
             # A GIF keeps only fully see-through or fully opaque pixels: half-transparent ones
             # (e.g. the soft edge of an AVIF sticker named .gif) would become opaque. Every frame
             # of an animation is looked at: a fade can start from an opaque one.
@@ -1327,7 +1342,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 count = getattr(im, "n_frames", 1) if animated else 1
                 budget = _MAX_ANIM_TOTAL_PIXELS
                 for i in range(count if count <= _MAX_FRAMES else 0):  # more are refused below
-                    if count > 1:  # a still image is not moved (a PSD's frames start at 1)
+                    if count > 1:  # a still image is not moved (a PSD has no frame 0)
                         im.seek(i)
                     budget -= im.size[0] * im.size[1]
                     if count > 1 and budget < 0:  # refused below too (_clean_frames)
@@ -1353,9 +1368,10 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             qtables = {i: qtables[n] for i, n in enumerate(used)}
         sampling = _jpeg_sampling(im) if qtables else -1
         progressive = bool(qtables) and bool(im.info.get("progressive") or im.info.get("progression"))
-        # An MPO (phone JPEG with a second MPF image) is written as its primary image only.
-        is_anim = (getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1
-                   and src_format != "MPO")
+        # An MPO (phone JPEG with a second MPF image) is written as its primary image only, a PSD
+        # (one with another name) as its merged image, without the layers.
+        is_anim = (src_format not in ("MPO", "PSD") and getattr(im, "is_animated", False)
+                   and getattr(im, "n_frames", 1) > 1)
         if is_anim:
             if src_format == "PNG" and (_png16_colour(src_path) or _png_grey_depth(src_path) == 16):
                 raise ValueError(_APNG_DEEP_ERROR)  # the frames are rebuilt as 8-bit RGBA
@@ -2540,6 +2556,13 @@ class MetadataRemovalScript(scripts.Script):
         # batch: the copy shares p's lists, and p itself lists the job's videos and failures.
         own = getattr(p, "_mr_owner", id(p)) == id(p)
 
+        # AUTOMATIC1111's «Interrogate CLIP» button does not wait for the running generation and
+        # gives the web UI's state a new timestamp, which this result, and so its Save and Zip
+        # copies, then carry: recorded as the job's too.
+        result_ts = getattr(processed, "job_timestamp", None)
+        if own and result_ts and result_ts == _current_job()[0] and result_ts not in _MR_JOBS:
+            _remember_job(True, p)
+
         # The hires-fix Upscale button: its images go back into the gallery of the generation
         # they upscale, whose Save copies then carry the infotexts recorded here. Added to, not
         # replaced: a script selected for the click (X/Y/Z plot, Prompts from file) runs one
@@ -2618,7 +2641,7 @@ def _clean_job_videos(p, processed) -> None:
         try:
             _strip_video(video)
         except Exception as e:
-            _auto_clean_failed(p, video, f"error: {e}")
+            _auto_clean_failed(p, video, f"error: {_why(e)}")
         else:
             _log(f"auto-clean: stripped metadata from {os.path.basename(video)}")
         done[key] = _file_sig(video)
@@ -2779,11 +2802,13 @@ def _on_before_image_saved(params):
         # gallery's Save copy was opened from. The HEIF writer (pillow_heif) and AUTOMATIC1111's
         # AVIF writer (pillow_avif) copy the image's own XMP (e.g. of such an input image), and they
         # and Pillow's AVIF writer its colour profile (the other formats are rewritten without it).
+        # The HEIF writer also copies the other metadata blocks of a HEIF input image ("metadata").
         own.pop("comment", None)
         own.pop("exif", None)
         own.pop("xmp", None)
         own.pop("XML:com.adobe.xmp", None)
         own.pop("icc_profile", None)
+        own.pop("metadata", None)
         try:
             params.image.getexif().clear()  # what Pillow already read (e.g. opening a JPEG)
         except Exception:
@@ -2825,12 +2850,13 @@ def _file_sig(path):
 
 def _unrewritable_metadata(path):
     """A file in a format not rewritten here (e.g. AVIF/JXL) that Pillow can open: True if it
-    holds EXIF tags besides the orientation, XMP or a comment. False if it cannot be read."""
+    holds EXIF tags besides the orientation, XMP, a comment or (HEIF) another metadata block.
+    False if it cannot be read."""
     try:
         _check_gif_frames(path)  # e.g. a GIF under an AVIF name
         with Image.open(path) as im:
             return (any(tag != 0x0112 for tag in im.getexif())
-                    or any(im.info.get(key) for key in ("xmp", "XML:com.adobe.xmp", "comment")))
+                    or any(im.info.get(key) for key in ("xmp", "XML:com.adobe.xmp", "comment", "metadata")))
     except Exception:
         return False
 
@@ -2888,7 +2914,7 @@ def _on_image_saved(params):
             strip_file(path, path)  # auto-clean: always in place
     except Exception as e:
         traceback.print_exc()
-        _auto_clean_failed(p, path, f"error: {e}")
+        _auto_clean_failed(p, path, f"error: {_why(e)}")
     else:
         if _stealth_in_file(path):  # e.g. written by a "stealth infotext" option of the web UI
             _auto_clean_failed(p, path, "a prompt is still hidden in the pixels (stealth infotext)")
@@ -3154,6 +3180,15 @@ def _long_path_error(e) -> str:
     return ""
 
 
+def _why(e) -> str:
+    """What to say of an error met while an image was cleaned, never an empty text (a MemoryError
+    of the image library has none of its own)."""
+    text = _long_path_error(e) or str(e)
+    if not text and isinstance(e, MemoryError):
+        text = "not enough free memory: close other programs or unload the model, then try again"
+    return text or type(e).__name__
+
+
 def _clean_into(src: str, out_dir: str, base: str, used):
     """Clean src into out_dir under `base` (a name, or a relative path when the folder
     structure is kept); returns (path, reused).
@@ -3256,7 +3291,7 @@ def clean_single(file_path, progress=gr.Progress()):
         # same name (+ suffix on collision; an identical earlier copy is reused)
         dst, _ = _clean_into(src, out_dir, base, set())
     except Exception as e:  # noqa: BLE001
-        why = _long_path_error(e) or str(e)
+        why = _why(e)
         _log(f"Single Image: ERROR on {os.path.basename(src)}: {why}")
         return _msg(f"Error: {html.escape(why)}", "err"), gr.update(visible=False), gr.update(visible=False)
     progress(1.0, desc="Done")
@@ -3305,7 +3340,7 @@ def clean_batch(file_paths, progress=gr.Progress()):
             if _residual_metadata(dst):
                 residual.append(dst)
         except Exception as e:  # noqa: BLE001
-            why = _long_path_error(e) or str(e)
+            why = _why(e)
             errors.append((os.path.basename(src), why))
             _log(f"Batch Process: ERROR on {os.path.basename(src)}: {why}")
     progress(1.0, desc="Done")
@@ -3555,7 +3590,7 @@ def _clean_directory(input_dir, recursive, progress):
                 shown = os.path.relpath(os.path.abspath(src), input_abs)
             except ValueError:
                 shown = src
-            why = _long_path_error(e) or str(e)
+            why = _why(e)
             errors.append((shown, why))
             _log(f"Batch from Directory: ERROR on {src}: {why}")
     linked = [entry for group in linked.values() for entry in group]
@@ -3626,7 +3661,7 @@ def pnginfo_clean(pil_image, fname=""):
                 f"<code>{html.escape(os.path.basename(dst))}</code> (download below)." + _fallback_note(out_dir))
         return gr.update(value=dst, visible=True), _msg(head + _residual_block(residual), "warn" if residual else "info")
     except Exception as e:  # noqa: BLE001
-        return gr.update(visible=False), _msg(f"Error: {html.escape(_long_path_error(e) or str(e))}", "err")
+        return gr.update(visible=False), _msg(f"Error: {html.escape(_why(e))}", "err")
 
 
 # ---------------------------------------------------------------------------
@@ -3913,8 +3948,8 @@ def _ticketed(clean, shown: int, where: str):
         try:
             result = tuple(clean(files, progress))
         except Exception as e:  # noqa: BLE001
-            _log(f"{where}: ERROR: {e}")
-            result = (_msg(f"Error: {html.escape(str(e))}", "err"),) + _no_result(shown)[1:]
+            _log(f"{where}: ERROR: {_why(e)}")
+            result = (_msg(f"Error: {html.escape(_why(e))}", "err"),) + _no_result(shown)[1:]
         return _PREPARING, (key, result)
     # Not functools.wraps: its __wrapped__ would make Gradio read the signature of `clean`.
     run.__name__ = run.__qualname__ = getattr(clean, "__name__", "run")
@@ -4187,9 +4222,10 @@ def ib_delete_metadata(img_file_name):
         # Named: it can arrive after another image was selected.
         name = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
         what = f" <code>{html.escape(name)}</code>" if name else ""
-        why = _long_path_error(e) or (_GONE_ERROR if str(e) == _GONE_ERROR else "")
+        # Other errors: "see console", which has their traceback.
+        why = _why(e) if _long_path_error(e) or isinstance(e, MemoryError) or str(e) == _GONE_ERROR else ""
         if why:
-            return gr.update(), _msg(f"{what.strip()} was NOT cleaned: {why}.", "err")
+            return gr.update(), _msg(f"{what.strip()} was NOT cleaned: {html.escape(why)}.", "err")
         return gr.update(), _msg(f"Error while cleaning{what} (see console).", "err")
 
 

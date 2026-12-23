@@ -1943,6 +1943,47 @@ class CoreCleaning(Base):
                         self.assertEqual(out.size, expected.size)
                         self.assertLess(mean_diff(out, expected), 12)
 
+    def test_jpeg_xl_made_from_a_turned_jpeg_is_cleaned_upright(self):
+        # A phone photo (EXIF Orientation) turned losslessly into JPEG XL, named .jpg/.png/.webp: the
+        # plugin rebuilds the JPEG inside, its pixels as stored and its EXIF, so the cleaned image lay
+        # on its side. A JPEG XL made from pixels is turned by the decoder: never turned again.
+        try:
+            importlib.import_module("pillow_jxl")  # Forge Neo registers it at startup
+        except ImportError:
+            pass
+        Image.init()
+        if "JXL" not in Image.SAVE:
+            self.skipTest("no JPEG XL plugin here")
+        t = getattr(Image, "Transpose", Image)
+        turns = {1: None, 2: t.FLIP_LEFT_RIGHT, 3: t.ROTATE_180, 4: t.FLIP_TOP_BOTTOM, 5: t.TRANSPOSE,
+                 6: t.ROTATE_270, 7: t.TRANSVERSE, 8: t.ROTATE_90}
+        stored = Image.new("RGB", (48, 32), "white")
+        stored.paste((255, 0, 0), (0, 0, 16, 32))  # a red band on the left, a blue corner at the bottom right
+        stored.paste((0, 0, 255), (32, 16, 48, 32))
+        for turn, from_jpeg in [(n, True) for n in turns] + [(6, False)]:
+            exif = Image.Exif()
+            exif[0x0112] = turn
+            photo, jxl = self.path("in", "source.jpg"), self.path("in", "source.jxl")
+            stored.save(photo, exif=exif.tobytes(), quality=95, subsampling=0)
+            with Image.open(photo) as im:
+                im.save(jxl, format="JXL", lossless_jpeg=from_jpeg, exif=exif.tobytes(), quality=95)
+            with Image.open(jxl) as im:
+                self.assertEqual((im.format, bool(im.jpeg)), ("JXL", from_jpeg))
+                shown = im.convert("RGB")
+            if from_jpeg:
+                self.assertEqual(shown.size, (48, 32))  # as stored: the case this test is about
+                shown = stored.transpose(turns[turn]) if turns[turn] is not None else stored
+            for name in ("photo.jpg", "photo.png", "photo.webp"):
+                src = self.path("in", name)
+                shutil.copyfile(jxl, src)
+                for dst in (self.path("out", name), src):  # a copy, then in place
+                    with self.subTest(dst, orientation=turn, from_jpeg=from_jpeg):
+                        self.mr.strip_file(src, dst)
+                        with Image.open(dst) as out:
+                            self.assertNotIn(0x0112, out.getexif())
+                            self.assertEqual(out.size, shown.size)
+                            self.assertLess(mean_diff(out, shown), 12)
+
     def test_colour_key_and_bmp_alpha_are_kept(self):
         # Optimized logos store their transparency as a PNG tRNS colour key (RGB or grayscale),
         # not as an alpha channel: it was dropped and the key colour became visible.
@@ -3029,6 +3070,64 @@ class CoreCleaning(Base):
         with Image.open(dst) as out:
             self.assertEqual((out.format, out.size, getattr(out, "n_frames", 1)), ("GIF", (w, h), 1))
 
+    def layered_psd(self, layers, merged=None):
+        """A 6x4 Photoshop file of one colour, (200, 100, 50), whose layers have other colours.
+        merged: what its version resource says of the merged image (None: no such resource)."""
+        w, h = 6, 4
+        records = b"".join(struct.pack(">4iH", 0, 0, h, w, 3)
+                           + b"".join(struct.pack(">hI", c, 2 + w * h) for c in range(3))
+                           + b"8BIMnorm" + bytes((255, 0, 0, 0)) + struct.pack(">III", 12, 0, 0) + b"\x02L%d\0" % n
+                           for n in range(layers))
+        pixels = b"".join(struct.pack(">H", 0) + bytes([40 * n + 20 * c]) * (w * h)
+                          for n in range(layers) for c in range(3))
+        info = struct.pack(">h", layers) + records + pixels
+        info += b"\0" * (len(info) % 2)
+        section = struct.pack(">I", len(info)) + info + struct.pack(">I", 0) if layers else b""
+
+        def resource(number, data):
+            return b"8BIM" + struct.pack(">HHI", number, 0, len(data)) + data + b"\0" * (len(data) % 2)
+
+        resources = resource(1060, b"<x:xmpmeta>" + SECRET_B + b"</x:xmpmeta>")
+        if merged is not None:
+            resources += resource(1057, struct.pack(">I?", 1, merged) + bytes(8) + struct.pack(">I", 1))
+        return (b"8BPS" + struct.pack(">H6xHIIHH", 1, 3, h, w, 8, 3) + struct.pack(">I", 0)
+                + struct.pack(">I", len(resources)) + resources + struct.pack(">I", len(section)) + section
+                + struct.pack(">H", 0) + b"".join(bytes([v]) * (w * h) for v in (200, 100, 50)))
+
+    def test_psd_with_layers_under_another_name_becomes_its_merged_image(self):
+        # The image library counts the layers of a Photoshop file as frames, numbered from 1: one with
+        # two layers or more was taken for an animation and always failed with "attempt to seek
+        # outside sequence", keeping its metadata.
+        formats = {".gif": "GIF", ".jpg": "JPEG", ".png": "PNG", ".tif": "TIFF", ".bmp": "BMP", ".webp": "WEBP"}
+        for layers in (0, 1, 2, 3):
+            for ext, fmt in formats.items():
+                src = self.path("in", "drawing" + ext)
+                with open(src, "wb") as fh:
+                    fh.write(self.layered_psd(layers, merged=True if layers == 3 else None))
+                with Image.open(src) as im:
+                    self.assertEqual((im.format, im.n_frames), ("PSD", layers))
+                for dst in (self.path("out", "drawing" + ext), src):  # a copy, then in place
+                    with self.subTest(dst, layers=layers):
+                        self.mr.strip_file(src, dst)
+                        self.assertNoSecret(dst)
+                        with Image.open(dst) as out:
+                            self.assertEqual((out.format, out.size, getattr(out, "n_frames", 1)), (fmt, (6, 4), 1))
+                            self.assertLess(mean_diff(out, Image.new("RGB", (6, 4), (200, 100, 50))), 4)
+
+    def test_psd_saved_without_its_merged_image_is_refused(self):
+        # Photoshop without "Maximize Compatibility" writes a blank placeholder instead of the merged
+        # image, and says so in the version resource: overwrite mode would leave only the placeholder.
+        for layers in (1, 2):
+            with self.subTest(layers=layers):
+                src = self.path("lib", "drawing.png")
+                with open(src, "wb") as fh:
+                    fh.write(self.layered_psd(layers, merged=False))
+                before = raw(src)
+                with self.assertRaisesRegex(ValueError, "without its merged image"):
+                    self.mr.strip_file(src, src)
+                self.assertEqual(raw(src), before)
+                self.assertEqual(os.listdir(os.path.dirname(src)), ["drawing.png"])
+
     def test_residual_check_detects_metadata(self):
         src = self.path("in", "a.png")
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
@@ -3262,6 +3361,60 @@ class AutoClean(Base):
         # An image the click did not make still follows its own generation (checkbox off).
         path = ForgeSave(self.mr)(gradient(), self.out("log", "images", "other.png"), gallery, info=SECRET)
         self.assertIn(SECRET_B, raw(path))
+
+    def interrupted_job(self, n, enabled, p=None):
+        """A job whose timestamp changes while it runs, as AUTOMATIC1111's «Interrogate CLIP» button
+        does (it calls state.begin() and state.end() without waiting for the generation): the result
+        made at the end gets the new one. Returns (p, script, the result's timestamp)."""
+        first, second = f"202609191{n}0000", f"202609191{n}0007"
+        self.start_job(ts=first, start=1000.0 * n)
+        p, script = p or HostP(), self.mr.MetadataRemovalScript()
+        script.process(p, enabled)
+        self.start_job(ts=second, start=1000.0 * n + 7)  # Interrogate CLIP starts...
+        self.end_job()  # ...and ends
+        info = SECRET + f"\nSteps: 20, Seed: {n}"
+        script.postprocess(p, Result(images=[], extra_images=[], infotexts=[info], info=info, comments="",
+                                     job_timestamp=second), enabled)
+        return p, script, second
+
+    def test_save_copy_is_clean_when_the_job_timestamp_changed_during_the_generation(self):
+        for n, enabled in enumerate((True, False)):
+            with self.subTest(enabled=enabled):
+                ts = self.interrupted_job(n, enabled)[2]
+                gallery = types.SimpleNamespace(job_timestamp=ts)
+                path = ForgeSave(self.mr, "a1111")(gradient(), self.out("log", "images", f"{n}.png"), gallery)
+                if enabled:
+                    self.assertNoSecret(path)
+                else:
+                    self.assertIn(SECRET_B, raw(path))
+        # The new timestamp never makes a save of another thread, without a p, look like the job's.
+        self.interrupted_job(2, True)
+        forge_stubs.STATE.job = "task(1)"  # e.g. still in a script's own loop
+        path = self.out("extras-images", "other.png")
+        worker = threading.Thread(target=lambda: ForgeSave(self.mr, "a1111")(gradient(), path, None))
+        worker.start()
+        worker.join()
+        self.assertIn(SECRET_B, raw(path))
+        self.end_job()
+        # A result with a timestamp of neither job is not recorded, nor one without a timestamp.
+        for n, other in ((3, "20260919999999"), (4, None), (5, "0")):
+            p, script, _ts = self.interrupted_job(n, True)
+            known = set(self.mr._MR_JOBS)
+            script.postprocess(p, Result(images=[], comments="", job_timestamp=other), True)
+            self.assertEqual(set(self.mr._MR_JOBS), known)
+        for n in range(6, 40):  # the list of recent jobs stays short
+            self.interrupted_job(n, True)
+        self.assertLessEqual(len(self.mr._MR_JOBS), self.mr._MR_JOBS_MAX)
+
+    def test_save_copy_of_an_upscaled_image_is_clean_when_the_job_timestamp_changed(self):
+        # The gallery of an Upscale click keeps the first generation's timestamp (checkbox off here).
+        p = HostP()
+        p.txt2img_upscale = True
+        self.interrupted_job(1, True, p)
+        gallery = types.SimpleNamespace(job_timestamp="20260919000000")
+        path = self.out("log", "images", "upscaled.png")
+        ForgeSave(self.mr, "a1111")(gradient(), path, gallery, info=SECRET + "\nSteps: 20, Seed: 1")
+        self.assertNoSecret(path)
 
     def test_processing_object_marked_off_keeps_metadata(self):
         self.start_job()
@@ -4166,6 +4319,40 @@ class AutoClean(Base):
                 with Image.open(path) as im:
                     self.assertEqual(im.info.get("icc_profile"), None if enabled else profile)
                 self.assertEqual("was saved without metadata" in console.getvalue(), enabled)
+                self.end_job()
+
+    def test_heif_output_drops_the_other_metadata_blocks_of_the_input_image(self):
+        # An img2img input image in HEIF handed back as it is, with samples saved as HEIF: besides
+        # Exif and XMP, pillow_heif keeps every other metadata block of the file in
+        # im.info["metadata"] and its writer copies them, while the console said "was saved without
+        # metadata". Put back by something else after our hook, it is reported.
+        block = {"type": "uri ", "content_type": "", "data": SECRET_B}
+        try:
+            import pillow_heif  # Forge Neo: also the real writer
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            pillow_heif = None
+        for n, (enabled, put_back) in enumerate(((True, False), (False, False), (True, True))):
+            with self.subTest(enabled=enabled, put_back=put_back):
+                self.start_job(ts=self.TS[:-1] + str(n))
+                self.make_p(enabled)
+                image = gradient()
+                image.info["metadata"] = [dict(block)]
+                path = self.out("img2img-images", f"0000{n}-1.heif")
+                params = forge_stubs.ImageSaveParams(image, None, path, {"parameters": SECRET})
+                for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
+                    fn(params)
+                self.assertEqual("metadata" in params.image.info, not enabled)
+                if put_back:
+                    params.image.info["metadata"] = [dict(block)]
+                if pillow_heif is not None:
+                    params.image.save(path, format="HEIF")
+                    self.assertEqual(SECRET_B in raw(path), put_back or not enabled)
+                    with contextlib.redirect_stdout(io.StringIO()) as console:
+                        for fn in forge_stubs.REGISTERED.get("on_image_saved", []):
+                            fn(params)
+                    self.assertEqual("was saved without metadata" in console.getvalue(), enabled and not put_back)
+                    self.assertEqual("could NOT clean" in console.getvalue(), put_back)
                 self.end_job()
 
     # ---- images handed back in memory (gallery previews of unsaved images, API base64)
@@ -7718,6 +7905,42 @@ class UploadsAndButtons(Base):
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
         self.assertIn("Done.", clean(button, lambda: os.replace(src, moved))[0][1])
         self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "a.png"))
+
+    def test_error_without_a_text_of_its_own_says_what_went_wrong(self):
+        # Python's MemoryError has no text: an image too big for the free memory was listed as
+        # "big.png — " and Single Image showed only "Error: ".
+        src = self.path("lib", "big.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        before = raw(src)
+        tools = {
+            "directory": lambda: self.mr.clean_directory(os.path.dirname(src), False),
+            "batch": lambda: self.mr.clean_batch([src])[0],
+            "single": lambda: self.mr.clean_single(src)[0],
+            "pnginfo": lambda: self.mr.pnginfo_clean(gradient(), "big.png")[1],
+            "browser": lambda: self.mr.ib_delete_metadata(src)[1],
+            "upload step": lambda: self.mr._ticketed(mock.Mock(side_effect=error), 1, "Single Image")([src])[1][1][0],
+        }
+        memory = "not enough free memory"
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        for error, text in ((MemoryError(), memory), (MemoryError("no <8 GiB>"), "no &lt;8 GiB&gt;"),
+                            (ValueError(), "ValueError"), (ValueError("bad <header>"), "bad &lt;header&gt;")):
+            for tool, run in tools.items():
+                with self.subTest(tool=tool, error=repr(error)), \
+                        mock.patch.object(self.mr, "strip_file", mock.Mock(side_effect=error)), \
+                        mock.patch.object(self.mr, "_build_clean_static", mock.Mock(side_effect=error)), \
+                        contextlib.redirect_stdout(io.StringIO()) as console, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    message = run()
+                    if tool == "browser" and not isinstance(error, MemoryError):
+                        self.assertIn("(see console)", message)  # which has the traceback
+                        continue
+                    self.assertIn(text, message)
+                    if tool == "browser":
+                        self.assertIn("<code>big.png</code> was NOT cleaned: " + text, message)
+                    elif tool != "pnginfo":  # which logs no error
+                        self.assertIn(html.unescape(text), console.getvalue())
+        self.assertEqual(raw(src), before)
+        self.assertEqual(os.listdir(os.path.dirname(src)), ["big.png"])
 
     def test_messages_show_file_names_escaped(self):
         # The messages are HTML: a file or folder name is shown escaped (on Linux and macOS a name
