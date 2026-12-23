@@ -280,9 +280,13 @@ versioning follows [SemVer](https://semver.org/).
   pixels on a 1x1 screen) is refused before the image library reads the frame: with its
   global limit raised or turned off by another extension, the image library first filled a
   buffer as big as the frame (about 2 to 8 GB) when it opened the file or moved to that
-  frame, also just to check the file for metadata. The same goes for a small **ICO** file (also
-  named e.g. `.jpg`) or Mac icon (**ICNS**) that holds an image over that limit, which was
-  decoded whole before the refusal, and for a **WebP** that declares such a canvas.
+  frame, also just to check the file for metadata. The same goes for a small file that
+  declares a small size but holds an image over that limit, also under another name such as
+  `.png` or `.jpg` (e.g. an **ICO** or Mac **ICNS** icon, a **BLP** game texture, an IPTC file):
+  it was decoded whole (up to several GB) before the refusal, or even cleaned as the small image
+  it declares. And for a **WebP** that declares such a canvas. The extension's limit now also
+  counts inside the image library's own size check, only while the extension reads a file: the
+  rest of the web UI keeps the library's limit.
 - On **Linux/macOS**, cleaned images (also the originals rewritten by automatic cleaning or
   the overwrite mode) keep normal file permissions: they became readable only by their owner,
   so e.g. a web server or another user could no longer open them.

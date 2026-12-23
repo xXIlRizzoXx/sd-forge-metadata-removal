@@ -553,10 +553,11 @@ The extension went through two multi-agent security audits (one final audit befo
 publication) and includes several protections:
 
 - **Malicious images**: refuses images with disproportionate dimensions (*decompression
-  bomb*, over about 268 megapixels, whatever other extensions set) and animations and
-  multi-page TIFF files with more than 2000 frames or pages, or over about 268 megapixels
-  summed over all their frames or pages (e.g. a 1024x1024 animation of more than 256 frames,
-  or a 17-page scan of 4000x4000 pixels), to avoid exhausting memory: they are listed as an
+  bomb*, over about 268 megapixels, whatever other extensions set), also one held inside a
+  small file that declares a small size (e.g. an icon or a game texture named `.png`), and
+  animations and multi-page TIFF files with more than 2000 frames or pages, or over about
+  268 megapixels summed over all their frames or pages (e.g. a 1024x1024 animation of more
+  than 256 frames, or a 17-page scan of 4000x4000 pixels), to avoid exhausting memory: they are listed as an
   error and left as they are. On Forge Neo, a JPEG XL image under another name (e.g. `.png`)
   is still decoded whole by the image library's JPEG XL plugin as soon as it is opened,
   before it can be refused. Below that limit, Pillow (the web UI's image library) may refuse

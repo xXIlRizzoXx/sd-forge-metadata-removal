@@ -212,7 +212,7 @@ the pixels, see below):
           a 300 dpi scan comes out without its stated resolution; in overwrite mode it is lost.
   - What a file holds next to its image : only the image is written again. The layers of a
           TIFF saved with them by Photoshop (tag 37724) are dropped, the flattened image stays (a
-          Photoshop file, PSD, with an image's name, e.g. .png, is refused: see _open_unmapped);
+          Photoshop file, PSD, with an image's name, e.g. .png, is refused: see _open_image);
           a JPEG with a second image (MPF: the HDR gain map of an Ultra HDR phone photo, the
           second view of a 3D photo) keeps its main image only; the video of a Motion Photo
           (after the end of the JPEG) is removed. In overwrite mode they are lost.
@@ -293,7 +293,8 @@ its depth):
     RAM is full: it is then an error too, and left as it is). Animations and multi-page
     TIFF files with more than 2000 frames or pages, or over about 268 megapixels summed over
     all their frames or pages (e.g. 1024x1024 beyond 256 frames), are refused and left as
-    they are.
+    they are, and so is one image over that size, also one held inside a file that declares a
+    small size (e.g. an icon or a game texture named .png).
   - The real format of a file whose name says otherwise (e.g. a PNG named .jpg; one in a
     format not written here, e.g. an AVIF or ICO named .jpg, follows its name, or becomes a
     PNG where that would lose its transparency or frames, e.g. half-transparent pixels under
@@ -322,6 +323,7 @@ import threading
 import traceback
 import weakref
 import zlib
+from contextlib import contextmanager
 
 import gradio as gr
 from PIL import Image
@@ -403,13 +405,82 @@ def _pixel_cap() -> int:
     return _MAX_IMAGE_PIXELS
 
 
+class _TooLarge(ValueError):
+    """An image over _pixel_cap, refused before it is decoded."""
+
+
 def _check_bomb(size) -> None:
     """Raise ValueError if the image has too many pixels (possible decompression bomb)."""
     w, h = (size or (0, 0))
     if w and h and w * h > _pixel_cap():
-        raise ValueError(
+        raise _TooLarge(
             f"Image too large ({w}x{h}px) — refused to avoid excessive memory use."
         )
+
+
+_guarded = threading.local()  # .state: "opening" or "open" while _open_image holds an image in this thread
+
+
+def _guard_size_checks() -> None:
+    """Make Pillow's own size check (Image._decompression_bomb_check) also apply _pixel_cap, only
+    in a thread where _open_image holds an image. Pillow asks it, before decoding, for every image,
+    frame or canvas whose size differs from the one the file declares (e.g. the picture inside an
+    icon, a BLP texture or an IPTC file), but compares it only with its global limit, which other
+    code raises or turns off. Neither that limit nor other threads are touched."""
+    current = getattr(Image, "_decompression_bomb_check", None)
+    if current is None or getattr(current, "_mr_guard", None) is _guarded:
+        return
+    real = getattr(current, "_mr_real", current)  # after "Reload UI": in place of the old one
+
+    def check(size, *args, **kwargs):
+        state = getattr(_guarded, "state", None)
+        # Not when Image.open itself asks (not a format's reader): that is the size the file
+        # declares, nothing is decoded yet, and who only reads the metadata may go on.
+        if state and not (state == "opening" and sys._getframe(1).f_globals is vars(Image)):
+            _check_bomb(size)
+        return real(size, *args, **kwargs)
+
+    check._mr_guard, check._mr_real = _guarded, real
+    Image._decompression_bomb_check = check
+
+
+@contextmanager
+def _open_image(source, path: str = "", photoshop: bool = True, **kwargs):
+    """`with Image.open(...)` for every image file read here (source: a path or an open file). An
+    image over _pixel_cap held inside a file that declares a small size is refused (_TooLarge)
+    before it is decoded, while the file is opened, loaded or moved to another frame inside the
+    block (see _guard_size_checks). The size the file declares is not checked here: im.size goes
+    through _check_bomb before anything that decodes the image. The JPEG XL plugin of Forge Neo
+    decodes the image before any check. Read through a file object, never by name: Pillow then does
+    not memory-map the file (a mapping blocks its replacement on Windows; Pillow 12 also decodes a
+    mapped TIFF page turned by an EXIF Orientation of 5-8 into scrambled pixels). A file it cannot
+    read is named by its path, as by name.
+    photoshop=False (a cleaning): a Photoshop file, under any name, raises ValueError before Pillow
+    sees it: Pillow reads only a preview of it, and not a faithful one (a saved selection becomes
+    transparency, soft edges keep the white they were blended with, some channels and the look of
+    some modes are lost)."""
+    _guard_size_checks()
+    if isinstance(source, str):
+        path, source = path or source, open(source, "rb")
+    with source:
+        head = source.read(30)
+        source.seek(0)
+        if head[:4] == b"8BPS" and not photoshop:
+            raise ValueError(_PSD_ERROR)
+        if head[:4] == b"RIFF" and head[8:16] == b"WEBPVP8X" and len(head) == 30:
+            # Pillow 9.5 reserves the canvas a WebP declares without asking its size check.
+            _check_bomb([int.from_bytes(head[i:i + 3], "little") + 1 for i in (24, 27)])
+        before, _guarded.state = getattr(_guarded, "state", None), "opening"
+        try:
+            try:
+                im = Image.open(source, **kwargs)
+            except Image.UnidentifiedImageError:
+                raise Image.UnidentifiedImageError(f"cannot identify image file {path!r}") from None
+            _guarded.state = "open"
+            with im:
+                yield im
+        finally:
+            _guarded.state = before
 
 
 # ---------------------------------------------------------------------------
@@ -555,6 +626,10 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng:
         raise ValueError(f"Image has too many frames or pages ({n} > {_MAX_FRAMES}).")
     frames, durations = [], []
     budget = _MAX_ANIM_TOTAL_PIXELS
+    # Every frame of these formats is as big as the canvas (a GIF's can only grow): refused before
+    # the first ones are decoded.
+    if im.format in ("GIF", "PNG", "WEBP") and n * im.size[0] * im.size[1] > budget:
+        raise ValueError(_BUDGET_ERROR)
     # Pillow's own drawing is turned off through its blend_op attribute (Pillow 9.5 to 12): where
     # it has none, Pillow's frames are used as before.
     canvas = Image.new("RGBA", im.size) if apng and hasattr(im, "blend_op") else None
@@ -873,7 +948,7 @@ _MAX_TEXT_CHECKS = 6
 def _decoded_frames(data: bytes):
     """(mode, size, pixels) of each frame of the image file held in data, within the limits of
     a cleaning (ValueError beyond them)."""
-    with Image.open(io.BytesIO(data)) as im:
+    with _open_image(io.BytesIO(data)) as im:
         n = getattr(im, "n_frames", 1)
         if n > _MAX_FRAMES:
             raise ValueError(f"Image has too many frames or pages ({n} > {_MAX_FRAMES}).")
@@ -1403,22 +1478,6 @@ def _keep_file_dates(tmp: str, st) -> None:
             pass
 
 
-def _open_unmapped(fh, path: str) -> Image.Image:
-    """Image.open of an open file object, never by name: Pillow then does not memory-map the file
-    (see strip_file; Pillow 12 also decodes a mapped TIFF page turned by an EXIF Orientation of
-    5-8 into scrambled pixels). A file it cannot read is named by its path, as by name.
-    A Photoshop file, under any name, raises ValueError before Pillow sees it: Pillow reads only a
-    preview of it, and not a faithful one (a saved selection becomes transparency, soft edges keep
-    the white they were blended with, some channels and the look of some modes are lost)."""
-    if fh.read(4) == b"8BPS":
-        raise ValueError(_PSD_ERROR)
-    fh.seek(0)
-    try:
-        return Image.open(fh)
-    except Image.UnidentifiedImageError:
-        raise Image.UnidentifiedImageError(f"cannot identify image file {path!r}") from None
-
-
 def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     """Read src_path, remove every metadata field and write to dst_path.
 
@@ -1436,7 +1495,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     _tiff_sign_lost), an RLE-compressed BMP that Pillow 9.5 misreads (see _bmp_rle_misread) and a
     TIFF that mixes float
     pages whose zero is white with pages it cannot be written with, and every Photoshop file, under
-    any name (see _open_unmapped). So does a file with pictures of different sizes (a HEIC one
+    any name (see _open_image). So does a file with pictures of different sizes (a HEIC one
     with several photos, under another name), unless it becomes a TIFF: the frames of an animation
     have one size. The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
@@ -1465,10 +1524,9 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     # is rewritten as any other).
     if in_place and st.st_ino and _bare_jpeg_or_webp(src_path):
         return False
-    _check_gif_frames(src_path, budget=True)  # before the image library fills a huge frame
     text_free = _png_without_huge_text(src_path)  # None for almost every file
     source = open(src_path, "rb") if text_free is None else io.BytesIO(text_free)
-    with source, _open_unmapped(source, src_path) as im:
+    with _open_image(source, src_path, photoshop=False) as im:
         _check_bomb(im.size)  # refuse oversized images (anti decompression-bomb)
         if im.format not in _FORMAT_EXT and ext not in SUPPORTED_EXTS:
             # Only through a file symlink (overwrite mode) to e.g. an AVIF, HEIC or TGA file: it
@@ -1770,11 +1828,8 @@ def _has_stealth_infotext(im: Image.Image) -> bool:
 def _stealth_in_file(path: str) -> bool:
     """_has_stealth_infotext for an image file (its first frame)."""
     try:
-        _check_gif_frames(path)
-        with Image.open(path) as im:
-            found = _has_stealth_infotext(im)
-        im.close()  # releases a memory map of the file (see strip_file)
-        return found
+        with _open_image(path) as im:
+            return _has_stealth_infotext(im)
     except Exception:
         return False
 
@@ -1784,14 +1839,10 @@ def _residual_metadata(path: str):
     check): PNG text, known info keys, EXIF, typical TIFF tags and a stealth infotext. An image
     over _pixel_cap (refused by every cleaning) is not decoded: only what the image library reads
     when it opens the file is looked at (a PNG's text after its pixels, EXIF and a stealth
-    infotext need the image decoded). A GIF with a frame over it is not even opened: only its
-    blocks are read (_gif_extra_blocks); nor is an ICO, ICNS or WebP file _check_gif_frames refuses."""
+    infotext need the image decoded). One held inside a file that declares a small size is refused
+    (see _open_image): [], or for a GIF its blocks (_gif_extra_blocks)."""
     try:
-        _check_gif_frames(path)
-    except ValueError:
-        return _gif_extra_blocks(path)
-    try:
-        with Image.open(path) as im:
+        with _open_image(path) as im:
             big = (im.size[0] or 0) * (im.size[1] or 0) > _pixel_cap()
             info = dict(im.info)
             text = {} if big else dict(getattr(im, "text", {}) or {})
@@ -1815,6 +1866,8 @@ def _residual_metadata(path: str):
                 for t in (270, 305, 315, 33432, 700, 33723, 37510):
                     if t in tagv2:
                         leftovers.append(f"tiff:{t}")
+    except _TooLarge:
+        return _gif_extra_blocks(path)  # [] unless it is a GIF
     except Exception:
         return []
     if not big and _stealth_in_file(path):
@@ -1901,11 +1954,9 @@ def _removable_metadata(path: str):
     clean: it is no copy made here, and Pillow does not tell all it holds (e.g. a PSD's XMP). None
     when the file cannot be read (unknown, never "nothing to remove"), unless it is a PNG with
     text chunks (e.g. one Pillow refuses to open: a huge compressed text, a damaged chunk), and
-    for a file refused before it is opened (e.g. a GIF with a frame over _pixel_cap, see
-    _check_gif_frames)."""
+    for a file _open_image refuses (e.g. an icon that holds an image over _pixel_cap)."""
     try:
-        _check_gif_frames(path)
-        with Image.open(path) as im:
+        with _open_image(path) as im:
             leftovers = [key for key in _LEAK_KEYS + ("icc_profile",) if key in im.info]
             if im.format not in _FORMAT_EXT:
                 leftovers.append(f"format:{im.format}")
@@ -2003,121 +2054,6 @@ def _gif_walk(path: str):
     return keys, count
 
 
-_GIF_BLOCK_START = re.compile(rb"[\x21\x2c\x3b]")  # an extension, an image, the end
-
-
-def _ico_sizes(fh):
-    """The size of every image an open ICO file holds, whatever its list says of them, read from
-    their headers as the image library reads them (nothing is decoded). One that cannot be read is
-    left out."""
-    from PIL import BmpImagePlugin, PngImagePlugin
-    fh.seek(4)
-    entries = fh.read(16 * int.from_bytes(fh.read(2), "little"))
-    sizes = []
-    for at in {int.from_bytes(entries[i + 12:i + 16], "little") for i in range(0, len(entries) - 15, 16)}:
-        try:
-            fh.seek(at)
-            png = fh.read(8) == b"\x89PNG\r\n\x1a\n"
-            fh.seek(at)
-            w, h = (PngImagePlugin.PngImageFile if png else BmpImagePlugin.DibImageFile)(fh).size
-            sizes.append((w, h if png else h // 2))  # a bitmap is stored with its mask: twice as high
-        except Exception:
-            pass
-    return sizes
-
-
-def _icns_sizes(fh):
-    """The same for an open Mac icon file (ICNS), whose size is otherwise the one its list tells:
-    the size of every PNG and JPEG 2000 image in it (its older kinds of image have a fixed size)."""
-    from PIL import IcnsImagePlugin, Jpeg2KImagePlugin, PngImagePlugin
-    fh.seek(0)
-    try:
-        blocks = list(IcnsImagePlugin.IcnsFile(fh).dct.values())
-    except Exception:
-        return []
-    sizes = []
-    for at, _length in blocks:
-        try:
-            fh.seek(at)
-            png = fh.read(8) == b"\x89PNG\r\n\x1a\n"
-            fh.seek(at)
-            sizes.append((PngImagePlugin.PngImageFile if png else Jpeg2KImagePlugin.Jpeg2KImageFile)(fh).size)
-        except Exception:
-            pass
-    return sizes
-
-
-def _check_gif_frames(path: str, budget: bool = False) -> None:
-    """ValueError (as _check_bomb) for a GIF file with a frame over _pixel_cap, or one that grows
-    the canvas over it, read from its frame descriptors before the image library opens the file:
-    it fills a buffer as big as a frame when it reads it (the first one while opening the file)
-    and checks it only against its own global limit, which other code raises or turns off (see
-    _pixel_cap). budget: also the total of _clean_frames (_BUDGET_ERROR), within _MAX_FRAMES
-    frames (more are refused there). The same for the other formats whose pixels are decoded, or
-    given their memory, while the file is opened: an ICO file with an image over _pixel_cap and a
-    WebP with such a canvas (not a JPEG XL); and for an ICNS file with such an image, decoded whole
-    whatever size the file tells for it. Other files, and one that cannot be read, pass."""
-    try:
-        with open(path, "rb") as fh:
-            head = fh.read(30)
-            if head[:4] == b"\x00\x00\x01\x00":
-                for size in _ico_sizes(fh):
-                    _check_bomb(size)
-            elif head[:4] == b"icns":
-                for size in _icns_sizes(fh):
-                    _check_bomb(size)
-            elif head[:4] == b"RIFF" and head[8:16] == b"WEBPVP8X" and len(head) == 30:
-                _check_bomb([int.from_bytes(head[i:i + 3], "little") + 1 for i in (24, 27)])
-            if head[:3] != b"GIF":
-                return
-            data = head + fh.read()
-    except OSError:
-        return
-
-    def table(flags):  # bytes of the colour table a descriptor's flags announce (see _gif_walk)
-        return 3 << ((flags & 7) + 1) if flags & 0x80 else 0
-
-    def blocks_end(pos):
-        while data[pos]:
-            pos += 1 + data[pos]
-        return pos + 1
-
-    sizes = []
-    try:
-        w, h = int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
-        pos = 13 + table(data[10])
-        while data[pos] != 0x3B:
-            if data[pos] == 0x2C:
-                x0, y0, fw, fht = (int.from_bytes(data[pos + i:pos + i + 2], "little") for i in (1, 3, 5, 7))
-                _check_bomb((fw, fht))
-                if x0 + fw > w or y0 + fht > h:  # the canvas grows to hold the frame
-                    w, h = max(w, x0 + fw), max(h, y0 + fht)
-                    _check_bomb((w, h))
-                sizes.append(w * h)
-                pos = blocks_end(pos + 10 + table(data[pos + 9]) + 1)
-            elif data[pos] == 0x21:  # an extension, read as the image library reads it
-                label, first = data[pos + 1], data[pos + 2]
-                if label == 0xFE:  # a comment: its sub-blocks, up to the empty one
-                    pos = blocks_end(pos + 2)
-                else:
-                    # Its first sub-block, even an empty one, then (before the first frame) one
-                    # more after a NETSCAPE2.0 block, then sub-blocks up to an empty one.
-                    nxt = pos + 3 + first
-                    if (label == 0xFF and not sizes and first
-                            and data[pos + 3:pos + 3 + first].startswith(b"NETSCAPE2.0")):
-                        nxt += 1 + data[nxt]
-                    pos = blocks_end(nxt)
-            else:  # a byte the image library skips: it reads on at the next block
-                found = _GIF_BLOCK_START.search(data, pos + 1)
-                if found is None:
-                    break
-                pos = found.start()
-    except IndexError:  # cut short: the frames read so far
-        pass
-    if budget and 1 < len(sizes) <= _MAX_FRAMES and sum(sizes) > _MAX_ANIM_TOTAL_PIXELS:
-        raise ValueError(_BUDGET_ERROR)
-
-
 def _bmp_after_end(path: str) -> bool:
     """True when a BMP file is longer than the size its header gives (e.g. a prompt added at the
     end)."""
@@ -2134,8 +2070,7 @@ def _bmp_after_end(path: str) -> bool:
 def _read_geninfo(path: str) -> str:
     """Read the parameters text (to refresh the Image Browser's info box)."""
     try:
-        _check_gif_frames(path)
-        with Image.open(path) as im:
+        with _open_image(path) as im:
             return im.info.get("parameters", "") or ""
     except Exception:
         return ""
@@ -3007,7 +2942,7 @@ def _holds_text(path: str, text: str) -> bool:
         with open(path, "rb") as fh:
             data = fh.read()
         if data[:3] == b"GIF":  # its comment is stored in pieces
-            with Image.open(path) as im:
+            with _open_image(path) as im:
                 data = im.info.get("comment") or b""
     except Exception:
         return False
@@ -3110,12 +3045,14 @@ def _file_sig(path):
 def _unrewritable_metadata(path):
     """A file in a format not rewritten here (e.g. AVIF/JXL) that Pillow can open: True if it
     holds EXIF tags besides the orientation, XMP, a comment or (HEIF) another metadata block.
-    False if it cannot be read."""
+    False if it cannot be read, True if it is over _pixel_cap (not looked at, so not called clean)."""
     try:
-        _check_gif_frames(path)  # e.g. a GIF under an AVIF name
-        with Image.open(path) as im:
+        with _open_image(path) as im:
+            _check_bomb(im.size)  # getexif() decodes a PNG
             return (any(tag != 0x0112 for tag in im.getexif())
                     or any(im.info.get(key) for key in ("xmp", "XML:com.adobe.xmp", "comment", "metadata")))
+    except _TooLarge:
+        return True
     except Exception:
         return False
 
@@ -3513,8 +3450,7 @@ def _upload_name(path: str):
     if _is_supported(name):
         return name
     try:
-        _check_gif_frames(path)
-        with Image.open(path, formats=("PNG", "JPEG", "WEBP", "TIFF", "BMP", "GIF")) as im:
+        with _open_image(path, formats=("PNG", "JPEG", "WEBP", "TIFF", "BMP", "GIF")) as im:
             fmt = im.format
     except Exception:
         # A PNG with a compressed text Pillow refuses to read (see strip_file) is cleaned anyway.
@@ -3531,8 +3467,7 @@ def _browser_shows(path: str) -> bool:
     """False for a TIFF, also one under another name: web browsers other than Safari cannot show
     it, so its preview would be a broken image."""
     try:
-        _check_gif_frames(path)
-        with Image.open(path) as im:
+        with _open_image(path) as im:
             return im.format != "TIFF"
     except Exception:
         return True

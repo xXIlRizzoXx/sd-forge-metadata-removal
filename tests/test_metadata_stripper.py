@@ -35,6 +35,7 @@ import warnings
 import zlib
 from unittest import mock
 
+import PIL
 from PIL import (Image, ImageChops, ImageDraw, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin,
                  TiffImagePlugin, features)
 
@@ -3020,6 +3021,24 @@ class CoreCleaning(Base):
         with Image.open(dst) as out:
             self.assertEqual(out.n_frames, 3)
 
+    def test_animation_over_the_total_limit_is_refused_before_its_frames_are_decoded(self):
+        # Every frame of a GIF, APNG or WebP is as big as its canvas: one over the limit summed over
+        # all its frames is refused at once, not after the frames that fit have been decoded.
+        frames = [noise("RGB", (16, 16), seed) for seed in range(6)]
+        for fmt, ext in (("GIF", ".gif"), ("PNG", ".png"), ("WEBP", ".webp")):
+            src, dst = self.path("in", "many" + ext), self.path("out", "many" + ext)
+            frames[0].save(src, fmt, save_all=True, append_images=frames[1:], duration=20)
+            with self.subTest(fmt=fmt), mock.patch.object(self.mr, "_MAX_ANIM_TOTAL_PIXELS", 5 * 16 * 16), \
+                    mock.patch.object(Image.Image, "convert", autospec=True, side_effect=Image.Image.convert) as conv:
+                with self.assertRaisesRegex(ValueError, "total-pixel"):
+                    self.mr.strip_file(src, dst)
+                conv.assert_not_called()
+            with self.subTest(fmt=fmt, limit="just enough"), \
+                    mock.patch.object(self.mr, "_MAX_ANIM_TOTAL_PIXELS", 6 * 16 * 16):
+                self.mr.strip_file(src, dst)
+                with Image.open(dst) as out:
+                    self.assertEqual(out.n_frames, 6)
+
     def test_gif_with_a_huge_frame_is_refused_before_the_image_library_fills_it(self):
         # A GIF of a few tens of bytes can declare a 44000 x 44000 frame on a 1 x 1 screen. The
         # image library fills a buffer as big as a frame (disposal 2) when it reads it, the first
@@ -3064,6 +3083,9 @@ class CoreCleaning(Base):
             # ... and after the first frame a NETSCAPE2.0 block has no extra sub-block
             "netscape-after-first-frame.gif": head + gce(1) + frame(1, 1) + b"\x21\xff\x0bNETSCAPE2.0\x00"
                                               + gce(2) + frame(44000, 44000) + b"\x3b"})
+        if int(PIL.__version__.split(".")[0]) < 10:
+            for name in ("empty-gce.gif", "netscape-no-data.gif"):
+                del bombs[name]  # Pillow 9.5 cannot read them: refused as unreadable, nothing filled
         for name, data in bombs.items():
             with open(os.path.join(folder, name), "wb") as fh:
                 fh.write(data)
@@ -3090,10 +3112,11 @@ class CoreCleaning(Base):
                     src = os.path.join(folder, name)
                     with self.assertRaisesRegex(ValueError, "too large"):
                         self.mr.strip_file(src, self.path("out", name))
-                    self.assertIsNone(self.mr._removable_metadata(src), name)
+                    self.mr._removable_metadata(src)  # its list of blocks may be all that is read
                     self.mr._residual_metadata(src)
                     self.assertFalse(self.mr._stealth_in_file(src), name)
                     self.assertEqual(self.mr._read_geninfo(src), "", name)
+                    self.assertFalse(self.mr._holds_text(src, SECRET), name)
                     status = self.mr.ib_delete_metadata(src)[1]
                     self.assertIn("Error while cleaning", status, name)
                     self.assertIn("Image too large", self.mr.clean_single(src)[0], name)
@@ -3121,7 +3144,9 @@ class CoreCleaning(Base):
         # own limit raised by another extension. An animated WebP has its canvas reserved there too,
         # and a Mac icon (ICNS), whose size is the one its list tells, has its image decoded whole
         # after the check of that size.
-        # The limit is lowered here: such a file must be refused without being opened at all.
+        # A BLP game texture and an IPTC file hold a JPEG the same way, a DCX a page with a size of its
+        # own. Pillow asks its own size check before it decodes any of them: the extension's limit must
+        # count there too. The limit is lowered here: no buffer over it may be asked for.
         def data(img, fmt, **kwargs):
             out = io.BytesIO()
             img.save(out, fmt, **kwargs)
@@ -3153,6 +3178,29 @@ class CoreCleaning(Base):
         if jpeg2000:
             refused["mac-jp2.png"] = icns((b"ic07", data(gradient(size=(40, 30)), "JPEG2000")))
             refused["mac-j2k.png"] = icns((b"ic07", data(gradient(size=(40, 30)), "JPEG2000", no_jp2=True)))
+        jpeg = data(gradient(size=(40, 30)), "JPEG")
+
+        def blp(picture, split=0, offset=None):  # says 16x16; split: bytes kept as the shared JPEG header
+            return (b"BLP1" + struct.pack("<iIIIii", 0, 0, 16, 16, 5, 0)
+                    + struct.pack("<16I", 160 + split if offset is None else offset, *[0] * 15)
+                    + struct.pack("<16I", len(picture) - split, *[0] * 15) + struct.pack("<I", split) + picture)
+
+        def iptc(picture):  # says 16x16, one grey channel stored as a JPEG
+            fields = ((3, 60, b"\1\0"), (3, 20, b"\0\x10"), (3, 30, b"\0\x10"), (3, 120, b"\5"), (8, 10, picture), (9, 10, b""))
+            return b"".join(bytes((0x1C, a, b)) + struct.pack(">H", len(d)) + d for a, b, d in fields)
+
+        refused.update({"texture.png": blp(jpeg), "texture.jpg": blp(jpeg), "texture-split.png": blp(jpeg, 20),
+                        "texture-offset.png": blp(jpeg, offset=0)})
+        if int(PIL.__version__.split(".")[0]) >= 10:  # Pillow 9.5 cannot read such a file at all
+            refused["iptc.png"] = iptc(data(gradient("RGB", (40, 30)).convert("L"), "JPEG"))
+        asked = []
+
+        def spy(real):
+            def call(mode, size, *args):
+                asked.append(size[0] * size[1])
+                return real(mode, size, *args)
+            return call
+
         folder = os.path.dirname(self.path("icons", "x"))
         for name, content in refused.items():
             with open(os.path.join(folder, name), "wb") as fh:
@@ -3160,26 +3208,29 @@ class CoreCleaning(Base):
         limits = mock.patch.object(self.mr, "_MAX_IMAGE_PIXELS", 1000)
         for name, content in refused.items():
             src = os.path.join(folder, name)
-            with self.subTest(name=name), limits, mock.patch.object(Image, "open", wraps=Image.open) as opened:
-                with self.assertRaisesRegex(ValueError, "too large"):
-                    self.mr.strip_file(src, self.path("out", name))
-                opened.assert_not_called()
-                self.assertIsNone(self.mr._removable_metadata(src))
-                self.mr._residual_metadata(src)
-                self.assertFalse(self.mr._stealth_in_file(src))
-                self.assertEqual(self.mr._read_geninfo(src), "")
-                self.assertFalse(self.mr._unrewritable_metadata(src))
-                self.mr._browser_shows(src)
-                opened.assert_not_called()
+            del asked[:]
+            for limit in (1_000_000_000, None):  # Pillow's own: ADetailer's, and none after an X/Y/Z plot
+                with self.subTest(name=name, limit=limit), limits, mock.patch.object(Image, "MAX_IMAGE_PIXELS", limit), \
+                        mock.patch.object(Image.core, "new", spy(Image.core.new)), \
+                        mock.patch.object(Image.core, "fill", spy(Image.core.fill)):
+                    with self.assertRaisesRegex(ValueError, "too large"):
+                        self.mr.strip_file(src, self.path("out", name))
+                    self.assertNotEqual(self.mr._removable_metadata(src), [])  # never "nothing to remove"
+                    self.mr._residual_metadata(src)
+                    self.assertFalse(self.mr._stealth_in_file(src))
+                    self.assertEqual(self.mr._read_geninfo(src), "")
+                    self.mr._unrewritable_metadata(src)
+                    self.mr._browser_shows(src)
+                    self.assertLessEqual(max(asked, default=0), 1000)
             self.assertEqual(raw(src), content)
         self.assertEqual(os.listdir(os.path.dirname(self.path("out", "x"))), [])
         # Within the limit they are cleaned as before, with the same pixels.
-        bitmap = Image.new("RGB", (30, 60))
-        bitmap.paste(gradient(size=(30, 30)), (0, 30))  # its lower half: the picture; the mask is all 0
+        bitmap = Image.new("RGB", (20, 40))  # an icon's bitmap counts with its mask, as in Pillow
+        bitmap.paste(gradient(size=(20, 20)), (0, 20))  # its lower half: the picture; the mask is all 0
         planes = b"".join(band.tobytes() for band in gradient(size=(16, 16)).split())
         within = [("small.png", ico((16, small)), (16, 16)),
-                  ("bitmap.png", ico((30, data(bitmap, "DIB"))), (30, 30)),
-                  ("unused.png", ico((16, b"?"), (30, data(bitmap, "DIB"))), (30, 30)),
+                  ("bitmap.png", ico((20, data(bitmap, "DIB"))), (20, 20)),
+                  ("unused.png", ico((16, b"?"), (20, data(bitmap, "DIB"))), (20, 20)),
                   ("mac-small.png", icns((b"icp4", small)), (16, 16)),
                   # an old icon: packed colour planes (runs of up to 128 plain bytes) and a mask
                   ("mac-old.png", icns((b"is32", b"".join(b"\x7f" + planes[i:i + 128] for i in range(0, 768, 128))),
@@ -3195,6 +3246,13 @@ class CoreCleaning(Base):
                 with Image.open(dst) as im:
                     self.assertEqual((im.format, im.size), ("PNG", size))
                     self.assertEqual(im.convert("RGB").tobytes(), gradient(size=size).tobytes())
+        src = os.path.join(folder, "texture-small.png")  # a JPEG inside: its pixels are only close
+        with open(src, "wb") as fh:
+            fh.write(blp(data(gradient(size=(16, 16)), "JPEG")))
+        with limits:
+            self.mr.strip_file(src, self.path("out", "texture-small.png"))
+        with Image.open(src) as im, Image.open(self.path("out", "texture-small.png")) as out:
+            self.assertEqual((out.format, out.convert("RGB").tobytes()), ("PNG", im.convert("RGB").tobytes()))
         # A file that only starts like one is left to the image library's own error.
         for name, content in (("cut.png", ico((16, big))[:15]), ("nowhere.png", ico((16, b""))),
                               ("cut.webp", refused["canvas.webp"][:20]), ("mac-cut.png", refused["mac.png"][:60]),
@@ -3270,29 +3328,79 @@ class CoreCleaning(Base):
                 mock.patch.object(Image.core, "new", guard(real_new)), warnings.catch_warnings():
             warnings.simplefilter("ignore")
             for path in files:
-                why = None
                 try:
-                    self.mr._check_gif_frames(path, budget=True)
-                except ValueError as e:
-                    why = str(e)
-                del fills[:]
-                unreadable = False
-                try:
-                    with Image.open(path) as im:
-                        for i in range(8):
-                            im.seek(i)
-                            im.load()
-                except (EOFError, MemoryError):  # the end, or a huge buffer refused above
-                    pass
-                except Exception:
-                    unreadable = True
-                name = f"{os.path.basename(path)}: {raw(path)!r}"
-                if why is None:
-                    self.assertEqual(fills, [], name)
-                else:
-                    refused += 1
-                    self.assertTrue(fills or unreadable or why == self.mr._BUDGET_ERROR, f"{name}: {why}")
+                    self.mr.strip_file(path, self.path("odd-out", "x.gif"))
+                except Exception as e:
+                    refused += "too large" in str(e)
+                self.mr._removable_metadata(path)
+                self.mr._residual_metadata(path)
+                self.assertEqual(fills, [], f"{os.path.basename(path)}: {raw(path)!r}")
         self.assertGreater(refused, 100)  # the huge frames are really there
+
+    def test_size_limit_inside_the_image_library_is_only_the_extensions_own(self):
+        # The extension's limit is added to Pillow's own size check only while the extension holds an
+        # image open, in that thread: the web UI (e.g. an X/Y/Z grid saved meanwhile) keeps Pillow's.
+        big, small = self.path("in", "big.png"), self.path("in", "small.png")
+        gradient(size=(40, 30)).save(big)
+        gradient(size=(16, 16)).save(small)
+        seen = []
+
+        def other():
+            with Image.open(big) as im:
+                im.load()
+                seen.append(im.size)
+
+        before = Image.MAX_IMAGE_PIXELS
+        with mock.patch.object(self.mr, "_MAX_IMAGE_PIXELS", 1000):
+            with self.mr._open_image(small):
+                thread = threading.Thread(target=other)
+                thread.start()
+                thread.join()
+                with self.assertRaisesRegex(ValueError, "too large"):
+                    Image.open(big)
+            self.assertEqual(seen, [(40, 30)])
+            for _ in range(2):  # also after a refusal: nothing stays switched on
+                with self.assertRaisesRegex(ValueError, "too large"):
+                    self.mr.strip_file(big, self.path("out", "big.png"))
+            other()
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(Image.MAX_IMAGE_PIXELS, before)
+        # "Reload UI" loads the extension again: its check takes the place of the old one.
+        real = Image._decompression_bomb_check._mr_real
+        again = forge_stubs.load_extension(self.root)
+        with again._open_image(small):
+            pass
+        self.assertIs(Image._decompression_bomb_check._mr_real, real)
+        self.assertFalse(hasattr(real, "_mr_real"))
+
+    def test_metadata_of_an_image_declared_over_the_limit_is_still_read(self):
+        # An image whose own size is over the limit is refused by a cleaning, but nothing is decoded
+        # when it is opened: what only reads its metadata still tells it (a clean one is not called
+        # unreadable) and a nameless upload is refused for its size, not as an unsupported format.
+        exif = Image.Exif()
+        exif[270] = "a prompt"
+        limits = mock.patch.object(self.mr, "_MAX_IMAGE_PIXELS", 1000)
+        for fmt, ext in (("PNG", ".png"), ("JPEG", ".jpg"), ("TIFF", ".tif"), ("BMP", ".bmp"), ("GIF", ".gif")):
+            for tagged in (False, True) if ext in (".png", ".jpg", ".tif") else (False,):
+                src, upload = self.path("in", f"big{tagged}{ext}"), self.path("in", f"upload-{fmt}-{tagged}")
+                for path in (src, upload):
+                    gradient(size=(40, 30)).save(path, fmt, **({"exif": exif} if tagged else {}))
+                with self.subTest(fmt=fmt, tagged=tagged), limits, mock.patch.object(Image, "MAX_IMAGE_PIXELS", None), \
+                        mock.patch.object(ImageFile.ImageFile, "load", side_effect=AssertionError("decoded")):
+                    self.assertEqual(bool(self.mr._removable_metadata(src)), tagged)
+                    self.assertIsNotNone(self.mr._removable_metadata(src))
+                    self.assertEqual(self.mr._upload_name(upload), os.path.basename(upload) + ext)
+                    self.assertTrue(self.mr._unrewritable_metadata(src))  # never called clean unseen
+                    with self.assertRaisesRegex(ValueError, "too large"):
+                        self.mr.strip_file(src, self.path("out", "x" + ext))
+
+    def test_every_image_file_is_opened_through_the_guarded_function(self):
+        # The size limit holds only for files opened by _open_image. The two other calls read a
+        # small image the extension itself has just built in memory (probes of the image library).
+        source = inspect.getsource(self.mr)
+        calls = [line.strip() for line in source.splitlines() if re.search(r"(?<!`with )Image\.open\(", line)]
+        self.assertEqual(calls, ["im = Image.open(source, **kwargs)", "with Image.open(buf) as im:",
+                                 "with Image.open(io.BytesIO(head + colours + data)) as im:"])
 
     def photoshop_file(self, mode=3, planes=(200, 100, 50), bits=8, layers=0, version=1):
         """A 6x4 Photoshop file with XMP. mode: 0 Bitmap, 1 greyscale, 3 RGB, 4 CMYK. planes: the value
