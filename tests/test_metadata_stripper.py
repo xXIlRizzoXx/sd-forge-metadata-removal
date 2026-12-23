@@ -33,7 +33,7 @@ import warnings
 import zlib
 from unittest import mock
 
-from PIL import Image, ImageChops, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin, features
+from PIL import Image, ImageChops, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin, TiffImagePlugin, features
 
 import forge_stubs
 
@@ -8103,6 +8103,21 @@ class UploadsAndButtons(Base):
         self.assertTrue({name: raw(os.path.join(folder, name)) for name in before} == before)
         self.assertEqual(len(os.listdir(folder)), len(before) + len(dirty))
 
+    def test_every_text_or_metadata_tag_of_a_tiff_is_found(self):
+        # The check behind "already a clean copy" and Batch from Directory's list of copies that
+        # still hold metadata, one tag at a time (the EXIF, ICC and GPS blocks are in the next test).
+        # The numbers are written here, not taken from the module: one dropped there must fail.
+        for tag in (269, 270, 271, 272, 285, 305, 306, 315, 316, 700, 33432, 33723, 34377, 37510, 37724,
+                    40091, 40092, 40093, 40094, 40095):
+            with self.subTest(tag=tag):
+                path = self.path("lib", f"{tag}.tif")
+                tags = TiffImagePlugin.ImageFileDirectory_v2()
+                tags.tagtype[tag] = 7  # plain bytes, whatever the tag's usual type
+                tags[tag] = SECRET_B
+                gradient().save(path, tiffinfo=tags)
+                self.assertIn(SECRET_B, raw(path))
+                self.assertIn(f"tiff:{tag}", self.mr._removable_metadata(path))
+
     def test_files_with_metadata_outside_the_text_fields_are_never_called_clean(self):
         # A copy-named file (copy mode) or a file put by hand into the dedicated folder whose
         # metadata sits where the quick check did not look (a PNG C2PA or ICC chunk, a TIFF
@@ -9628,6 +9643,10 @@ class StealthInfotext(Base):
 class Settings(Base):
     def test_defaults_registered(self):
         self.assertEqual(self.opts.mr_output_mode, self.mr.MODE_FOLDER)
+        info = self.opts._infos["mr_output_mode"]  # all three modes can be picked in Settings
+        self.assertIs(info.component, forge_stubs.gradio.Radio)
+        self.assertEqual(info.component_args,
+                         {"choices": [self.mr.MODE_FOLDER, self.mr.MODE_COPY, self.mr.MODE_OVERWRITE]})
         self.assertEqual(self.opts.mr_folder_name, "Metadata Removal")
         self.assertTrue(self.opts.mr_preserve_structure)
         self.assertEqual(self.opts.mr_copy_suffix, "_clean")
@@ -9692,6 +9711,24 @@ class Settings(Base):
         tabs = self.mr.on_ui_tabs()
         self.assertEqual(tabs[0][1], "Metadata Removal")
 
+    def test_every_part_is_hooked_into_the_web_ui(self):
+        # The web UI builds the tab and the two buttons only through the registered callbacks, and
+        # shows the txt2img/img2img section only when show() gives AlwaysVisible. The other tests
+        # call these functions directly: without a hook its part would be missing unnoticed.
+        gr, registered = forge_stubs.gradio, forge_stubs.REGISTERED
+        self.assertEqual([tab[1] for fn in registered.get("on_ui_tabs", []) for tab in fn()], ["Metadata Removal"])
+        for component in (gr.Image(elem_id="pnginfo_image"),
+                          gr.Button("Delete", elem_id="t_image_browser_del_img_btn"),
+                          gr.Textbox(label="Generation Info"),
+                          gr.Textbox(label="File Name")):
+            for fn in registered.get("on_after_component", []):
+                fn(component)
+        ids = [c.elem_id for c in forge_stubs.COMPONENTS]
+        self.assertEqual(ids.count("metadata_removal_pnginfo_btn"), 1)
+        self.assertEqual(ids.count("t_metadata_removal_btn"), 1)
+        for is_img2img in (False, True):
+            self.assertIs(self.mr.MetadataRemovalScript().show(is_img2img), self.mr.scripts.AlwaysVisible)
+
     def tab_handlers(self):
         """Every function the top tab wires to an event."""
         start = len(forge_stubs.COMPONENTS)
@@ -9726,6 +9763,29 @@ class Settings(Base):
         self.assertNoSecret(download.get("value"))
         _, files = self.mr.clean_batch([types.SimpleNamespace(name=src)])
         self.assertEqual(files.get("value"), [download.get("value")])
+
+    def test_batch_from_directory_button_sends_its_own_fields(self):
+        # The steps of the click, run with the fields they are wired to: with the two fields
+        # swapped, or one left out, no folder could be cleaned from the tab.
+        folder = os.path.dirname(self.path("photos", "top.png"))
+        for name in ("top.png", "sub/deep.png"):
+            gradient().save(self.path("photos", *name.split("/")), pnginfo=png_info(parameters=SECRET))
+        for version in ("3.41.2", "4.40.0"):
+            for recursive, cleaned in ((False, 1), (True, 2)):
+                with self.subTest(gradio=version, recursive=recursive):
+                    self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
+                    self.mr.on_ui_tabs()
+                    parts = forge_stubs.COMPONENTS
+                    after = parts[next(i for i, c in enumerate(parts) if c.label == "Input directory"):]
+                    at = next(i for i, c in enumerate(after) if c.args == ("Clean metadata",))
+                    button, box = after[at:at + 2]  # the button and the message below it
+                    values = {"Input directory": folder, "Include subfolders": recursive}
+                    shown = []
+                    for call in button.events[0].calls:
+                        self.assertEqual(call.get("outputs"), [box])
+                        shown.append(call["fn"](*[values[c.label] for c in call.get("inputs", [])]))
+                    self.assertIn("Cleaning metadata", shown[0])
+                    self.assertIn(f"cleaned: {cleaned} ", shown[-1])
 
     def test_ui_on_gradio_3_without_its_queue(self):
         # AUTOMATIC1111 --no-gradio-queue: Gradio 3 refuses to start the whole web UI when an
