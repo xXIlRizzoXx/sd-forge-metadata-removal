@@ -132,7 +132,10 @@ three modes (an unknown value counts as the default):
     of a Motion Photo: see the list of what is removed, below) is lost for good. A
     <name>.txt next to an image that still holds the prompt (the web UI's "save_txt" file)
     is reported, never deleted (through a file symlink, also the one next to the image it
-    points to); the Image Browser's "Send to" buttons then send the clean image; the image keeps its modification date (and on Windows its
+    points to). After "Delete metadata" the Image Browser's "Send to" buttons send the clean
+    image; after Batch from Directory an image already selected there must be selected again
+    first (until then they can still send the old copy, prompt included).
+    The image keeps its modification date (and on Windows its
     Hidden flag; on Windows an image with permissions of its own, e.g. readable only by you,
     gets those of its folder), a file symlink has the image it points to rewritten (a file in a format
     not written here, e.g. an AVIF, is reported as an error and left as it is), and an
@@ -3866,7 +3869,8 @@ def ib_delete_metadata(img_file_name):
     """Clean the image selected in the Image Browser according to the Settings.
 
     Returns TWO values: the parameters text for the «Generation Info» box (emptied only when
-    the image was overwritten, i.e. the selected file itself is clean now; left as it is when a
+    the image was overwritten, i.e. the selected file itself is clean now: the Image Browser can
+    then write there the text of a .txt with the same name, see _ib_show_file; left as it is when a
     copy was made or nothing was cleaned: the Image Browser read it from the file, e.g. from the
     EXIF of a JPEG, which this function cannot read back) and a confirmation HTML message
     to show below the button — so the action is visible even when the original stays
@@ -4049,7 +4053,8 @@ def _ib_show_info(current, result):
 def _ib_show_info_add(current, result):
     """_ib_show_info, plus the Image Browser's «Additional Generation Info» HTML box (filled from
     the file when an image is selected, see its option image_browser_info_add): after an
-    overwrite it shows what the new «Generation Info» holds, in a text of this extension
+    overwrite it shows what this step writes in «Generation Info» (not the text of a .txt with the
+    same name, which the Image Browser can put there next: see _ib_show_file), in a text of this extension
     ("Nothing found in the image." for a clean image). When the image is selected again the
     Image Browser fills the box itself (with modules.extras.run_pnginfo, which always lists the
     "parameters" key: "parameters" and "None" for a clean image)."""
@@ -4065,7 +4070,10 @@ def _ib_show_file(current, result):
     """Image Browser button, after the last step: the path of the overwritten image for the Image
     Browser's hidden image, whose copy (made when the image was selected) its «Send to» buttons
     use: they would send the old image, prompt included. Only when _ib_show_info shows the new
-    «Generation Info». The Image Browser then reads the info again, as when it is selected."""
+    «Generation Info». The Image Browser then reads the info again, as when it is selected: without
+    parameters in the image, the text of a .txt with the same name (if any) goes into «Generation
+    Info». It does not when the hidden image's value stays the same (e.g. on Forge Neo an image
+    generated since the web UI was started, which is served from its own path)."""
     return current if isinstance(_ib_show_info(current, result), str) else gr.update()
 
 

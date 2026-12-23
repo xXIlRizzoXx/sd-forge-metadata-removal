@@ -7696,6 +7696,30 @@ class UploadsAndButtons(Base):
             fh.write(b"not an image")
         self.assertEqual(chain[3]["fn"](broken, clean(self.mr.MODE_OVERWRITE, broken)), update)
 
+    def test_docs_say_what_the_image_browser_shows_and_sends_after_an_overwrite(self):
+        def flat(text):
+            return " ".join(text.split())
+
+        # After an overwrite the Image Browser reads the info again (see _ib_show_file): without
+        # parameters in the image, the text of a .txt with the same name goes into «Generation
+        # Info». The docs said only that the box is emptied, as if the cleaning had failed.
+        readme = repo_text("README.md")
+        button = flat(readme.split('3. **"Delete metadata" button in the Image Browser**')[1].split("\n4. **")[0])
+        self.assertIn("If a `.txt` file with the same name is next to the image", button)
+        self.assertIn("can then show its text in *Generation Info*", button)
+        for fn in (self.mr.ib_delete_metadata, self.mr._ib_show_info_add, self.mr._ib_show_file):
+            with self.subTest(fn=fn.__name__):
+                self.assertIn("«Generation Info»", flat(fn.__doc__))
+                self.assertIn("the text of a .txt with the same name", flat(fn.__doc__))
+        # Only the button gives the "Send to" buttons the clean image: after Batch from Directory
+        # they send the copy made when the image was selected, prompt included.
+        for name, text in (("README.md", flat(readme).replace("*", "")),
+                           ("module docstring", flat(self.mr.__doc__).replace('"', ""))):
+            with self.subTest(text=name):
+                self.assertNotIn("Send to buttons then send the clean image", text)
+                self.assertRegex(text, r"After Delete metadata,? the Image Browser's Send to buttons send the clean "
+                                       r"image; after Batch from Directory,? [^.]*selected again")
+
     def test_image_browser_click_while_another_image_is_being_cleaned(self):
         # Image A being cleaned (a large PNG: seconds), image B selected and the button clicked
         # again: both Gradio versions drop the cleaning step of that click without a word, its first

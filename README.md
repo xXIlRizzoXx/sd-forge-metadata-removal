@@ -107,7 +107,10 @@ The extension works in **four places**:
    and then the *Additional Generation Info* box (shown with the Image Browser's setting of
    that name) says "Nothing found in the image." instead of the old prompt, until the image
    is selected again (the Image Browser then shows its own text for a clean image,
-   "parameters" and "None").
+   "parameters" and "None"). If a `.txt` file with the same name is next to the image (e.g.
+   written by *save_txt*), the Image Browser can then show its text in *Generation Info*,
+   whatever it is, as when a clean image is selected: that text comes from the `.txt`,
+   which is left as it is, not from the image.
    The message below the button names the image it refers to and goes when you select
    another one; an image in a format it cannot clean (e.g. AVIF) is left as it is, and the
    message says so. One image is cleaned at a time: a click while another image is still
@@ -202,8 +205,10 @@ modes**:
   names it with its subfolder, and the console lists all of them). A `.txt` file
   with the same name that holds the prompt (written by the web UI's *save_txt* option) is
   left as it is: the summary and the Image Browser button warn about it (through a file
-  symlink, also about the one next to the image it points to). The Image Browser's *Send to*
-  buttons then send the clean image. The Image Browser's
+  symlink, also about the one next to the image it points to). After *Delete metadata* the
+  Image Browser's *Send to* buttons send the clean image; after *Batch from Directory* an image
+  that was already selected in the Image Browser must be selected again first: until then they
+  can still send the copy made when it was selected, prompt included. The Image Browser's
   own index (its *EXIF keyword search* and the sorting by parameters) forgets the old
   parameters of the rewritten images, and the text of the rows removed from its database is
   overwritten in the file, which is then compacted so that no older copy of that text stays

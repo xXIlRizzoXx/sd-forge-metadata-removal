@@ -415,6 +415,9 @@ versioning follows [SemVer](https://semver.org/).
 - The Image Browser's **Send to** buttons (*Send to extras*, *Send to img2img*, …) send the clean
   image after **Delete metadata** in overwrite mode: until the image was selected again they
   sent the copy made when it was selected, and *Extras* wrote its prompt into the new file.
+  After *Batch from Directory* an image already selected there must still be selected again
+  first. The Image Browser also reads the image's information again after the button: with a
+  `.txt` of the same name next to the image, *Generation Info* can show the text of that file.
 - The Image Browser **Delete metadata** button on an image in a format it does not clean (e.g.
   AVIF, SVG, a video) now says the image was NOT cleaned: it answered "Select a supported image
   first.", as if nothing were selected. So does a click on an image the Image Browser still
