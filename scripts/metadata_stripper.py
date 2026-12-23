@@ -22,7 +22,9 @@ What it adds:
      infotext, untouched here; the web UI launched with --no-prompt-history does not
      create it, but a params.txt already there stays until it is deleted: the option only
      stops the web UI from writing it). The "save_txt" sidecar
-     is not written (or kept, if the setting says so); any other .txt file with
+     is not written (or kept, if the setting says so), and one left by an earlier
+     generation whose image is written over is deleted when it holds the same text (one
+     with other generation parameters is only reported); any other .txt file with
      the same name (e.g. a training caption) is never deleted (with the setting
      off the sidecar is written as the web UI would, replacing a file with that
      name; next to a Save copy too, but the Zip and the list of files to download do not
@@ -212,7 +214,9 @@ its depth):
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
     is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, a 16-bit
     animated PNG, whose frames are rebuilt with 8, a TIFF with an extra channel that Pillow
-    does not read, e.g. a mask saved by a photo editor, and a multi-page TIFF that mixes float pages
+    does not read, e.g. a mask saved by a photo editor, a grey TIFF whose values would change
+    sign, i.e. unsigned 32-bit ones from 2147483648 up or negative 8-bit ones, which Pillow
+    cannot write, and a multi-page TIFF that mixes float pages
     whose zero is white with pages of other kinds, except 1 to 8-bit grey, are reported as an
     error and left as they are; a 12-bit grey TIFF is rewritten with 16 bits per sample, every
     shade kept; a palette PNG, BMP or TIFF, such as a PNG made smaller with pngquant or an 8-bit BMP,
@@ -412,6 +416,9 @@ _TIFF_DEEP_ERROR = ("16-bit colour TIFF (more than 8 bits per sample): it cannot
                     "without losing its bit depth, so it is left as it is")
 _TIFF_CHANNEL_ERROR = ("TIFF with an extra channel (e.g. a saved mask) that the image library of this web UI does "
                        "not read: it cannot be rewritten here without losing it, so it is left as it is")
+_TIFF_SIGN_ERROR = ("grayscale TIFF whose values would change sign (unsigned 32-bit ones from 2147483648 up, or "
+                    "negative 8-bit ones): the image library of this web UI cannot write them, so it is left "
+                    "as it is")
 _TIFF_WHITE_ERROR = ("multi-page TIFF with float pages whose zero is white next to other pages: they cannot "
                      "be rewritten together here without turning some into a negative, so it is left as it is")
 _APNG_DEEP_ERROR = ("16-bit animated PNG: its frames cannot be rewritten here without losing their "
@@ -436,6 +443,19 @@ def _tiff_channel_lost(im: Image.Image) -> bool:
     editor), and the page would be rewritten without it. Which ones depends on its version."""
     try:
         return (im.tag_v2.get(277) or 1) > len(im.getbands())  # SamplesPerPixel of the current page
+    except Exception:
+        return False
+
+
+def _tiff_sign_lost(im: Image.Image) -> bool:
+    """True for a loaded grey TIFF page with values that would change sign: Pillow holds unsigned
+    32-bit ones as signed and signed 8-bit ones as unsigned (Pillow 9.5 does not open these) and
+    declares them so in the file it writes. Lower values come out the same: they are rewritten."""
+    try:
+        bits, form = ((v[0] if isinstance(v, tuple) else v)  # of the current page
+                      for v in (im.tag_v2.get(258), im.tag_v2.get(339) or 1))  # BitsPerSample, SampleFormat
+        return ((im.mode == "I" and (bits, form) == (32, 1) and im.getextrema()[0] < 0)
+                or (im.mode == "L" and (bits, form) == (8, 2) and im.getextrema()[1] > 127))
     except Exception:
         return False
 
@@ -496,6 +516,8 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng:
             # Pillow 9.5 turns a page by its EXIF Orientation only when it decodes it, which
             # changes its size: decoded first, the page and its copy have the same size.
             im.load()
+            if _tiff_sign_lost(im):
+                raise ValueError(_TIFF_SIGN_ERROR)
             frames.append(_clean_page(im))
             durations.append(0)
             continue
@@ -1172,7 +1194,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     clean frame);
     for PNG the rewrite is lossless. A multi-page TIFF keeps every page; a 16-bit colour TIFF
     raises ValueError (Pillow reads it with 8 bits per sample), and so do one with a channel that
-    Pillow does not read (see _tiff_channel_lost) and one that mixes float
+    Pillow does not read (see _tiff_channel_lost), a grey one whose values would change sign (see
+    _tiff_sign_lost) and one that mixes float
     pages whose zero is white with pages it cannot be written with. The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
     not written here see `kind` below). A file rewritten in place keeps its dates. ext: the
@@ -1283,6 +1306,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 raise ValueError(_TIFF_DEEP_ERROR)
             if src_format == "TIFF" and _tiff_channel_lost(im):
                 raise ValueError(_TIFF_CHANNEL_ERROR)
+            if src_format == "TIFF" and _tiff_sign_lost(im):
+                raise ValueError(_TIFF_SIGN_ERROR)
             clean = _clean_page(im)
             key = clean.info.get("transparency")
             depth = _png_grey_depth(src_path) if src_format == "PNG" and isinstance(key, int) else 0
@@ -2513,9 +2538,11 @@ def _sidecar_txt(params, path: str) -> None:
 
     With the infotext dropped by _on_before_image_saved the webui writes none. Setting on:
     a .txt the webui still wrote for THIS image (e.g. another extension put the infotext
-    back) is deleted; any other .txt with that name, such as a caption in a training
-    dataset, is never deleted. Setting off: it is written as the webui would have done
-    (replacing a file with that name)."""
+    back) is deleted, and so is the one of an earlier generation this image was written over
+    (the same name, "Append an ascending number to the filename" off) when it holds the very
+    infotext of this image; one with other generation parameters is only reported. Any other
+    .txt with that name, such as a caption in a training dataset, is never deleted. Setting
+    off: it is written as the webui would have done (replacing a file with that name)."""
     if not getattr(shared.opts, "save_txt", False):
         return
     written = [f"{v}\n" for v in (params.pnginfo or {}).values() if v is not None]
@@ -2524,11 +2551,23 @@ def _sidecar_txt(params, path: str) -> None:
             # Where the webui writes it: next to image.already_saved_as, on both hosts.
             host = getattr(params.image, "already_saved_as", None) or params.filename
             txt = os.path.splitext(host)[0] + ".txt"
+            # Not with the "number suffix" action of AUTOMATIC1111: there that .txt goes with the
+            # older image, left as it is under that name.
+            stale = os.path.splitext(host)[0] == os.path.splitext(path)[0]
+            if stale:
+                dropped = (getattr(params, "_mr_info", None) or {}).values()
+                written += [f"{v}\n" for v in dropped if isinstance(v, str) and "Steps: " in v]
             if written and os.path.isfile(txt):
-                with open(txt, encoding="utf8") as fh:
-                    content = fh.read(max(len(w) for w in written) + 1)
-                if content in written:
-                    os.remove(txt)
+                try:
+                    with open(txt, encoding="utf8") as fh:
+                        content = fh.read(max(len(w) for w in written) + 1)
+                    if content in written:
+                        os.remove(txt)
+                except (OSError, UnicodeError):
+                    pass  # reported below if it holds generation parameters
+                if stale and _params_txt(path) and txt not in (getattr(params.p, "_mr_failed", None) or ()):
+                    _auto_clean_failed(params.p, txt, "it holds the generation parameters of an image "
+                                                      "with this name; not deleted")
         elif not written:
             infos = getattr(params, "_mr_info", None) or {}
             info = infos.get("parameters")
@@ -3735,7 +3774,8 @@ def on_ui_tabs():
             "hidden in the pixels themselves (a stealth infotext), which is only reported. "
             "PNG, lossless WEBP and TIFF are rewritten losslessly (a 16-bit colour TIFF and a "
             "16-bit animated PNG are left as they are and listed as an error, and so are a TIFF "
-            "with an extra channel that cannot be kept, e.g. a saved mask, and, on "
+            "with an extra channel that cannot be kept, e.g. a saved mask, a scientific "
+            "grayscale TIFF whose values cannot be kept and, on "
             "AUTOMATIC1111, an animated PNG that cannot be written back as an animation, e.g. a "
             "fade of its transparency (its see-through parts change where its colours do not) or a "
             "frame (or identical frames in a row) shown for 65.5 seconds or more); JPEG keeps its "

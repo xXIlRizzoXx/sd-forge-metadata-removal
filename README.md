@@ -333,7 +333,9 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   rewritten without losing their bit depth, so they are listed as an error and left as they
   are. So are a TIFF with an extra channel that the web UI's image library does not read (e.g. a
   mask or an alpha channel added in a photo editor and saved as an "unspecified" one; on
-  AUTOMATIC1111 the first one of an RGB image is read, and kept), which would be lost, and a
+  AUTOMATIC1111 the first one of an RGB image is read, and kept), which would be lost, a
+  grayscale TIFF whose values would change sign (scientific data: unsigned 32-bit values from
+  2147483648 up, or negative 8-bit values), which that library cannot write, and a
   multi-page TIFF that mixes floating-point pages whose zero is white with pages of
   other kinds (not 1 to 8-bit grayscale ones), which cannot be written together. A 12-bit
   grayscale TIFF is rewritten with 16 bits per sample (every shade is kept). A palette image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
@@ -465,7 +467,10 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
   (e.g. a prompt pasted into the box by mistake). An image whose copy name would still be
   longer than a file name can be (255 characters) is not copied, and the message says so.
 - Also delete the sidecar `.txt` parameters file during automatic cleaning: only the one
-  the web UI writes for that image (*save_txt*); any other `.txt` with the same name, such
+  the web UI writes for that image (*save_txt*), also when it was left by an earlier
+  generation with the same file name (*Append an ascending number to the filename* off) and
+  holds the same text. One with other generation parameters is not deleted, but reported below
+  the image gallery and in the console. Any other `.txt` with the same name, such
   as a caption in a training dataset, is never deleted. If off, the `.txt` is still written
   as the web UI writes it, which replaces a file with that name (e.g. a caption `image1.txt`
   next to `image1.png`); for a copy made with the gallery's *Save* or *Zip* button it is

@@ -39,7 +39,10 @@ versioning follows [SemVer](https://semver.org/).
 - **Automatic cleaning** with the *number suffix* replace action: the new `-1`, `-2`, …
   file is cleaned, and an older file with the same name is no longer rewritten.
 - The sidecar `.txt` is deleted only when the web UI wrote it for that image: other `.txt`
-  files with the same name (e.g. training captions) are no longer deleted. With the setting
+  files with the same name (e.g. training captions) are no longer deleted. One left by an
+  earlier generation whose image is written over (*Append an ascending number to the filename*
+  off) is deleted when it holds the same text as the new image's; with other generation
+  parameters it stays, and a warning below the image gallery says so. With the setting
   that deletes it turned off, the `.txt` is written as the web UI writes it, which replaces a
   file with that name (e.g. a caption `image1.txt` next to `image1.png`); next to a copy made
   with the gallery's *Save* or *Zip* button too, but the Zip and the list of files to
@@ -119,6 +122,10 @@ versioning follows [SemVer](https://semver.org/).
   and listed as an error: it was rewritten without that channel and reported as cleaned, so in
   overwrite mode the channel was lost. On AUTOMATIC1111 the first such channel of an RGB image
   is read, and kept.
+- A **grayscale TIFF whose values would change sign** (scientific data: unsigned 32-bit values
+  from 2147483648 up or, on Forge Neo, negative 8-bit values) is left as it is and listed as an
+  error: its brightest values came out negative (the negative ones positive), reported as
+  cleaned. One with lower values, or with signed 32-bit values, is cleaned as before.
 - A 16-bit or floating-point **grayscale TIFF whose zero is white** (as some scanners and
   scientific programs write it) keeps its look: it came out as a negative, reported as cleaned.
   A multi-page TIFF that mixes such floating-point pages with pages of other kinds (not 1 to

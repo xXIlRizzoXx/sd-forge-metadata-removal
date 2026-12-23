@@ -151,13 +151,15 @@ def tiff_rgb(samples, bits=(16,), size=(4, 2), description=SECRET):
 
 def tiff_grey(*pages, description=SECRET):
     """A little-endian, uncompressed grey TIFF, one strip per page. pages: (bits per sample, value
-    of PhotometricInterpretation, 0 = zero is white or 1 = zero is black, rows of values); 32 bits
+    of PhotometricInterpretation, 0 = zero is white or 1 = zero is black, rows of values and, if
+    not the usual one, the value of SampleFormat: 1 unsigned, 2 signed, 0 no such tag); 32 bits
     are floats, 12 bits are packed two to three bytes, 24 stands for an 8-bit RGB page (each value
     written three times). Pillow writes no 12-bit and no "zero is white" page."""
     data = bytearray(b"II*\x00" + struct.pack("<I", 8))
     desc = description.encode() + b"\x00"
-    for page, (bits, photometric, rows) in enumerate(pages):
+    for page, (bits, photometric, rows, *form) in enumerate(pages):
         w, h, samples = len(rows[0]), len(rows), 3 if bits == 24 else 1
+        form = form[0] if form else 3 if bits == 32 else 1
         pixels = b""
         for row in rows:
             if bits == 12:
@@ -165,11 +167,12 @@ def tiff_grey(*pages, description=SECRET):
                 packed += "0" * (-len(packed) % 8)  # a row ends on a whole byte
                 pixels += int(packed, 2).to_bytes(len(packed) // 8, "big")
             else:
-                pixels += struct.pack(f"<{w * samples}{ {8: 'B', 16: 'H', 24: 'B', 32: 'f'}[bits] }",
+                code = "f" if form == 3 else {8: "B", 16: "H", 24: "B", 32: "I"}[bits]
+                pixels += struct.pack(f"<{w * samples}{code.lower() if form == 2 else code}",
                                       *[v for v in row for _ in range(samples)])
         tags = [(256, 3, 1, w), (257, 3, 1, h), (258, 3, samples, 8 if bits == 24 else bits), (259, 3, 1, 1),
                 (262, 3, 1, photometric), (270, 2, len(desc), None), (273, 4, 1, None), (277, 3, 1, samples),
-                (278, 3, 1, h), (279, 4, 1, len(pixels)), (339, 3, 1, 3 if bits == 32 else 1)]
+                (278, 3, 1, h), (279, 4, 1, len(pixels))] + ([(339, 3, 1, form)] if form else [])
         desc_at = len(data) + 2 + 12 * len(tags) + 4
         bits_at = desc_at + len(desc) + len(desc) % 2
         pixels_at = bits_at + 6
@@ -1567,6 +1570,49 @@ class CoreCleaning(Base):
                             self.assertTrue(all(abs(g - w * 65535 / 4095) <= 1 for g, w in zip(got, want)))
                         else:  # a real 16-bit page with low values only stays as it is
                             self.assertEqual(got, want)
+
+    def test_grey_tiff_whose_values_would_change_sign_is_left_as_it_is(self):
+        # Pillow reads unsigned 32-bit grey as signed (SampleFormat 1, or no such tag) and always
+        # writes it as signed: every value from 2147483648 up became negative, reported as cleaned.
+        # The same the other way round for signed 8-bit grey, which only the Pillow of Forge Neo
+        # opens: -128 became 128.
+        full, low = [[0, 1431655765, 2863311530, 4294967295]], [[0, 1, 65536, 2147483647]]
+        signed, small = [[-2147483648, -1, 0, 2147483647]], [[0, 1, 90, 255]]
+        cases = {"32.tif": [(32, 1, full, 1)], "32-no-tag.tif": [(32, 1, full, 0)],
+                 "second-page.tif": [(8, 1, small), (32, 1, full, 1)], "named.png": [(32, 1, full, 1)],
+                 "8-signed.tif": [(8, 1, [[-128, -1, 0, 127]], 2)]}
+        for name, content in cases.items():
+            src, data = self.path("left", name), tiff_grey(*content)
+            with open(src, "wb") as fh:
+                fh.write(data)
+            for dst in (self.path("left_out", name), src):  # a copy, then in place
+                with self.subTest(name, dst=dst):
+                    with self.assertRaises((ValueError, Image.UnidentifiedImageError)) as caught:
+                        self.mr.strip_file(src, dst)
+                    if name != "8-signed.tif" or not isinstance(caught.exception, Image.UnidentifiedImageError):
+                        self.assertIn("change sign", str(caught.exception))
+                    self.assertTrue(raw(src) == data, "the file was rewritten")
+                    self.assertEqual(os.path.exists(dst), dst == src)
+        folder = os.path.dirname(self.path("left", "32.tif"))
+        self.assertEqual(sorted(os.listdir(folder)), sorted(cases))  # no temporary file left
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn(f"cleaned: 0 — errors: {len(cases)}", report)
+        self.assertIn("change sign", report)
+        # The values of these stay the same: they are cleaned.
+        for name, content in {"low.tif": [(32, 1, low, 1)], "low-no-tag.tif": [(32, 1, low, 0)],
+                              "signed.tif": [(32, 1, signed, 2)], "16-signed.tif": [(16, 1, [[-32768, -1, 0, 9]], 2)],
+                              "8.tif": [(8, 1, small)], "8-no-tag.tif": [(8, 1, small, 0)],
+                              "pages.tif": [(32, 1, signed, 2), (32, 1, low, 1), (8, 1, small)]}.items():
+            src = self.path("whole", name)
+            with open(src, "wb") as fh:
+                fh.write(tiff_grey(*content))
+            for n, dst in enumerate((self.path("whole_out", name), src, src)):  # a copy, in place, again
+                with self.subTest(name, n=n):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    got = [struct.unpack("=4i" if mode == "I" else "4B", data) for mode, _size, data in pages(dst)]
+                    self.assertEqual(got, [tuple(rows[0]) for _bits, _white, rows, *_form in content])
 
     def test_multipage_tiff_pages_are_turned_by_their_orientation(self):
         # AUTOMATIC1111 (Pillow 9.5) turns a TIFF page by its EXIF Orientation only when it decodes
@@ -3567,6 +3613,70 @@ class AutoClean(Base):
         self.done(p, script)
         self.assertNoSecret(path)
         self.assertFalse(os.path.exists(self.out("txt2img-images", "00011-123.txt")))
+
+    def test_sidecar_txt_of_an_earlier_generation_with_the_same_name(self):
+        # "Append an ascending number to the filename" off: made again with the checkbox on, the
+        # image replaces the one of an earlier generation, but its .txt with the prompt stayed next
+        # to the clean image, and nothing said so (the 1.0.0 deleted it).
+        self.opts.save_txt = True
+        info, other = (f"{SECRET} {n}\nNegative prompt: x\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
+        for host in ("forge", "a1111"):
+            folder = f"txt2img-{host}"
+            path, txt = self.out(folder, "123.png"), self.out(folder, "123.txt")
+            for first, gone in ((info, True), (other, False)):
+                with self.subTest(host, gone=gone):
+                    p, script = self.make_p(False)
+                    ForgeSave(self.mr, host)(gradient(), path, p, info=first)
+                    self.done(p, script)
+                    self.assertEqual(self.read_text(txt), first + "\n")
+                    p, script = self.make_p(True)
+                    processed = types.SimpleNamespace(images=[], comments="")
+                    console = io.StringIO()
+                    with contextlib.redirect_stdout(console):
+                        for _ in range(2):  # two images of the job under the same name: said once
+                            ForgeSave(self.mr, host)(gradient(), path, p, info=info)
+                        script.postprocess(p, processed, True)
+                    self.assertNoSecret(path)
+                    if gone:  # the very text of this image: the web UI wrote it
+                        self.assertFalse(os.path.exists(txt))
+                        self.assertEqual((p._mr_failed, processed.comments), ([], ""))
+                    else:  # another text is never deleted, only reported
+                        self.assertEqual(self.read_text(txt), other + "\n")
+                        self.assertEqual(p._mr_failed, [txt])
+                        self.assertIn("1 file(s) could NOT be cleaned", processed.comments)
+                        self.assertIn(txt, console.getvalue())
+            # A file that is not UTF-8 is reported as well; one that cannot be deleted too.
+            for text, remove in (((other + " \xe0").encode("latin-1"), os.remove), (info.encode() + b"\n", None)):
+                with self.subTest(host, text=text):
+                    with open(txt, "wb") as fh:
+                        fh.write(text)
+                    p, script = self.make_p(True)
+                    with mock.patch.object(self.mr.os, "remove", remove or mock.Mock(side_effect=PermissionError)):
+                        ForgeSave(self.mr, host)(gradient(), path, p, info=info)
+                    self.assertEqual(p._mr_failed, [txt])
+                    self.assertTrue(raw(txt) == text)
+            # A training caption is neither deleted nor reported.
+            self.write_text(txt, "a hand-written caption")
+            p, script = self.make_p(True)
+            ForgeSave(self.mr, host)(gradient(), path, p, info=info)
+            self.assertEqual((self.read_text(txt), p._mr_failed), ("a hand-written caption", []))
+
+    def test_sidecar_txt_of_an_older_image_kept_under_its_name_stays(self):
+        # "Number suffix" replace action: the older image stays as it is under its name, and its
+        # .txt with it, also when its text is the one of the new image ("123-1.png").
+        self.opts.save_txt = True
+        info = SECRET + "\nSteps: 20, Sampler: Euler, Seed: 123"
+        for host, action in (("forge", "Number Suffix"), ("a1111", "Add number suffix")):
+            with self.subTest(host):
+                self.opts.save_images_replace_action = action
+                path, txt = self.out(f"txt2img-{host}", "123.png"), self.out(f"txt2img-{host}", "123.txt")
+                p, script = self.make_p(False)
+                ForgeSave(self.mr, host)(gradient(), path, p, info=info)
+                self.done(p, script)
+                p, script = self.make_p(True)
+                ForgeSave(self.mr, host)(gradient(), path, p, info=info)
+                self.assertNoSecret(self.out(f"txt2img-{host}", "123-1.png"))
+                self.assertEqual((self.read_text(txt), p._mr_failed), (info + "\n", []))
 
     def test_sidecar_txt_kept_when_the_setting_is_off(self):
         self.opts.save_txt, self.opts.mr_remove_sidecar_txt = True, False
@@ -9917,6 +10027,7 @@ class PublicTexts(Base):
         text = " ".join(intro.args[0].split())
         for part in ("a 16-bit colour TIFF and a 16-bit animated PNG are left as they are and listed as an error",
                      "a TIFF with an extra channel that cannot be kept",
+                     "a scientific grayscale TIFF whose values cannot be kept",
                      "The colour profile (ICC) is removed too"):
             self.assertIn(part, text)
         # On AUTOMATIC1111 an animated PNG it cannot write as an animation (a fade, a frame of
