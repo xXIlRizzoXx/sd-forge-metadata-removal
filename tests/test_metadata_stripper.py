@@ -11134,7 +11134,11 @@ class PublicTexts(Base):
         # refused or saved with its quantization tables swapped or not turned, while 1.0.0 wrote
         # every JPEG at quality 95; an endless GIF that played once, while 1.0.0 wrote an endless
         # loop whenever Pillow read none; Batch from Directory runs on AUTOMATIC1111, where the
-        # tab of 1.0.0 did not load). Each change is now one bullet under Fixed, Changed or Added.
+        # tab of 1.0.0 did not load; an Image Browser button that found nothing to remove in a PSD
+        # named .png, while 1.0.0 always made a copy; a HEIC with two photos of different sizes that
+        # became an animation also as .jpg and kept its pages as .tif, while 1.0.0 did the first only
+        # as .png or .gif and kept just the first photo under the other names). Each change is now
+        # one bullet under Fixed, Changed or Added.
         notes = unreleased(repo_text("CHANGELOG.md"))
         self.assertEqual(re.findall(r"(?m)^### (\w+)", notes), ["Fixed", "Changed", "Added"])
         blocks = [" ".join(b.split()) for b in text_blocks(notes)]
@@ -11152,13 +11156,17 @@ class PublicTexts(Base):
                        "the image library's own message", "'H' format requires",
                        "stay unnamed endpoints, as before", "too many quantization tables",
                        "tables swapped", "they were kept as stored", "cleaned copy played only once",
-                       "the whole share was scanned", "on Forge Neo and on AUTOMATIC1111 alike"):
+                       "the whole share was scanned", "on Forge Neo and on AUTOMATIC1111 alike",
+                       "button said it held nothing to remove", "each picture still becomes a page"):
             with self.subTest(phrase=phrase):
                 self.assertNotIn(phrase, text)
         # What the clean copy keeps now is still told.
         for phrase in ("numbers its quantization tables in an unusual way",
                        "gets its quantization tables turned with its pixels", "`ANIMEXTS1.0` variant",
-                       "`\\\\?\\UNC\\server\\share\\`) is refused too", "Such a click showed"):
+                       "`\\\\?\\UNC\\server\\share\\`) is refused too", "Such a click showed",
+                       "`.jpg`, `.webp`, `.bmp` or `.tif` only its first photo was kept",
+                       "With a `.tif` name each picture now becomes a page",
+                       "*Batch from Directory* did not name it"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
 

@@ -130,13 +130,13 @@ versioning follows [SemVer](https://semver.org/).
   or line art) no longer comes out as its negative.
 - A file with several pictures of **different sizes** under another name (on Forge Neo e.g. a
   HEIC file with two photos saved as `.jpg` or `.png`) is left as it is and listed as an error: it
-  was rewritten as an animation in which the photos larger than the first one were cropped, and
-  reported as cleaned. With a `.tif` name each picture still becomes a page. (AUTOMATIC1111 has no
-  HEIC plugin: such a file is an error there, as before.)
+  was reported as cleaned, but named `.jpg`, `.webp`, `.bmp` or `.tif` only its first photo was
+  kept, and named `.png` or `.gif` it became an animation (as a PNG, with the photos larger than
+  the first one cropped). With a `.tif` name each picture now becomes a page. (AUTOMATIC1111 has
+  no HEIC plugin: such a file is an error there, as before.)
 - A file in a format the extension does not write (e.g. a **Photoshop or ICO file named
   `.png`**) is never taken for a clean copy made by the extension: with the copy suffix in its
-  name, or put into the dedicated folder, the Image Browser button said it held nothing to remove
-  although it could hold XMP or a prompt, *Batch from Directory* did not name it, and in copy mode
+  name, or put into the dedicated folder, *Batch from Directory* did not name it, and in copy mode
   a `photo_clean.png` of this kind was replaced by the clean copy of `photo.png`.
 - An error without a text of its own now says what happened: when the PC ran out of memory on
   a large image, the summary listed `big.png — ` without a reason and *Single Image* showed only
