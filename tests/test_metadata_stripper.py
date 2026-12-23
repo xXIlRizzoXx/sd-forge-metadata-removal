@@ -1984,21 +1984,25 @@ class CoreCleaning(Base):
     def test_16bit_colour_png_drops_text_put_after_its_header_or_colour_key(self):
         # Pillow reads only the first 13 bytes of IHDR and the first 6 of an RGB tRNS: the 16-bit
         # rewrite copied both chunks whole, so a prompt put after them stayed in the clean file,
-        # also in place, and the residual check found nothing.
+        # also in place, and the residual check found nothing. Text after the last pixel, inside the
+        # compressed data, would go unnoticed the same way if the data were not cut to its size.
         rows = png16_rows(4, 2, 6, 0, random.Random(11))
         ihdr = struct.pack(">IIBBBBB", 4, 2, 16, 2, 0, 0, 0)
         key = struct.pack(">3H", 1000, 0, 300)
-        for name, head, trns in (("trns.png", ihdr, key + SECRET_B), ("ihdr.png", ihdr + SECRET_B, None)):
+        for name, head, trns, body in (("trns.png", ihdr, key + SECRET_B, rows),
+                                       ("ihdr.png", ihdr + SECRET_B, None, rows),
+                                       ("idat.png", ihdr, None, rows + SECRET_B)):
             src = self.path("in", name)
             with open(src, "wb") as fh:
                 fh.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", head)
                          + (png_chunk(b"tRNS", trns) if trns else b"")
-                         + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+                         + png_chunk(b"IDAT", zlib.compress(body)) + png_chunk(b"IEND", b""))
             with Image.open(src) as im:
                 self.assertEqual((im.mode, im.size), ("RGB", (4, 2)), name)
                 self.assertEqual(im.info.get("transparency"), (1000, 0, 300) if name == "trns.png" else None, name)
             # The quick check of a file already in the dedicated folder or named as a copy sees it too.
-            self.assertNotEqual(self.mr._removable_metadata(src), [], name)
+            if name != "idat.png":  # that check does not look inside the compressed pixels
+                self.assertNotEqual(self.mr._removable_metadata(src), [], name)
             for dst in (self.path("out", name), src):  # a copy, then in place
                 with self.subTest(name=name, dst=dst):
                     self.mr.strip_file(src, dst)
