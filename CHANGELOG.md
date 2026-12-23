@@ -126,7 +126,8 @@ versioning follows [SemVer](https://semver.org/).
   stores in its place could be written. So is a PSD with a channel that the web UI's image
   library does not read (a grayscale one with transparency, an RGB one with transparency and a
   saved selection): it was rewritten without its transparency and reported as cleaned, so in
-  overwrite mode the transparency was lost.
+  overwrite mode the transparency was lost. A black and white one (*Bitmap* mode, e.g. a scan
+  or line art) no longer comes out as its negative.
 - A file with several pictures of **different sizes** under another name (on Forge Neo e.g. a
   HEIC file with two photos saved as `.jpg` or `.png`) is left as it is and listed as an error: it
   was rewritten as an animation in which the photos larger than the first one were cropped, and
@@ -242,6 +243,10 @@ versioning follows [SemVer](https://semver.org/).
   cases next to the 16-bit files that are left as they are. For a frame of 65.5 seconds or
   more (also identical frames in a row that add up to that, which the image library there
   merges into one) the report and the console give that reason in plain words.
+- An **animated GIF** is left as it is and listed as an error when the disk or the memory is full
+  while it is written: it was saved as its first frame alone and reported as cleaned, so in
+  overwrite mode the animation was lost. It still falls back to one clean frame when the GIF
+  encoder cannot write the animation.
 - An **animated WEBP** whose first frame is an opaque rectangle on a transparent background
   (e.g. a banner or a clip with transparent margins) keeps its transparency: the WebP encoder
   wrote it without its alpha flag, so the web UI and other programs showed the transparent
@@ -414,6 +419,9 @@ versioning follows [SemVer](https://semver.org/).
   or deleted while it is being cleaned (e.g. a large PNG, with the Image Browser's own *Delete* or
   *Move* button) is reported as not cleaned, and nothing is written at its old path: a deleted
   image came back, and a moved one kept its prompt under a message saying it had been cleaned.
+  So is one changed or replaced meanwhile (e.g. saved again by a photo editor, or by a generation
+  that reuses its file name): its new version, now left as it is, was lost under the clean copy of
+  the old one.
 - **Overwrite mode** on a **file symlink** rewrites the image it points to and keeps the link:
   the link was replaced by a clean copy while the real image kept its prompt, under a report
   saying the originals were overwritten. A link to a file in a format the extension does not

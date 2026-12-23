@@ -208,7 +208,9 @@ modes**:
   because those names still lead to the old file with its metadata (*Batch from Directory*
   names it with its subfolder, and the console lists all of them). An image moved, renamed or
   deleted while it is being cleaned is reported as an error and nothing is written at its old
-  path (moved or renamed, it still holds its metadata: clean it again). A `.txt` file
+  path (moved or renamed, it still holds its metadata: clean it again); so is one changed or
+  replaced meanwhile (e.g. saved again by a photo editor): its new version is left as it is,
+  to be cleaned again. A `.txt` file
   with the same name that holds the prompt (written by the web UI's *save_txt* option) is
   left as it is: the summary and the Image Browser button warn about it (through a file
   symlink, also about the one next to the image it points to). After *Delete metadata* the
@@ -554,7 +556,8 @@ publication) and includes several protections:
   extension has raised its limit (e.g. the *X/Y/Z plot* does when it runs); such an image is
   reported as not cleaned.
 - **Animated GIFs**: if the encoder can't save the animation, it falls back to a single
-  **still-cleaned** frame (the image never stays with its metadata). An animated PNG or WEBP
+  **still-cleaned** frame (the image never stays with its metadata); when the disk or the
+  memory is full it is instead listed as an error and left as it is. An animated PNG or WEBP
   that can't be saved as an animation (e.g. on AUTOMATIC1111 an APNG frame, or identical
   frames in a row, shown for 65.5 seconds or more, or an APNG whose transparency changes where its colours do not, e.g. a
   fade) is instead listed as an error and left as it is.

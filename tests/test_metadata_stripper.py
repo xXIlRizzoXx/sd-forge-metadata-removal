@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import copy
+import errno
 import gc
 import gzip
 import html
@@ -33,7 +34,8 @@ import warnings
 import zlib
 from unittest import mock
 
-from PIL import Image, ImageChops, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin, TiffImagePlugin, features
+from PIL import (Image, ImageChops, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin, PsdImagePlugin,
+                 TiffImagePlugin, features)
 
 import forge_stubs
 
@@ -293,20 +295,21 @@ def pages(path, mode=None):
         im.close()
 
 
-def gif_file(size, frames, comment=b""):
+def gif_file(size, frames, comment=b"", disposal=2):
     """The bytes of an animated GIF written by hand: Pillow 9.5's writer (AUTOMATIC1111) writes
     a frame with nothing visible after the first one broken, so the source is written by hand,
     the same on both hosts. frames: (palette indices of
-    the whole canvas, palette as RGB values, duration in ms); index 0 is see-through, every
-    frame is cleared to the background (disposal 2)."""
+    the whole canvas, palette as RGB values, duration in ms), and (left, top, width, height) for
+    a frame that is not the whole canvas; index 0 is see-through, every
+    frame is cleared to the background (disposal 2) or left in place (1)."""
     w, h = size
     out = bytearray(b"GIF89a" + struct.pack("<HHBBB", w, h, 0, 0, 0))
     out += b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
     if comment:
         out += b"\x21\xfe" + bytes([len(comment)]) + comment + b"\x00"
-    for pixels, palette, duration in frames:
-        out += b"\x21\xf9\x04" + struct.pack("<BHB", (2 << 2) | 1, duration // 10, 0) + b"\x00"
-        out += b"\x2c" + struct.pack("<HHHHB", 0, 0, w, h, 0x87) + bytes(palette).ljust(768, b"\0")
+    for pixels, palette, duration, *box in frames:
+        out += b"\x21\xf9\x04" + struct.pack("<BHB", (disposal << 2) | 1, duration // 10, 0) + b"\x00"
+        out += b"\x2c" + struct.pack("<HHHHB", *(box[0] if box else (0, 0, w, h)), 0x87) + bytes(palette).ljust(768, b"\0")
         # LZW with 9-bit codes only: a clear code every 254 pixels keeps the table from growing.
         codes = [c for k, v in enumerate(pixels) for c in ((256, v) if k % 254 == 0 else (v,))] + [257]
         bits = sum(c << (9 * i) for i, c in enumerate(codes))
@@ -1126,6 +1129,43 @@ class CoreCleaning(Base):
                 for i, (a, b) in enumerate(zip(before, after)):
                     self.assertTrue(a == b, f"{name} frame {i}: shades or transparency changed")
 
+    def test_gif_frame_that_goes_past_the_canvas_is_cropped_to_it(self):
+        # Pillow 13 (Forge Neo) enlarges the image from a frame that goes past the canvas on: the
+        # frames then had different sizes, and the GIF was refused with a message about HEIC files
+        # and kept its prompt. A browser (and Pillow 9.5) shows the canvas only.
+        w, h = 40, 30
+        palette = [0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 0]
+        full, half = [1] * (w * h), [0] * (w * 15) + [1] * (w * 15)
+        patch = [2] * 50 + [3] * 50  # 10x10
+        rgba = {0: (0, 0, 0, 0), 1: (255, 0, 0, 255), 2: (0, 0, 255, 255), 3: (0, 255, 0, 255)}
+        for name, first, box, disposal in (("right", full, (35, 5, 10, 10), 1), ("below", full, (3, 25, 10, 10), 1),
+                                           ("corner", half, (35, 25, 10, 10), 1), ("clear", half, (35, 5, 10, 10), 2)):
+            second = list(first) if disposal == 1 else [0] * (w * h)  # 2: drawn on a cleared canvas
+            for i, v in enumerate(patch):
+                x, y = box[0] + i % 10, box[1] + i // 10
+                if x < w and y < h:
+                    second[y * w + x] = v
+            shown = [bytes(c for v in f for c in rgba[v]) for f in (first, second, full)]
+            src = self.path("gif", name + ".gif")
+            with open(src, "wb") as fh:
+                fh.write(gif_file((w, h), [(first, palette, 100), (patch, palette, 200, box), (full, palette, 300)],
+                                  SECRET_B, disposal))
+            for dst in (self.path("out", name + ".gif"), src):  # a copy, then in place
+                with self.subTest(dst):
+                    self.mr.strip_file(src, dst)
+                    self.assertNoSecret(dst)
+                    self.assertEqual(gif_layout(raw(dst))[0], (w, h))
+                    self.assertEqual([size for _, size, _ in pages(dst)], [(w, h)] * 3)
+                    for i, (_, size, data) in enumerate(pages(dst, "RGBA")):
+                        f, seen = Image.frombytes("RGBA", size, data), Image.new("RGBA", size)
+                        seen.paste(f, (0, 0), f.getchannel("A"))  # see-through pixels: (0, 0, 0, 0)
+                        self.assertTrue(seen.tobytes() == shown[i], f"frame {i}")
+                    with Image.open(dst) as out:
+                        self.assertEqual(out.info.get("loop"), 0)
+                        for i, duration in enumerate((100, 200, 300)):
+                            out.seek(i)
+                            self.assertEqual(out.info.get("duration"), duration)
+
     def test_transparent_gif_animation_with_blank_frames_is_written_whole(self):
         # A blinking sticker: every second frame has nothing visible. For the writer of Pillow
         # 9.5 (AUTOMATIC1111), which compares colours only, such a frame must get a see-through
@@ -1299,6 +1339,53 @@ class CoreCleaning(Base):
                         self.mr.strip_file(src, src)
                     self.assertTrue(raw(src) == before, name)
         self.assertEqual(sorted(os.listdir(os.path.dirname(src))), ["anim.gif", "anim.png", "anim.webp"])
+
+    def test_gif_animation_is_not_flattened_when_the_disk_or_the_memory_is_full(self):
+        # Any error while a GIF animation was written made it fall back to its first frame, also a
+        # full disk (one frame still fitted) or no free memory: in overwrite mode the animation was
+        # lost for good, under a report saying the file was cleaned. Only an animation the encoder
+        # cannot write falls back (see the test above).
+        def disk_full(im, fp, filename):
+            fp.write(b"GIF89a, the first part of the animation")
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def no_memory(*args, **kwargs):
+            raise MemoryError()
+
+        Image.init()
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        opaque = [gradient("RGBA"), gradient("RGBA").transpose(Image.FLIP_LEFT_RIGHT)]
+        for f in opaque:
+            f.putalpha(255)
+        holed = [f.copy() for f in opaque]
+        for f in holed:
+            f.paste((0, 0, 0, 0), (0, 0, 20, 10))
+        disk = (OSError, "No space left on device", mock.patch.dict(Image.SAVE_ALL, {"GIF": disk_full}))
+        memory = (MemoryError, "not enough free memory", mock.patch.dict(Image.SAVE_ALL, {"GIF": no_memory}))
+        # Called only for an animation with transparency.
+        palettes = (MemoryError, "not enough free memory", mock.patch.object(self.mr, "_gif_keyed_frames", no_memory))
+        for name, frames, failures in (("opaque.gif", opaque, (disk, memory)),
+                                       ("holed.gif", holed, (disk, memory, palettes))):
+            for n, (fails, text, patch) in enumerate(failures):
+                with self.subTest(name, failure=n):
+                    src = self.path("lib", name)
+                    frames[0].save(src, save_all=True, append_images=frames[1:], duration=[100, 150], loop=0,
+                                   disposal=2, comment=SECRET_B)
+                    before = raw(src)
+                    with patch, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(fails):
+                            self.mr.strip_file(src, src)
+                        self.assertTrue(raw(src) == before)
+                        report = self.mr.clean_directory(os.path.dirname(src), False)
+                    self.assertIn("cleaned: 0 — errors: 1", report)
+                    self.assertIn(text, report)
+                    self.assertTrue(raw(src) == before)
+                    self.assertEqual(os.listdir(os.path.dirname(src)), [name])  # nor a temporary file
+                    self.mr.strip_file(src, src)  # once there is room again
+                    self.assertNoSecret(src)
+                    with Image.open(src) as out:
+                        self.assertEqual(out.n_frames, 2)
+                    os.remove(src)
 
     def test_apng_whose_transparency_changes_alone_is_never_flattened_in_silence(self):
         # Pillow 9.5 (AUTOMATIC1111) compares APNG frames by their colours only: a frame that
@@ -3167,6 +3254,52 @@ class CoreCleaning(Base):
                         if extra:
                             self.assertEqual(out.getchannel("A").tobytes(), see_through)
 
+    def test_bitmap_psd_keeps_its_black_and_white(self):
+        # A Photoshop file in Bitmap mode (1 bit per pixel) stores black as 1, which Pillow reads as
+        # white: under another name (e.g. a scan named .png) it was rewritten as its negative.
+        w, h = 20, 4  # not a multiple of 8: each row ends with unused bits
+        row = b"\xff\xc0\x00"  # 10 black pixels, then 10 white ones
+        resource = b"8BIM" + struct.pack(">HHI", 1060, 0, len(SECRET_B)) + SECRET_B + b"\0" * (len(SECRET_B) % 2)
+        head = (b"8BPS" + struct.pack(">H6xHIIHH", 1, 1, h, w, 1, 0)
+                + struct.pack(">II", 0, len(resource)) + resource + struct.pack(">I", 0))
+        bodies = {"raw": struct.pack(">H", 0) + row * h,
+                  "packbits": struct.pack(">H", 1) + struct.pack(">H", 4) * h + (b"\x02" + row) * h}
+        expected = bytes(([0] * 10 + [255] * 10) * h)
+
+        def check(path, lossy=False):
+            self.assertNoSecret(path)
+            with Image.open(path) as out:
+                self.assertEqual(out.size, (w, h))
+                got = out.convert("L").tobytes()
+            if lossy:
+                self.assertLess(max(abs(a - b) for a, b in zip(got, expected)), 40)
+            else:
+                self.assertEqual(got, expected)
+
+        for name, body in bodies.items():
+            for ext in (".png", ".jpg", ".tif", ".gif", ".bmp", ".webp"):
+                src = self.path(name, "drawing" + ext)
+                with open(src, "wb") as fh:
+                    fh.write(head + body)
+                with Image.open(src) as im:
+                    self.assertEqual((im.format, im.mode), ("PSD", "1"))
+                for dst in (self.path("out", name + ext), src, src):  # a copy, in place, then again
+                    with self.subTest(dst):
+                        self.mr.strip_file(src, dst)
+                        check(dst, lossy=ext in (".jpg", ".webp"))
+        # An image library that reads such a file right is not corrected.
+        real = PsdImagePlugin._maketile
+
+        def right(*args):
+            return [t._replace(args="1;I") if hasattr(t, "_replace") else t[:3] + ("1;I",) for t in real(*args)]
+
+        src = self.path("later", "drawing.png")
+        with open(src, "wb") as fh:
+            fh.write(head + bodies["raw"])
+        with mock.patch.object(PsdImagePlugin, "_maketile", right):
+            self.mr.strip_file(src, src)
+        check(src)
+
     def test_pictures_of_different_sizes_are_not_written_as_an_animation(self):
         # A HEIC file with several photos (Forge Neo) under another name: Pillow counts them as
         # frames, each with its own size. Written as an animation, a photo larger than the first one
@@ -3181,13 +3314,16 @@ class CoreCleaning(Base):
             self.assertEqual(raw(src), before)
             self.assertEqual(os.listdir(os.path.dirname(src)), [os.path.basename(src)])
 
-        # On both web UIs, with the frames such a file gives.
+        # On both web UIs, with the frames such a file gives (a GIF stands in for a format that is
+        # not written here).
         for n, photos in enumerate(((small, large), (large, small))):
             src = self.path(f"frames{n}", "a.gif")
             small.save(src, save_all=True, append_images=[small.transpose(Image.ROTATE_180)
                                                           if hasattr(Image, "ROTATE_180") else small.rotate(180)])
             frames = [im.convert("RGBA") for im in photos]
-            with mock.patch.object(self.mr, "_clean_frames", return_value=(frames, [100, 100])):
+            with mock.patch.object(self.mr, "_clean_frames", return_value=(frames, [100, 100])), \
+                    mock.patch.dict(self.mr._FORMAT_EXT):
+                del self.mr._FORMAT_EXT["GIF"]
                 refused(src)
         try:
             import pillow_heif
@@ -8121,6 +8257,75 @@ class UploadsAndButtons(Base):
         gradient().save(src, pnginfo=png_info(parameters=SECRET))
         self.assertIn("Done.", clean(button, lambda: os.replace(src, moved))[0][1])
         self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "a.png"))
+
+    def test_image_replaced_while_it_is_cleaned_keeps_its_new_version(self):
+        # Overwrite mode: a new version saved under the same name during the (slow) encoding, e.g. by a
+        # photo editor or by a generation that reuses the file name, was replaced by the clean copy of
+        # the old one, for good, under "Done. Metadata removed".
+        src, new = self.path("lib", "a.png"), self.path("new", "a.png")
+        gradient(size=(64, 40)).save(new, pnginfo=png_info(parameters="NEW-" + SECRET))
+        newer = raw(new)
+        save = self.mr._save_static
+
+        def replaced():  # as the web UI saves: a temporary file, then os.replace
+            shutil.copyfile(new, src + ".new")
+            os.replace(src + ".new", src)
+
+        def rewritten():  # as an editor that writes into the same file
+            with open(src, "wb") as fh:
+                fh.write(newer)
+
+        def same_size():  # only its date tells it from the old one
+            st = os.stat(src)
+            os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns + 2 * 10 ** 9))
+
+        def clean(tool, act):
+            def slow_save(*args, **kwargs):
+                save(*args, **kwargs)
+                act()
+            gradient().save(src, pnginfo=png_info(parameters=SECRET))
+            os.utime(src, (10 ** 9, 10 ** 9))
+            with mock.patch.object(self.mr, "_save_static", slow_save), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return tool()
+
+        def button():
+            return self.mr.ib_delete_metadata(src)[1]
+
+        def batch():
+            return self.mr.clean_directory(os.path.dirname(src), False)
+
+        def direct():  # automatic cleaning
+            with self.assertRaises(OSError) as caught:
+                self.mr.strip_file(src, src)
+            return str(caught.exception)
+
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        for act in (replaced, rewritten, same_size):
+            for tool in (button, batch, direct):
+                for ids in (contextlib.nullcontext, no_file_ids):
+                    with self.subTest(act=act.__name__, tool=tool.__name__, ids=ids.__name__), ids():
+                        status = clean(tool, act)
+                        if act is same_size:
+                            with Image.open(src) as im:
+                                self.assertEqual(im.info.get("parameters"), SECRET)
+                        else:
+                            self.assertTrue(raw(src) == newer)
+                        self.assertEqual(os.listdir(os.path.dirname(src)), ["a.png"])  # nor a temporary file
+                        self.assertIn("changed or replaced while it was being cleaned", status)
+                        self.assertNotIn("Metadata removed", status)
+                        if tool is button:
+                            self.assertIn("<code>a.png</code> was NOT cleaned", status)
+                        elif tool is batch:
+                            self.assertIn("cleaned: 0 — errors: 1", status)
+        # An image only read meanwhile (its access time changes) is cleaned.
+        self.assertIn("Metadata removed", clean(button, lambda: os.utime(src, (10 ** 9 + 500, 10 ** 9))))
+        self.assertNoSecret(src)
+        # So is one replaced while its clean copy is saved elsewhere: the copy is of the image as read.
+        self.opts.mr_output_mode = self.mr.MODE_FOLDER
+        self.assertIn("Done.", clean(button, replaced))
+        self.assertTrue(raw(src) == newer)
+        self.assertNoSecret(os.path.join(self.mr._extension_dir(), "a.png"))
 
     def test_error_without_a_text_of_its_own_says_what_went_wrong(self):
         # Python's MemoryError has no text: an image too big for the free memory was listed as

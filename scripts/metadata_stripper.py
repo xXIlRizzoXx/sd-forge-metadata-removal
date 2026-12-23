@@ -151,7 +151,8 @@ three modes (an unknown value counts as the default):
     image with other names (hard
     links) is reported (by Batch from Directory with its subfolder, all of them in the
     console): those names still lead to the old file. An image moved, renamed or deleted while it is
-    being cleaned is reported as an error, with nothing written at its old path. The Image Browser's
+    being cleaned is reported as an error, with nothing written at its old path, and so is one
+    changed or replaced meanwhile, whose new version is left as it is. The Image Browser's
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones
     (the text of its removed database rows is overwritten in the file, and the file is then
     compacted so that no older copy of that text stays in it; a busy database is logged). The
@@ -443,6 +444,8 @@ _TIFF_WHITE_ERROR = ("multi-page TIFF with float pages whose zero is white next 
                      "be rewritten together here without turning some into a negative, so it is left as it is")
 _GONE_ERROR = ("the image was moved, renamed or deleted while it was being cleaned: nothing was written "
                "(moved or renamed, it still holds its metadata)")
+_CHANGED_ERROR = ("the image was changed or replaced while it was being cleaned: its new version was left as it "
+                  "is, clean it again")
 _APNG_DEEP_ERROR = ("16-bit animated PNG: its frames cannot be rewritten here without losing their "
                     "bit depth, so it is left as it is")
 _PSD_UNMERGED_ERROR = ("Photoshop file saved without its merged image (\"Maximize Compatibility\" off): "
@@ -1292,7 +1295,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     Animated images (GIF/WEBP/APNG) keep all frames, timings and the loop (an APNG or WebP
     the encoder cannot write raises, as does one whose transparency changes where its colours
     do not under Pillow 9.5, whose APNG writer would lose that change; a GIF falls back to one
-    clean frame);
+    clean frame, but raises when the disk or the memory is full); a GIF frame that goes past the
+    canvas is cropped to it, as a browser shows it;
     for PNG the rewrite is lossless. A multi-page TIFF keeps every page; a 16-bit colour TIFF
     raises ValueError (Pillow reads it with 8 bits per sample), and so do one with a channel that
     Pillow does not read (see _tiff_channel_lost), a grey one whose values would change sign (see
@@ -1304,8 +1308,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     with several photos, under another name), unless it becomes a TIFF: the frames of an animation
     have one size. The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
-    not written here see `kind` below). A file rewritten in place keeps its dates; one moved or
-    deleted meanwhile raises OSError and is not written back. ext: the
+    not written here see `kind` below). A file rewritten in place keeps its dates; one moved,
+    deleted, changed or replaced meanwhile raises OSError and is not written back. ext: the
     extension dst_path stands for, when it is a temporary name (default: its own).
     Returns False when the file is left as it is: cleaned in place, a JPEG or WebP that holds
     nothing but the image (as written here) is not encoded again, which would only lose detail
@@ -1346,6 +1350,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             raise ValueError(_PSD_UNMERGED_ERROR)
         if im.format == "PSD" and _psd_channel_lost(im, src_path):
             raise ValueError(_PSD_CHANNEL_ERROR)
+        # A PSD in Bitmap mode stores black as 1: read by Pillow as plain "1" (not "1;I"), it is a negative.
+        psd_negative = im.format == "PSD" and im.mode == "1" and any(t[3] == "1" for t in im.tile)
         im.load()
         src_format = im.format
         # Written in its real format: converting a mislabeled file by its name would drop
@@ -1420,7 +1426,11 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             # The photos of a HEIC file (Forge Neo) count as frames, each with its own size: the
             # encoders crop those larger than the first one. A TIFF keeps each page's size.
             if kind not in (".tiff", ".tif") and len({f.size for f in frames}) > 1:
-                raise ValueError(_FRAME_SIZES_ERROR)
+                if src_format not in _FORMAT_EXT:
+                    raise ValueError(_FRAME_SIZES_ERROR)
+                # A GIF: from a frame that goes past the canvas on, Pillow 13 enlarges the image.
+                size = frames[0].size
+                frames = [f if f.size == size else f.crop((0, 0) + size) for f in frames]
         else:
             if src_format == "TIFF" and _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)
@@ -1429,6 +1439,9 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             if src_format == "TIFF" and _tiff_sign_lost(im):
                 raise ValueError(_TIFF_SIGN_ERROR)
             clean = _clean_page(im)
+            if psd_negative:
+                from PIL import ImageChops
+                clean = ImageChops.invert(clean)
             key = clean.info.get("transparency")
             depth = _png_grey_depth(src_path) if src_format == "PNG" and isinstance(key, int) else 0
             if depth in (1, 2, 4):
@@ -1521,6 +1534,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 # frames as opaque.
                 try:
                     keyed = _gif_keyed_frames(frames)
+                except MemoryError:
+                    raise
                 except Exception:  # e.g. a Pillow older than 9.1 (no RGBA palettes): written as before
                     keyed = None
                 if keyed:
@@ -1548,14 +1563,16 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 # Robust fallback for a GIF only: if the GIF encoder still fails, save a single
                 # CLEAN frame (what matters is removing the metadata). An APNG or WebP (e.g. an
                 # APNG frame of 65.5 s or more, which Pillow 9.5 cannot write) is not flattened
-                # in silence: the error keeps the original untouched, as for a TIFF.
+                # in silence: the error keeps the original untouched, as for a TIFF. So does a full
+                # disk (as any error of the system, it has an errno) or memory, also for a GIF: the
+                # encoder can write that animation once there is room again.
                 if (out_format == "PNG" and isinstance(exc, struct.error)
                         and sum((d or 0) for d in (durations[1:] if hidden_default else durations)) > 65535):
                     # Pillow 9.5 stores an APNG delay in 16 bits of milliseconds, after merging
                     # identical frames in a row into one (their delays add up): its own message
                     # ("'H' format requires 0 <= number <= 65535") says nothing to the user.
                     raise ValueError(_APNG_DURATION_ERROR) from None
-                if out_format != "GIF":
+                if out_format != "GIF" or isinstance(exc, MemoryError) or getattr(exc, "errno", None):
                     raise
                 _save_static(frames[0], tmp, out_format, save_kwargs)
             if out_format == "WEBP" and any(f.getchannel("A").getextrema()[0] < 255 for f in frames):
@@ -1577,9 +1594,13 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             raise OSError("the cleaned file is unexpectedly empty (0 bytes)")
         if in_place:
             # The source was closed before the encoding, so it can be moved or deleted meanwhile
-            # (e.g. with the Image Browser's own buttons): not written back at its old path.
+            # (e.g. with the Image Browser's own buttons): not written back at its old path. Nor
+            # over a new version saved meanwhile (e.g. by a photo editor).
             if not os.path.isfile(dst_path):
                 raise OSError(_GONE_ERROR)
+            now = os.stat(dst_path)
+            if (now.st_mtime_ns, now.st_size) != (st.st_mtime_ns, st.st_size):
+                raise OSError(_CHANGED_ERROR)
             _keep_file_dates(tmp, st)
         _replace(tmp, dst_path)  # atomic replacement
     finally:
@@ -4266,7 +4287,8 @@ def ib_delete_metadata(img_file_name):
         name = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
         what = f" <code>{html.escape(name)}</code>" if name else ""
         # Other errors: "see console", which has their traceback.
-        why = _why(e) if _long_path_error(e) or isinstance(e, MemoryError) or str(e) == _GONE_ERROR else ""
+        why = (_why(e) if _long_path_error(e) or isinstance(e, MemoryError)
+               or str(e) in (_GONE_ERROR, _CHANGED_ERROR) else "")
         if why:
             return gr.update(), _msg(f"{what.strip()} was NOT cleaned: {html.escape(why)}.", "err")
         return gr.update(), _msg(f"Error while cleaning{what} (see console).", "err")
