@@ -3230,7 +3230,8 @@ class AutoClean(Base):
 
     def test_file_not_rewritten_here_that_still_holds_xmp_or_a_comment_is_reported(self):
         # The same with only an XMP or only a comment left in the file. The orientation tag alone
-        # is not a prompt. The files are read by their content, whatever their name.
+        # is not a prompt. The files are read by their content, whatever their name. Pillow gives
+        # the XMP of a WebP under "xmp" only, as it does for a real AVIF or HEIF.
         orientation = Image.Exif()
         orientation[0x0112] = 6
         xmp = PngImagePlugin.PngInfo()  # not a JPEG: Pillow 9.5 does not read its XMP
@@ -3238,6 +3239,7 @@ class AutoClean(Base):
         for name, reported, saved in (
                 ("00020-1.heif", True, {"format": "PNG", "pnginfo": xmp}),
                 ("00021-1.avif", True, {"format": "GIF", "comment": SECRET_B}),
+                ("00023-1.avif", True, {"format": "WEBP", "xmp": f"<x:xmpmeta>{SECRET}</x:xmpmeta>".encode()}),
                 ("00022-1.jxl", False, {"format": "JPEG", "exif": orientation.tobytes()})):
             with self.subTest(name=name):
                 forge_stubs.WARNINGS.clear()
