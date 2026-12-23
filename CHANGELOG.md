@@ -26,9 +26,9 @@ versioning follows [SemVer](https://semver.org/).
   to it. The PiD results, SD Upscale's *Save to Extras folder* image and the copy of the init
   image are clean also when a button that makes the web UI forget the running job is clicked
   meanwhile (e.g. *Save* in Agent Scheduler's history, or the one that loads the list of
-  available extensions). An image saved once the generation is over is left alone, also after
-  one made through the API that stopped with an error (e.g. one of your images that the images
-  browser writes again with its ranking).
+  available extensions). An unrelated image saved once the generation is over is left alone,
+  also after a generation made through the API that stopped with an error (e.g. one of your
+  images that the images browser writes again with its ranking).
 - **Automatic cleaning**: the **JPG copy of large images** (*Save copies of large images
   as JPG*, on by default) no longer keeps the prompt in its EXIF: the web UI is now told
   to write no infotext at all when the checkbox is on. The JPG copy of a large img2img input

@@ -12063,6 +12063,19 @@ class PublicTexts(Base):
                         self.assertRegex(block, r"delete that file .*`exif_data\.json`.* read back")
         self.assertEqual(found, 3)
 
+    def test_docs_say_only_an_unrelated_image_saved_after_the_generation_is_left_alone(self):
+        # The CHANGELOG said that any image saved once the generation is over is left alone, while
+        # the gallery's Save and Zip copies made then are cleaned, as the same entry says above.
+        found = 0
+        for name, text in (("README.md", repo_text("README.md")),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                           ("module docstring", self.mr.__doc__)):
+            for sentence in re.split(r"(?<=[.:;]) ", " ".join(text.split())):
+                if re.search(r"saved (once|after) the generation is over", sentence):
+                    found += 1
+                    self.assertRegex(sentence, r"^An unrelated image saved", name)
+        self.assertGreaterEqual(found, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
