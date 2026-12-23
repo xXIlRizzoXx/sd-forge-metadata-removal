@@ -24,7 +24,9 @@ What it adds:
      stops the web UI from writing it). The "save_txt" sidecar
      is not written (or kept, if the setting says so), and one left by an earlier
      generation whose image is written over is deleted when it holds the same text (one
-     with other generation parameters is only reported); any other .txt file with
+     with other generation parameters is only reported), also when "save_txt" was turned
+     off since; one that goes with an older image of the same name in another format,
+     which stays as it was, is kept with it; any other .txt file with
      the same name (e.g. a training caption) is never deleted (with the setting
      off the sidecar is written as the web UI would, replacing a file with that
      name; next to a Save copy too, but the Zip and the list of files to download do not
@@ -222,7 +224,10 @@ its depth):
     whose zero is white with pages of other kinds, except 1 to 8-bit grey, are reported as an
     error and left as they are; a 12-bit grey TIFF is rewritten with 16 bits per sample, every
     shade kept; a palette PNG, BMP or TIFF, such as a PNG made smaller with pngquant or an 8-bit BMP,
-    is rewritten in full colour, RGB or RGBA, with the same pixels, so it may grow: a PNG often
+    is rewritten in full colour, RGB or RGBA, with the same pixels (on AUTOMATIC1111 an
+    RLE-compressed BMP that skips pixels, or that has 4 bits per pixel and a run of an odd number
+    of single pixels, which Pillow 9.5 misreads, is instead reported as an error and left as it
+    is), so it may grow: a PNG often
     about twice, much more for one with few colours or very varied pixels; an 8-bit BMP about
     three times; and in overwrite mode its palette form is lost; every TIFF, palette or not,
     is rewritten with LZW compression, so one saved with another compression, ZIP/Deflate,
@@ -576,6 +581,53 @@ def _apng_writer_sees_alpha() -> bool:
     except Exception:
         return False  # the frames are then checked
     return _apng_alpha_writer[0]
+
+
+_BMP_RLE_ERROR = ("RLE-compressed BMP that the image library of this web UI (Pillow 9.5, e.g. on "
+                  "AUTOMATIC1111) reads with wrong pixels, so it is left as it is")
+_bmp_rle_reader = []  # the probe's result, once it has run
+
+
+def _bmp_rle_reader_ok() -> bool:
+    """True if Pillow reads every command of an RLE-compressed BMP (Pillow 13). Pillow 9.5 misreads
+    two of them without an error (see _bmp_rle_misread). Probed once, by reading an 8x1 image that
+    holds both (a failed probe is not kept)."""
+    if _bmp_rle_reader:
+        return _bmp_rle_reader[0]
+    # 2 pixels skipped, the single pixels 1 2 3, the pixel 7 three times, the end
+    data = b"\x00\x02\x02\x00" b"\x00\x03\x12\x30" b"\x03\x77" b"\x00\x01"
+    head = b"BM" + struct.pack("<IHHIIiiHHIIiiII", 118 + len(data), 0, 0, 118,
+                               40, 8, 1, 1, 4, 2, len(data), 0, 0, 16, 0)
+    colours = b"".join(bytes((i, 0, 0, 0)) for i in range(16))
+    try:
+        with Image.open(io.BytesIO(head + colours + data)) as im:
+            blue = im.convert("RGB").getchannel("B").tobytes()
+        _bmp_rle_reader.append(blue == bytes((0, 0, 1, 2, 3, 7, 7, 7)))
+    except Exception:
+        return False  # the file's commands are then checked
+    return _bmp_rle_reader[0]
+
+
+def _bmp_rle_misread(path: str, offset: int, rle4: bool) -> bool:
+    """True if the RLE commands of a BMP (from that offset of the file) hold one that Pillow 9.5
+    misreads: a jump over some pixels ("delta") or, with 4 bits per pixel, a run of an odd number
+    of single pixels."""
+    with open(path, "rb") as fh:
+        fh.seek(offset)
+        data = fh.read()
+    pos = 0
+    while pos + 1 < len(data):
+        count, code = data[pos], data[pos + 1]
+        pos += 2
+        if count or code == 0:  # one pixel repeated, end of the line
+            continue
+        if code == 1:  # end of the image
+            return False
+        if code == 2 or (rle4 and code % 2):
+            return True
+        size = code // 2 if rle4 else code
+        pos += size + size % 2  # padded to an even number of bytes
+    return False
 
 
 def _apng_alpha_lost(frames, first: int) -> bool:
@@ -1197,7 +1249,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     for PNG the rewrite is lossless. A multi-page TIFF keeps every page; a 16-bit colour TIFF
     raises ValueError (Pillow reads it with 8 bits per sample), and so do one with a channel that
     Pillow does not read (see _tiff_channel_lost), a grey one whose values would change sign (see
-    _tiff_sign_lost) and one that mixes float
+    _tiff_sign_lost), an RLE-compressed BMP that Pillow 9.5 misreads (see _bmp_rle_misread) and a
+    TIFF that mixes float
     pages whose zero is white with pages it cannot be written with. The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
     not written here see `kind` below). A file rewritten in place keeps its dates. ext: the
@@ -1234,6 +1287,9 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             # is not rewritten in another format under its own name.
             raise OSError(f"{os.path.basename(dst_path)} is in a format that cannot be cleaned here "
                           f"({im.format or 'unknown'}): left as it is")
+        for tile in getattr(im, "tile", None) or ():  # (decoder, box, offset, args), until loaded
+            if tile[0] == "bmp_rle" and not _bmp_rle_reader_ok() and _bmp_rle_misread(src_path, tile[2], tile[3][1]):
+                raise ValueError(_BMP_RLE_ERROR)
         im.load()
         src_format = im.format
         # Written in its real format: converting a mislabeled file by its name would drop
@@ -2542,12 +2598,14 @@ def _sidecar_txt(params, path: str) -> None:
     a .txt the webui still wrote for THIS image (e.g. another extension put the infotext
     back) is deleted, and so is the one of an earlier generation this image was written over
     (the same name, "Append an ascending number to the filename" off) when it holds the very
-    infotext of this image; one with other generation parameters is only reported. Any other
+    infotext of this image; one with other generation parameters is only reported (both also
+    with "save_txt" turned off since). It is left alone when it goes with an older image of that
+    name in another format, which this save did not touch (see _older_image_owns). Any other
     .txt with that name, such as a caption in a training dataset, is never deleted. Setting
     off: it is written as the webui would have done (replacing a file with that name)."""
-    if not getattr(shared.opts, "save_txt", False):
-        return
-    written = [f"{v}\n" for v in (params.pnginfo or {}).values() if v is not None]
+    save_txt = bool(getattr(shared.opts, "save_txt", False))
+    # With save_txt off the webui wrote no .txt for this image.
+    written = [f"{v}\n" for v in (params.pnginfo or {}).values() if v is not None] if save_txt else []
     try:
         if bool(getattr(shared.opts, "mr_remove_sidecar_txt", True)):
             # Where the webui writes it: next to image.already_saved_as, on both hosts.
@@ -2555,7 +2613,7 @@ def _sidecar_txt(params, path: str) -> None:
             txt = os.path.splitext(host)[0] + ".txt"
             # Not with the "number suffix" action of AUTOMATIC1111: there that .txt goes with the
             # older image, left as it is under that name.
-            stale = os.path.splitext(host)[0] == os.path.splitext(path)[0]
+            stale = os.path.splitext(host)[0] == os.path.splitext(path)[0] and not _older_image_owns(params, txt, path)
             if stale:
                 dropped = (getattr(params, "_mr_info", None) or {}).values()
                 written += [f"{v}\n" for v in dropped if isinstance(v, str) and "Steps: " in v]
@@ -2565,12 +2623,15 @@ def _sidecar_txt(params, path: str) -> None:
                         content = fh.read(max(len(w) for w in written) + 1)
                     if content in written:
                         os.remove(txt)
+                        failed = getattr(params.p, "_mr_failed", None)
+                        if failed and txt in failed:  # reported with an earlier image of the job
+                            failed.remove(txt)
                 except (OSError, UnicodeError):
                     pass  # reported below if it holds generation parameters
                 if stale and _params_txt(path) and txt not in (getattr(params.p, "_mr_failed", None) or ()):
                     _auto_clean_failed(params.p, txt, "it holds the generation parameters of an image "
                                                       "with this name; not deleted")
-        elif not written:
+        elif save_txt and not written:
             infos = getattr(params, "_mr_info", None) or {}
             info = infos.get("parameters")
             if info is None and infos is not getattr(params.image, "info", None):
@@ -2582,6 +2643,17 @@ def _sidecar_txt(params, path: str) -> None:
                 _write_text(os.path.splitext(path)[0] + ".txt", f"{info}\n")
     except (OSError, UnicodeError):
         pass
+
+
+def _older_image_owns(params, txt: str, path: str) -> bool:
+    """True if a .txt the webui did not write now goes with an older image of the same name in
+    another format (123.png, now that 123.jpg was saved), left as it is by this save. Not when an
+    image this save replaced is the one it was written for: the webui writes the .txt after its
+    image, so it is not older than that image."""
+    prev, sig = getattr(params, "_mr_prev", None), _file_sig(txt)
+    if not prev or path != prev[0] or not sig or (prev[1] and sig[0] >= prev[1][0]):
+        return False
+    return any(_file_sig(f) == s for f, s in getattr(params, "_mr_beside", {}).items())
 
 
 def _auto_clean_failed(p, path: str, why: str) -> None:
@@ -2658,6 +2730,11 @@ def _on_before_image_saved(params):
             n += 1
         free = f"{base}-{n}{ext}"
     params._mr_prev = (target, _file_sig(target), free)
+    # The images with that name in another format, see _older_image_owns.
+    base, ext = os.path.splitext(target or "")
+    beside = {base + e: _file_sig(base + e) for e in SUPPORTED_EXTS | _UNCLEANABLE_EXTS
+              if base and e != ext.lower()}
+    params._mr_beside = {f: sig for f, sig in beside.items() if sig}
 
 
 def _file_sig(path):

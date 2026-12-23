@@ -42,7 +42,9 @@ versioning follows [SemVer](https://semver.org/).
   files with the same name (e.g. training captions) are no longer deleted. One left by an
   earlier generation whose image is written over (*Append an ascending number to the filename*
   off) is deleted when it holds the same text as the new image's; with other generation
-  parameters it stays, and a warning below the image gallery says so. With the setting
+  parameters it stays, and a warning below the image gallery says so (both also when *save_txt*
+  was turned off since). One that goes with an older image of the same name in another format,
+  e.g. `123.png` when the new image is `123.jpg`, stays with that image. With the setting
   that deletes it turned off, the `.txt` is written as the web UI writes it, which replaces a
   file with that name (e.g. a caption `image1.txt` next to `image1.png`); next to a copy made
   with the gallery's *Save* or *Zip* button too, but the Zip and the list of files to
@@ -137,6 +139,10 @@ versioning follows [SemVer](https://semver.org/).
   on AUTOMATIC1111 they took the grey of their palette index), and it was reported as
   cleaned (in overwrite mode the original was lost). It is now stored as RGBA, with the
   same colours and transparency, as is each such page of a multi-page TIFF.
+- On AUTOMATIC1111, an **RLE-compressed BMP** that the image library there misreads (one that skips
+  pixels, or has 4 bits per pixel and a run of an odd number of single pixels) is left as it is and
+  listed as an error: it was rewritten with wrong pixels, at times almost blank, and reported as
+  cleaned, so in overwrite mode the image was lost. Other RLE-compressed BMP files are cleaned.
 - A **16-bit animated PNG** (e.g. exported by a video tool) is left as it is and listed as an
   error too: its frames were rewritten with 8 bits per sample (and an alpha channel) and
   reported as cleaned. A 16-bit PNG with a single frame keeps its 16 bits. The text at the

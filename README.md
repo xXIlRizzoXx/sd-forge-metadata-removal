@@ -341,7 +341,9 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   other kinds (not 1 to 8-bit grayscale ones), which cannot be written together. A 12-bit
   grayscale TIFF is rewritten with 16 bits per sample (every shade is kept). A palette image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
   TIFF, is rewritten in full colour (RGB, or RGBA when it has transparency): its pixels stay
-  the same, but the file may grow (a PNG often about twice its size, much more for one with
+  the same (on AUTOMATIC1111 some RLE-compressed BMP files, a rare kind, are instead listed as an
+  error and left as they are, because the image library there reads them with wrong pixels), but the
+  file may grow (a PNG often about twice its size, much more for one with
   few colours or very varied pixels; an 8-bit BMP about three times), and in overwrite mode
   its smaller palette form is lost, so clean such files into the dedicated folder or as a
   copy to keep it. Every TIFF, palette or not, is rewritten with LZW compression: one saved
@@ -470,8 +472,10 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
 - Also delete the sidecar `.txt` parameters file during automatic cleaning: only the one
   the web UI writes for that image (*save_txt*), also when it was left by an earlier
   generation with the same file name (*Append an ascending number to the filename* off) and
-  holds the same text. One with other generation parameters is not deleted, but reported below
-  the image gallery and in the console. Any other `.txt` with the same name, such
+  holds the same text, even if *save_txt* was turned off since. One with other generation
+  parameters is not deleted, but reported below the image gallery and in the console. One that
+  goes with an older image of the same name in another format (e.g. `123.png`, when the new image
+  is `123.jpg`) stays with that image, which is left as it was. Any other `.txt` with the same name, such
   as a caption in a training dataset, is never deleted. If off, the `.txt` is still written
   as the web UI writes it, which replaces a file with that name (e.g. a caption `image1.txt`
   next to `image1.png`); for a copy made with the gallery's *Save* or *Zip* button it is

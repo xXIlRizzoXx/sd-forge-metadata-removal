@@ -116,6 +116,16 @@ def bmp_v4(img):
     return b"BM" + struct.pack("<IHHI", offset + len(pixels), 0, 0, offset) + header + pixels
 
 
+def bmp_rle(bits, size, data):
+    """An RLE-compressed BMP (bits: 8 or 4 per pixel; size: width, height; data: its commands), whose
+    colour number i is (0, 0, i). Pillow cannot write one."""
+    colours = 1 << bits
+    offset = 54 + 4 * colours
+    header = struct.pack("<IiiHHIIiiII", 40, *size, 1, bits, 1 if bits == 8 else 2, len(data), 0, 0, colours, 0)
+    palette = b"".join(bytes([i, 0, 0, 0]) for i in range(colours))
+    return b"BM" + struct.pack("<IHHI", offset + len(data), 0, 0, offset) + header + palette + data
+
+
 def tiff_rgb(samples, bits=(16,), size=(4, 2), description=SECRET):
     """A TIFF whose pages (one per entry of bits) store that many bits per sample: RGB, or
     RGBA with samples=4; uncompressed, little-endian, one strip per page. Pillow cannot write
@@ -1613,6 +1623,49 @@ class CoreCleaning(Base):
                     self.assertNoSecret(dst)
                     got = [struct.unpack("=4i" if mode == "I" else "4B", data) for mode, _size, data in pages(dst)]
                     self.assertEqual(got, [tuple(rows[0]) for _bits, _white, rows, *_form in content])
+
+    def test_rle_bmp_the_library_misreads_is_left_as_it_is(self):
+        # Pillow 9.5 (AUTOMATIC1111) misreads two commands of an RLE-compressed BMP without an error:
+        # the jump over some pixels ("delta") and, with 4 bits per pixel, a run of an odd number of
+        # single pixels. The clean file had wrong pixels (almost blank ones) and counted as cleaned.
+        delta = bmp_rle(8, (6, 2), bytes([0, 2, 2, 0, 4, 3, 0, 0, 6, 9, 0, 0, 0, 1])), [9] * 6 + [0, 0, 3, 3, 3, 3]
+        odd = (bmp_rle(4, (8, 2), bytes([0, 3, 0x12, 0x30, 5, 0x77, 0, 0, 0, 5, 0x45, 0x67, 0x80, 0, 3, 0x99, 0, 0, 0, 1])),
+               [4, 5, 6, 7, 8, 9, 9, 9, 1, 2, 3, 7, 7, 7, 7, 7])
+        plain = bmp_rle(8, (6, 2), bytes([6, 3, 0, 0, 0, 5, 1, 2, 3, 4, 5, 0, 1, 9, 0, 1])), [1, 2, 3, 4, 5, 9] + [3] * 6
+        # The same bytes as a delta, but as the pixels of a run: nothing is misread.
+        even = (bmp_rle(4, (6, 2), bytes([6, 0x33, 0, 0, 0, 6, 0x00, 0x02, 0x56, 0, 0, 1])), [0, 0, 0, 2, 5, 6] + [3] * 6)
+        cases = {"delta.bmp": delta, "odd.bmp": odd, "named.png": delta, "no-file-header.bmp": (delta[0][14:], delta[1])}
+        whole = {"plain.bmp": plain, "even.bmp": even}
+
+        def colours(path):
+            with Image.open(path) as im:
+                return list(im.convert("RGB").getchannel("B").tobytes())
+
+        for found in (None, False):  # this host's own reader, then one known to misread them
+            with mock.patch.object(self.mr, "_bmp_rle_reader", [] if found is None else [found]):
+                for name, (data, expected) in {**cases, **whole}.items():
+                    src = self.path(f"rle-{found}", name)
+                    for dst in (self.path(f"rle_out-{found}", name), src):  # a copy, then in place
+                        with self.subTest(name, dst=dst, found=found):
+                            with open(src, "wb") as fh:
+                                fh.write(data)
+                            try:
+                                self.mr.strip_file(src, dst)
+                            except ValueError as e:
+                                self.assertNotIn(name, whole)
+                                self.assertIn("RLE-compressed BMP", str(e))
+                                self.assertTrue(raw(src) == data, "the file was rewritten")
+                                self.assertEqual(os.path.exists(dst), dst == src)
+                            else:
+                                self.assertTrue(found is None or name in whole, "not refused")
+                                self.assertEqual(colours(dst), expected)
+                    with open(src, "wb") as fh:
+                        fh.write(data)
+                if found is False:
+                    self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+                    report = self.mr.clean_directory(os.path.dirname(src), False)
+                    self.assertIn(f"cleaned: {len(whole)} — errors: {len(cases)}", report)
+                    self.assertIn("RLE-compressed BMP", report)
 
     def test_multipage_tiff_pages_are_turned_by_their_orientation(self):
         # AUTOMATIC1111 (Pillow 9.5) turns a TIFF page by its EXIF Orientation only when it decodes
@@ -3620,15 +3673,18 @@ class AutoClean(Base):
         # to the clean image, and nothing said so (the 1.0.0 deleted it).
         self.opts.save_txt = True
         info, other = (f"{SECRET} {n}\nNegative prompt: x\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
-        for host in ("forge", "a1111"):
-            folder = f"txt2img-{host}"
+        # later: save_txt when it is made again; turned off since, the .txt stayed unseen.
+        for host, later in (("forge", True), ("a1111", True), ("forge", False), ("a1111", False)):
+            folder = f"txt2img-{host}-{later}"
             path, txt = self.out(folder, "123.png"), self.out(folder, "123.txt")
             for first, gone in ((info, True), (other, False)):
-                with self.subTest(host, gone=gone):
+                with self.subTest(host, later=later, gone=gone):
+                    self.opts.save_txt = True
                     p, script = self.make_p(False)
                     ForgeSave(self.mr, host)(gradient(), path, p, info=first)
                     self.done(p, script)
                     self.assertEqual(self.read_text(txt), first + "\n")
+                    self.opts.save_txt = later
                     p, script = self.make_p(True)
                     processed = types.SimpleNamespace(images=[], comments="")
                     console = io.StringIO()
@@ -3647,7 +3703,7 @@ class AutoClean(Base):
                         self.assertIn(txt, console.getvalue())
             # A file that is not UTF-8 is reported as well; one that cannot be deleted too.
             for text, remove in (((other + " \xe0").encode("latin-1"), os.remove), (info.encode() + b"\n", None)):
-                with self.subTest(host, text=text):
+                with self.subTest(host, later=later, text=text):
                     with open(txt, "wb") as fh:
                         fh.write(text)
                     p, script = self.make_p(True)
@@ -3660,6 +3716,107 @@ class AutoClean(Base):
             p, script = self.make_p(True)
             ForgeSave(self.mr, host)(gradient(), path, p, info=info)
             self.assertEqual((self.read_text(txt), p._mr_failed), ("a hand-written caption", []))
+
+    def test_no_sidecar_txt_with_save_txt_off_and_the_setting_off(self):
+        # Nothing to delete and nothing to write: the web UI would write no .txt either.
+        self.opts.save_txt, self.opts.mr_remove_sidecar_txt = False, False
+        info = SECRET + "\nSteps: 20, Sampler: Euler, Seed: 123"
+        for host in ("forge", "a1111"):
+            for name, before in (("new", None), ("old", info + "\n")):
+                with self.subTest(host, name=name):
+                    path, txt = self.out(f"{name}-{host}", "123.png"), self.out(f"{name}-{host}", "123.txt")
+                    if before:
+                        self.write_text(txt, before)
+                    p, script = self.make_p(True)
+                    ForgeSave(self.mr, host)(gradient(), path, p, info=info)
+                    self.assertNoSecret(path)
+                    self.assertEqual(self.read_text(txt) if os.path.exists(txt) else None, before)
+                    self.assertEqual(p._mr_failed, [])
+
+    def test_sidecar_txt_deleted_later_in_the_job_is_not_reported(self):
+        # Two images of a job under one name (e.g. Prompt matrix): the .txt an earlier run left has
+        # the text of the second. Reported with the first, deleted with the second, it was still
+        # listed in the warning, which named a file that no longer existed.
+        self.opts.save_txt = True
+        info, other = (f"{SECRET} {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
+        for host in ("forge", "a1111"):
+            for locked in (False, True):
+                with self.subTest(host, locked=locked):
+                    path, txt = self.out(f"txt2img-{host}", "123.png"), self.out(f"txt2img-{host}", "123.txt")
+                    self.write_text(txt, info + "\n")
+                    p, script = self.make_p(True)
+                    processed = types.SimpleNamespace(images=[], comments="")
+                    remove = mock.Mock(side_effect=PermissionError) if locked else os.remove
+                    with mock.patch.object(self.mr.os, "remove", remove), contextlib.redirect_stdout(io.StringIO()):
+                        for text in (other, info):
+                            ForgeSave(self.mr, host)(gradient(), path, p, info=text)
+                        script.postprocess(p, processed, True)
+                    self.assertNoSecret(path)
+                    self.assertEqual(os.path.exists(txt), locked)
+                    self.assertEqual(p._mr_failed, [txt] if locked else [])  # still there: still listed
+                    self.assertEqual("could NOT be cleaned" in processed.comments, locked)
+
+    def test_sidecar_txt_of_an_older_image_in_another_format_stays(self):
+        # "Append an ascending number to the filename" off and the image format changed: 123.png
+        # stays as it was, with its prompt, and 123.txt is still its own. Made again as 123.jpg with
+        # the checkbox on, the same text got it deleted without a word, another one got it reported.
+        info, other = (f"{SECRET} {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
+        for host in ("forge", "a1111"):
+            for ext in (".jpg", ".webp"):
+                for later in (True, False):  # save_txt when it is made again
+                    for text in (info, other):
+                        with self.subTest(host, ext=ext, later=later, same=text == info):
+                            folder = f"{host}{ext}{later}{text == info}"
+                            old, new, txt = (self.out(folder, "123" + e) for e in (".png", ext, ".txt"))
+                            self.opts.save_txt = True
+                            p, script = self.make_p(False)
+                            ForgeSave(self.mr, host)(gradient(), old, p, info=info)
+                            self.done(p, script)
+                            before = raw(old), raw(txt)
+                            for path in (old, txt):  # an earlier day
+                                os.utime(path, (1_700_000_000, 1_700_000_000))
+                            self.opts.save_txt = later
+                            for _ in range(2):  # generated twice, two images under one name each time
+                                p, script = self.make_p(True)
+                                processed = types.SimpleNamespace(images=[], comments="")
+                                for _ in range(2):
+                                    ForgeSave(self.mr, host)(gradient(), new, p, info=text)
+                                script.postprocess(p, processed, True)
+                                self.assertNoSecret(new)
+                                self.assertTrue(os.path.exists(txt), "the .txt of 123.png was deleted")
+                                self.assertTrue((raw(old), raw(txt)) == before)
+                                self.assertEqual((p._mr_failed, processed.comments), ([], ""))
+
+    def test_sidecar_txt_next_to_another_format_is_deleted_when_no_older_image_owns_it(self):
+        self.opts.save_txt = True
+        info, other = (f"{SECRET} {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
+        for host in ("forge", "a1111"):
+            for case in ("image removed by hand", "both formats made again", "JPG copy of a large image"):
+                for text in (info, other):
+                    with self.subTest(host, case=case, same=text == info):
+                        folder = f"{host}-{case}-{text == info}"
+                        png, jpg, txt = (self.out(folder, "123" + e) for e in (".png", ".jpg", ".txt"))
+                        saver = ForgeSave(self.mr, host)
+                        self.opts.export_for_4chan, self.opts.target_side_length = case.startswith("JPG"), 16
+                        p, script = self.make_p(False)
+                        saver(gradient(), png, p, info=info)
+                        os.utime(png, (1_600_000_000, 1_600_000_000))
+                        target = png
+                        if case.startswith("both"):  # the .txt is now the one of the .jpg
+                            saver(gradient(), jpg, p, info=info)
+                            target = jpg
+                        for path, when in ((target, 1_700_000_000), (txt, 1_700_000_001)):
+                            os.utime(path, (when, when))
+                        if case.startswith("JPG"):
+                            os.utime(jpg, (1_700_000_000, 1_700_000_000))
+                        elif case.startswith("image"):
+                            os.remove(png)
+                        self.assertEqual(self.read_text(txt), info + "\n")
+                        p, script = self.make_p(True)
+                        saver(gradient(), target, p, info=text)
+                        self.assertNoSecret(target)
+                        self.assertEqual(os.path.exists(txt), text != info)
+                        self.assertEqual(p._mr_failed, [] if text == info else [txt])
 
     def test_sidecar_txt_of_an_older_image_kept_under_its_name_stays(self):
         # "Number suffix" replace action: the older image stays as it is under its name, and its
