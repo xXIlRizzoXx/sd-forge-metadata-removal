@@ -123,7 +123,20 @@ versioning follows [SemVer](https://semver.org/).
   `.png`) is rewritten as its merged image: it always failed with "attempt to seek outside
   sequence" and kept its metadata. A PSD saved without its merged image (*Maximize
   Compatibility* off) is left as it is and listed as an error: only the blank image Photoshop
-  stores in its place could be written.
+  stores in its place could be written. So is a PSD with a channel that the web UI's image
+  library does not read (a grayscale one with transparency, an RGB one with transparency and a
+  saved selection): it was rewritten without its transparency and reported as cleaned, so in
+  overwrite mode the transparency was lost.
+- A file with several pictures of **different sizes** under another name (on Forge Neo e.g. a
+  HEIC file with two photos saved as `.jpg` or `.png`) is left as it is and listed as an error: it
+  was rewritten as an animation in which the photos larger than the first one were cropped, and
+  reported as cleaned. With a `.tif` name each picture still becomes a page. (AUTOMATIC1111 has no
+  HEIC plugin: such a file is an error there, as before.)
+- A file in a format the extension does not write (e.g. a **Photoshop or ICO file named
+  `.png`**) is never taken for a clean copy made by the extension: with the copy suffix in its
+  name, or put into the dedicated folder, the Image Browser button said it held nothing to remove
+  although it could hold XMP or a prompt, *Batch from Directory* did not name it, and in copy mode
+  a `photo_clean.png` of this kind was replaced by the clean copy of `photo.png`.
 - An error without a text of its own now says what happened: when the PC ran out of memory on
   a large image, the summary listed `big.png — ` without a reason and *Single Image* showed only
   "Error: ". It now says that there is not enough free memory and what to do; the Image Browser
@@ -313,7 +326,8 @@ versioning follows [SemVer](https://semver.org/).
   save) is cleaned as any other folder.
 - **Batch from Directory** lists, with a warning, the images in a format it cannot clean
   (AVIF and JXL, which Forge Neo can save with the prompt inside, and HEIF) and the
-  **videos** it finds (`.mp4`, `.mkv`: Forge Neo's Wan videos keep the prompt in their
+  **videos** it finds (`.mp4`, `.mkv`, `.webm`, `.mov`, `.avi` and the other usual formats:
+  Forge Neo's Wan videos, `.mp4` or `.mkv`, keep the prompt in their
   metadata, and only automatic cleaning cleans them): they were skipped without a word and
   the summary looked complete. On AUTOMATIC1111, whose automatic cleaning cleans no video, the
   summary says videos are not cleaned there instead of pointing to automatic cleaning.

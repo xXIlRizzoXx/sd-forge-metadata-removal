@@ -175,12 +175,15 @@ class Script:
 
 class FilenameGenerator:
     """modules.images.FilenameGenerator: fills in a file name pattern (here only the hosts'
-    default ones, [seed] and [prompt_spaces])."""
+    default ones, [seed] and [prompt_spaces], and [generation_number])."""
 
     def __init__(self, p, seed, prompt, image, zip=False, basename=""):
         self.p, self.seed, self.prompt, self.image, self.basename = p, seed, prompt, image, basename
 
     def apply(self, x):
+        if "[generation_number]" in x:  # read from p as it is now
+            x = x.replace("[generation_number]",
+                          str(self.p.iteration * self.p.batch_size + self.p.batch_index + 1))
         return x.replace("[seed]", str(self.seed)).replace("[prompt_spaces]", str(self.prompt))
 
 

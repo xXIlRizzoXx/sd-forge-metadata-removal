@@ -124,7 +124,8 @@ three modes (an unknown value counts as the default):
     Single Image, Batch Process and the PNG Info button use a temporary folder and say why.
   - "Save a clean copy in the same folder": the copy has a suffix in its name (a file already
     under that name is replaced only when it can be a clean copy made here: one with metadata
-    of its own, one that cannot be read, or on Windows one named so in another letter case, is
+    of its own or in a format not written here (e.g. a PSD named .png), one that cannot be read, or
+    on Windows one named so in another letter case, is
     reported as an error and left as it is, and no copy is made). Images whose name ends with
     the suffix are treated as clean copies (the summary counts them
     and names any that still holds metadata a new cleaning would remove, or that cannot be
@@ -207,7 +208,8 @@ the pixels, see below):
           a 300 dpi scan comes out without its stated resolution; in overwrite mode it is lost.
   - What a file holds next to its image : only the image is written again. The layers of a
           TIFF saved with them by Photoshop (tag 37724) or of a PSD with another name (e.g. .png)
-          are dropped, the flattened image stays (a PSD saved without one is refused);
+          are dropped, the flattened image stays (a PSD saved without one, or with a channel
+          that Pillow does not read, is refused);
           a JPEG with a second image (MPF: the HDR gain map of an Ultra HDR phone photo, the
           second view of a 3D photo) keeps its main image only; the video of a Motion Photo
           (after the end of the JPEG) is removed. In overwrite mode they are lost.
@@ -289,7 +291,9 @@ its depth):
   - The real format of a file whose name says otherwise (e.g. a PNG named .jpg; one in a
     format not written here, e.g. an AVIF or ICO named .jpg, follows its name, or becomes a
     PNG where that would lose its transparency or frames, e.g. half-transparent pixels under
-    a GIF name), and on Linux/macOS the
+    a GIF name; one with several pictures of different sizes, e.g. a HEIC with two photos on
+    Forge Neo (AUTOMATIC1111 opens no HEIC), is listed as an error and left as it is, unless
+    its name is a TIFF one), and on Linux/macOS the
     permissions of a file that is rewritten.
 
 Dependencies: only Pillow, already included in Forge. No extra install (videos
@@ -298,6 +302,7 @@ use the ffmpeg the web UI itself needs to write them).
 
 from __future__ import annotations
 
+import copy
 import html
 import io
 import os
@@ -442,6 +447,12 @@ _APNG_DEEP_ERROR = ("16-bit animated PNG: its frames cannot be rewritten here wi
                     "bit depth, so it is left as it is")
 _PSD_UNMERGED_ERROR = ("Photoshop file saved without its merged image (\"Maximize Compatibility\" off): "
                        "only a blank one could be written, so it is left as it is")
+_PSD_CHANNEL_ERROR = ("Photoshop file with an extra channel (e.g. its transparency, or a saved selection) that the "
+                      "image library of this web UI does not read: it cannot be rewritten here without losing it, "
+                      "so it is left as it is")
+_FRAME_SIZES_ERROR = ("file with several pictures of different sizes (e.g. a HEIC file with more than one photo): "
+                      "they cannot be written as the frames of one animation without cropping some, so it is left "
+                      "as it is")
 
 
 def _tiff_depth_lost(im: Image.Image) -> bool:
@@ -1194,6 +1205,15 @@ def _psd_unmerged(im: Image.Image) -> bool:
     return any(r[0] == 1057 and r[2][4:5] == b"\0" for r in getattr(im, "resources", None) or ())
 
 
+def _psd_channel_lost(im: Image.Image, path: str) -> bool:
+    """True for a Photoshop file that stores more channels than Pillow reads: it skips, without a
+    word, the transparency of a greyscale one, and of an RGB one that also holds a saved selection
+    (it reads a fourth channel only when there is no fifth)."""
+    with open(path, "rb") as fh:
+        head = fh.read(14)  # its last two bytes: the number of channels
+    return int.from_bytes(head[12:14], "big") > len(im.getbands())
+
+
 # Linux/macOS: files have permission bits (Windows only a read-only flag, which must not be
 # copied onto a temporary file).
 _POSIX = os.name == "posix"
@@ -1279,7 +1299,10 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     _tiff_sign_lost), an RLE-compressed BMP that Pillow 9.5 misreads (see _bmp_rle_misread) and a
     TIFF that mixes float
     pages whose zero is white with pages it cannot be written with, and a PSD under another name
-    that was saved without its merged image (see _psd_unmerged). The file keeps
+    that was saved without its merged image (see _psd_unmerged) or with a channel that Pillow does
+    not read (see _psd_channel_lost). So does a file with pictures of different sizes (a HEIC one
+    with several photos, under another name), unless it becomes a TIFF: the frames of an animation
+    have one size. The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
     not written here see `kind` below). A file rewritten in place keeps its dates; one moved or
     deleted meanwhile raises OSError and is not written back. ext: the
@@ -1321,6 +1344,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 raise ValueError(_BMP_RLE_ERROR)
         if im.format == "PSD" and _psd_unmerged(im):
             raise ValueError(_PSD_UNMERGED_ERROR)
+        if im.format == "PSD" and _psd_channel_lost(im, src_path):
+            raise ValueError(_PSD_CHANNEL_ERROR)
         im.load()
         src_format = im.format
         # Written in its real format: converting a mislabeled file by its name would drop
@@ -1392,6 +1417,10 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
             grey_key = (key & top) * (255 // top) if depth in (1, 2, 4) else None
             frames, durations = _clean_frames(im, keep_mode=kind in (".tiff", ".tif"), grey_key=grey_key,
                                               apng=src_format == "PNG")
+            # The photos of a HEIC file (Forge Neo) count as frames, each with its own size: the
+            # encoders crop those larger than the first one. A TIFF keeps each page's size.
+            if kind not in (".tiff", ".tif") and len({f.size for f in frames}) > 1:
+                raise ValueError(_FRAME_SIZES_ERROR)
         else:
             if src_format == "TIFF" and _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)
@@ -1722,7 +1751,9 @@ def _removable_metadata(path: str):
     every page, the tags in _TIFF_META_TAGS (text such as the description, document and page
     names or the Windows XP comment, XMP, IPTC, Photoshop, ICC, EXIF and GPS blocks). Other TIFF
     tags are not looked at, nor text hidden inside the image data itself (see
-    _bare_jpeg_or_webp), nor a prompt hidden in the pixels: cleaning cannot remove that. None
+    _bare_jpeg_or_webp), nor a prompt hidden in the pixels: cleaning cannot remove that. A file in
+    a format strip_file does not write (e.g. a PSD or ICO named .png) always counts as one to
+    clean: it is no copy made here, and Pillow does not tell all it holds (e.g. a PSD's XMP). None
     when the file cannot be read (unknown, never "nothing to remove"), unless it is a PNG with
     text chunks (e.g. one Pillow refuses to open: a huge compressed text, a damaged chunk), and
     for a file refused before it is opened (e.g. a GIF with a frame over _pixel_cap, see
@@ -1731,6 +1762,8 @@ def _removable_metadata(path: str):
         _check_gif_frames(path)
         with Image.open(path) as im:
             leftovers = [key for key in _LEAK_KEYS + ("icc_profile",) if key in im.info]
+            if im.format not in _FORMAT_EXT:
+                leftovers.append(f"format:{im.format}")
             if im.format == "PNG":
                 leftovers += [key for key in _png_text_keys(path) if key not in leftovers]
             for app, data in getattr(im, "applist", None) or ():  # a JPEG (strip_file writes only the header)
@@ -2242,7 +2275,8 @@ def _copy_taken(dst: str, suffix: str, listed=None):
     """«Copy» mode: why the clean copy must not be written over the file already at dst, else None.
     A file there is replaced only when it can be a clean copy made here: its name as it is on disk
     ends with the suffix (on Windows dst also names photo_CLEAN.png, an image cleaned as an
-    original) and it holds no metadata a cleaning would remove (a copy made here holds none).
+    original) and it holds no metadata a cleaning would remove (a copy made here holds none, and is
+    in one of the formats written here).
     listed: normcase(path) -> path of the images of dst's folder as on disk (else it is listed; so
     is a file not in it: one made after the scan, e.g. by an Image Browser click meanwhile).
     Also why no copy can be written at dst: its name is longer than a file name can be."""
@@ -2266,8 +2300,8 @@ def _copy_taken(dst: str, suffix: str, listed=None):
             return (f"its clean copy would replace {name}, a file that cannot be read (e.g. empty or "
                     "damaged), so both are left as they are; remove or rename that file to make the copy")
     return (f"its clean copy would replace {name or os.path.basename(dst)}, an image this extension did not "
-            "make (it holds metadata of its own, or its name differs only in letter case), so both are left "
-            "as they are; rename that image to make the copy")
+            "make (it holds metadata of its own or is in a format it does not write, or its name differs only "
+            "in letter case), so both are left as they are; rename that image to make the copy")
 
 
 # ---------------------------------------------------------------------------
@@ -2276,8 +2310,11 @@ def _copy_taken(dst: str, suffix: str, listed=None):
 # ---------------------------------------------------------------------------
 _VIDEO_EXTS = (".mp4", ".mkv")
 # Listed in the summary of Batch from Directory, which cleans neither: images in a format not
-# rewritten here, and videos (only auto-clean rewrites a video, with the web UI's ffmpeg).
-_LISTED_EXTS = _UNCLEANABLE_EXTS | set(_VIDEO_EXTS)
+# rewritten here (.hif: the HEIF photos of some cameras), and videos (only auto-clean rewrites a
+# video, one the web UI wrote, with its ffmpeg), also those of other programs: every video format
+# the Image Browser shows.
+_LISTED_EXTS = _UNCLEANABLE_EXTS | {".hif"} | set(_VIDEO_EXTS) | {
+    ".webm", ".mov", ".m4v", ".avi", ".wmv", ".flv", ".mpeg", ".mpg", ".3gp", ".ogv"}
 
 
 def _video_folder():
@@ -2325,8 +2362,13 @@ def _own_video_names(p, folder):
         ext = getattr(opts, "video_container", "mp4")
         size = max(int(getattr(p, "batch_size", 1) or 1), 1)  # a Wan video: its frames are the batch
         names = set()
-        for seed, prompt in zip(p.all_seeds[::size], p.all_prompts[::size]):  # each batch's first
-            name = FilenameGenerator(p, seed, prompt, image=None, basename="").apply(pattern)
+        # [generation_number] is counted from p.iteration, which is already the next batch's when a
+        # video is looked for: set as it was for each video, on a copy (the web UI is using p).
+        # p.batch_index is still that of the last frame written, the same in every video.
+        job = copy.copy(p)
+        for n, (seed, prompt) in enumerate(zip(p.all_seeds[::size], p.all_prompts[::size])):  # each batch's first
+            job.iteration = n
+            name = FilenameGenerator(job, seed, prompt, image=None, basename="").apply(pattern)
             if name:
                 names.add(os.path.normcase(os.path.abspath(os.path.join(folder, f"{name}.{ext}"))))
         return names
@@ -3773,7 +3815,8 @@ def _copies_block(dirty, suffix, top=None, damaged=()):
     extra = _more(dirty, top)
     return (
         f"<p>❗ Not cleaned: named like clean copies (suffix <code>{html.escape(suffix)}</code>), but "
-        f"metadata was detected (or they cannot be read) and their original is not next to them; "
+        f"metadata was detected (or they cannot be read, or are in a format this extension does not write) "
+        f"and their original is not next to them; "
         f"any metadata in them is still there, rename them to clean them "
         f"({len(dirty)}):</p><ul>{rows}{extra}</ul>"
     )

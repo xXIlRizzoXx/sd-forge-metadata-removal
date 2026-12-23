@@ -163,7 +163,8 @@ modes**:
   The suffix is **reserved** for clean copies: if a file with that name already exists it
   is replaced (so re-cleaning updates the copy, without creating duplicates), unless it cannot
   be a clean copy made by the extension: an image there that holds metadata of its own (e.g.
-  your retouched `photo_clean.jpg`), or on Windows one whose name differs only in letter case
+  your retouched `photo_clean.jpg`) or is in a format the extension does not write (e.g. a
+  Photoshop file named `photo_clean.png`), or on Windows one whose name differs only in letter case
   (`photo_CLEAN.jpg`), is left as it is and reported as an error, and no copy is made until it
   is renamed. Images whose name already ends with the suffix are skipped as clean copies: the
   summary counts them
@@ -180,7 +181,9 @@ modes**:
   every PNG chunk and JPEG segment besides the image's own (and bytes after what a PNG's
   header, colour key, palette or animation chunks need), the comment and application blocks
   of a GIF, the text and metadata tags of each TIFF page (e.g. its description, document or page
-  name), and data after the end of a PNG, JPEG, WEBP, GIF or BMP. Other TIFF tags and text
+  name), and data after the end of a PNG, JPEG, WEBP, GIF or BMP. A file in a format the
+  extension does not write (e.g. a Photoshop or ICO file named `.png`) always counts as one to
+  clean: it cannot be a copy made by the extension. Other TIFF tags and text
   hidden inside the compressed image data itself are not looked for: to have such a file
   cleaned, rename it (so that its name does not end with the suffix) or move it out of
   the dedicated folder.
@@ -321,7 +324,9 @@ below):
 - **What a file holds next to its image**: only the image itself is written again. The
   **layers** of a TIFF saved with them by Photoshop (or by another editor that stores them
   the same way), or of a Photoshop PSD file with another name (e.g. `.png`), are dropped and
-  the flattened image stays (a PSD saved without one, *Maximize Compatibility* off, is listed
+  the flattened image stays (a PSD saved without one, *Maximize Compatibility* off, or with a
+  channel that the web UI's image library does not read, e.g. the transparency of a grayscale
+  one, or of an RGB one that also holds a saved selection, is listed
   as an error and left as it is); a JPEG that holds a second image
   (**MPF**, e.g. the HDR gain map of an *Ultra HDR* phone photo, the second view of a 3D
   photo, a large preview) keeps only its main image, so an Ultra HDR photo shows in SDR (less
@@ -430,7 +435,10 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   format the extension does not write (e.g. an AVIF or ICO image saved as `.jpg`) is
   rewritten in the format of its name, or as a PNG under the same name when that format
   would lose its transparency or its frames (a JPEG name, a GIF name for half-transparent
-  pixels such as a soft edge, or a BMP name for an animation).
+  pixels such as a soft edge, or a BMP name for an animation). One that holds several pictures
+  of different sizes (e.g. a HEIC file with two photos saved as `.jpg`) cannot become an
+  animation without cropping some: it is listed as an error and left as it is (with a `.tif`
+  name each picture becomes a page).
   A HEIC or JXL image is opened only where the web UI has their plugin (Forge Neo): on
   AUTOMATIC1111 one saved as `.jpg` is listed as an error and left as it is.
 - On **Linux/macOS**, the **file permissions** of a file that is rewritten; new files get

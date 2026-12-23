@@ -3070,17 +3070,20 @@ class CoreCleaning(Base):
         with Image.open(dst) as out:
             self.assertEqual((out.format, out.size, getattr(out, "n_frames", 1)), ("GIF", (w, h), 1))
 
-    def layered_psd(self, layers, merged=None):
+    def layered_psd(self, layers, merged=None, grey=False, extra=()):
         """A 6x4 Photoshop file of one colour, (200, 100, 50), whose layers have other colours.
-        merged: what its version resource says of the merged image (None: no such resource)."""
+        merged: what its version resource says of the merged image (None: no such resource).
+        grey: a greyscale one, of the value 200. extra: the bytes of each further channel of the
+        merged image, its transparency first (the layers' number is then negative)."""
         w, h = 6, 4
-        records = b"".join(struct.pack(">4iH", 0, 0, h, w, 3)
-                           + b"".join(struct.pack(">hI", c, 2 + w * h) for c in range(3))
+        n_colours = 1 if grey else 3
+        records = b"".join(struct.pack(">4iH", 0, 0, h, w, n_colours)
+                           + b"".join(struct.pack(">hI", c, 2 + w * h) for c in range(n_colours))
                            + b"8BIMnorm" + bytes((255, 0, 0, 0)) + struct.pack(">III", 12, 0, 0) + b"\x02L%d\0" % n
                            for n in range(layers))
         pixels = b"".join(struct.pack(">H", 0) + bytes([40 * n + 20 * c]) * (w * h)
-                          for n in range(layers) for c in range(3))
-        info = struct.pack(">h", layers) + records + pixels
+                          for n in range(layers) for c in range(n_colours))
+        info = struct.pack(">h", -layers if extra else layers) + records + pixels
         info += b"\0" * (len(info) % 2)
         section = struct.pack(">I", len(info)) + info + struct.pack(">I", 0) if layers else b""
 
@@ -3090,9 +3093,11 @@ class CoreCleaning(Base):
         resources = resource(1060, b"<x:xmpmeta>" + SECRET_B + b"</x:xmpmeta>")
         if merged is not None:
             resources += resource(1057, struct.pack(">I?", 1, merged) + bytes(8) + struct.pack(">I", 1))
-        return (b"8BPS" + struct.pack(">H6xHIIHH", 1, 3, h, w, 8, 3) + struct.pack(">I", 0)
+        return (b"8BPS" + struct.pack(">H6xHIIHH", 1, n_colours + len(extra), h, w, 8, 1 if grey else 3)
+                + struct.pack(">I", 0)
                 + struct.pack(">I", len(resources)) + resources + struct.pack(">I", len(section)) + section
-                + struct.pack(">H", 0) + b"".join(bytes([v]) * (w * h) for v in (200, 100, 50)))
+                + struct.pack(">H", 0) + b"".join(bytes([v]) * (w * h) for v in (200, 100, 50)[:n_colours])
+                + b"".join(extra))
 
     def test_psd_with_layers_under_another_name_becomes_its_merged_image(self):
         # The image library counts the layers of a Photoshop file as frames, numbered from 1: one with
@@ -3127,6 +3132,85 @@ class CoreCleaning(Base):
                     self.mr.strip_file(src, src)
                 self.assertEqual(raw(src), before)
                 self.assertEqual(os.listdir(os.path.dirname(src)), ["drawing.png"])
+
+    def test_psd_with_a_channel_the_image_library_does_not_read_is_refused(self):
+        # Pillow reads the transparency of a Photoshop file only when it has exactly four channels
+        # (RGB and one more): a greyscale one with transparency, or an RGB one with transparency and
+        # a saved selection, was rewritten fully opaque and reported as cleaned.
+        see_through, selection = (bytes(12) + b"\xff" * 12), bytes(range(24))
+        cases = {"grey": (True, (see_through,)), "rgb": (False, (see_through, selection))}
+        for name, (grey, extra) in cases.items():
+            for layers in (0, 1, 2):
+                for ext in (".png", ".gif", ".tif"):
+                    with self.subTest(name, layers=layers, ext=ext):
+                        src = self.path(f"{name}{layers}{ext[1:]}", "drawing" + ext)
+                        with open(src, "wb") as fh:
+                            fh.write(self.layered_psd(layers, grey=grey, extra=extra))
+                        with Image.open(src) as im:
+                            self.assertEqual((im.format, im.mode), ("PSD", "L" if grey else "RGB"))
+                        before = raw(src)
+                        with self.assertRaisesRegex(ValueError, "Photoshop file with an extra channel"):
+                            self.mr.strip_file(src, src)
+                        self.assertEqual(raw(src), before)
+                        self.assertEqual(os.listdir(os.path.dirname(src)), ["drawing" + ext])
+        # The ones Pillow reads whole are still cleaned: greyscale, and RGB with its transparency.
+        for grey, extra, mode in ((True, (), "L"), (False, (see_through,), "RGBA")):
+            for layers in (0, 1, 2):
+                with self.subTest(mode, layers=layers):
+                    src = self.path("in", "drawing.png")
+                    with open(src, "wb") as fh:
+                        fh.write(self.layered_psd(layers, grey=grey, extra=extra))
+                    self.mr.strip_file(src, src)
+                    self.assertNoSecret(src)
+                    with Image.open(src) as out:
+                        self.assertEqual((out.format, out.mode, out.size), ("PNG", mode, (6, 4)))
+                        if extra:
+                            self.assertEqual(out.getchannel("A").tobytes(), see_through)
+
+    def test_pictures_of_different_sizes_are_not_written_as_an_animation(self):
+        # A HEIC file with several photos (Forge Neo) under another name: Pillow counts them as
+        # frames, each with its own size. Written as an animation, a photo larger than the first one
+        # was cropped (or a smaller one drawn over it) and reported as cleaned.
+        small, large = gradient(size=(40, 20)), gradient(size=(60, 40))
+        names = ("a.jpg", "a.png", "a.gif", "a.bmp", "a.webp")
+
+        def refused(src):
+            before = raw(src)
+            with self.assertRaisesRegex(ValueError, "different sizes"):
+                self.mr.strip_file(src, src)
+            self.assertEqual(raw(src), before)
+            self.assertEqual(os.listdir(os.path.dirname(src)), [os.path.basename(src)])
+
+        # On both web UIs, with the frames such a file gives.
+        for n, photos in enumerate(((small, large), (large, small))):
+            src = self.path(f"frames{n}", "a.gif")
+            small.save(src, save_all=True, append_images=[small.transpose(Image.ROTATE_180)
+                                                          if hasattr(Image, "ROTATE_180") else small.rotate(180)])
+            frames = [im.convert("RGBA") for im in photos]
+            with mock.patch.object(self.mr, "_clean_frames", return_value=(frames, [100, 100])):
+                refused(src)
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            return  # AUTOMATIC1111 opens no HEIC file
+        for n, photos in enumerate(((small, large), (large, small), (small, small.rotate(180)))):
+            for name in names + ("a.tif",):
+                with self.subTest(name, sizes=[im.size for im in photos]):
+                    src = self.path(f"heic{n}{name[2:]}", name)
+                    photos[0].save(src, format="HEIF", save_all=True, append_images=list(photos[1:]))
+                    with Image.open(src) as im:
+                        self.assertEqual((im.format, im.n_frames), ("HEIF", 2))
+                    if n < 2 and name != "a.tif":
+                        refused(src)
+                        continue
+                    # A page each in a TIFF; photos of one size lose nothing in an animation.
+                    self.mr.strip_file(src, src)
+                    with Image.open(src) as out:
+                        self.assertEqual(out.n_frames, 2)
+                        for i, photo in enumerate(photos):
+                            out.seek(i)
+                            self.assertEqual(out.size, photo.size)
 
     def test_residual_check_detects_metadata(self):
         src = self.path("in", "a.png")
@@ -4572,6 +4656,48 @@ class AutoClean(Base):
             self.assertEqual(sorted(os.listdir(self.root)), sorted(names))
             for video in videos.values():
                 os.remove(video)
+
+    def test_videos_named_after_the_generation_number_are_cleaned_over_older_ones(self):
+        # [generation_number] in the file name pattern (the web UI puts it there itself in the
+        # img2img Batch tab, with the original name of the image) is counted from p.iteration, which
+        # the web UI moves on before before_process_batch: the names looked for were those of the
+        # next batch, and every video but the last one kept the prompt, with nothing reported.
+        self.opts.outdir_videos = ""
+        self.opts.save_images_add_number = False
+        # The frames a Wan model makes: 4n + 1, not always the batch size asked for.
+        for size, frames in ((81, 81), (80, 77)):
+            for pattern in ("[seed]-[generation_number]", "photo-[generation_number]"):
+                with self.subTest(pattern, size=size):
+                    self.opts.samples_filename_pattern = pattern
+                    names = [pattern.replace("[seed]", str(1000 + n * size)).replace(
+                        "[generation_number]", str(n * size + frames)) + ".mp4" for n in range(3)]
+                    videos = [self.write_video(name) for name in names + ["photo-7.mp4"]]  # earlier runs
+                    p = HostP()
+                    p.batch_size, p.n_iter = size, 3
+                    p.all_seeds, p.all_prompts = [1000 + i for i in range(3 * size)], [SECRET] * (3 * size)
+                    script = self.mr.MetadataRemovalScript()
+                    script.process(p, True)
+                    calls = []
+                    with self.fake_ffmpeg(calls):
+                        for n in range(3):  # in the order of the web UI's process_images_inner
+                            p.iteration = n
+                            script.before_process_batch(p, True, batch_number=n)
+                            if n:  # already clean, should the job stop with an error now
+                                self.assertEqual(raw(videos[n - 1]), b"new-video--frames")
+                            p.batch_index = frames - 1
+                            self.write_video(names[n], b"new-video-" + SECRET_B + b"-frames")
+                        with open(videos[3], "ab") as fh:  # not the job's: changed by something else
+                            fh.write(b"-more")
+                        processed = types.SimpleNamespace(images=[], comments="", video_path=videos[2])
+                        script.postprocess(p, processed, True)
+                    for video in videos[:3]:
+                        self.assertEqual(raw(video), b"new-video--frames", video)
+                    self.assertEqual(len(calls), 3)  # each one once
+                    self.assertIn(SECRET_B, raw(videos[3]))
+                    self.assertEqual((p.iteration, p.batch_index), (2, frames - 1))  # the web UI's own
+                    self.assertEqual(p._mr_failed, [])
+                    for video in videos:
+                        os.remove(video)
 
     def test_videos_folder_unreadable_at_the_start_touches_only_the_reported_video(self):
         self.opts.outdir_videos = ""
@@ -6991,6 +7117,26 @@ class BatchFromDirectory(Base):
         with open(os.path.join(only, "00002-1.mp4"), "wb") as fh:
             fh.write(b"never opened")
         self.assertIn("<code>00002-1.mp4</code>", self.mr.clean_directory(only, False))
+        # The other video formats (made by other programs or extensions; the Image Browser shows
+        # them) and .hif, the HEIF photos of some cameras, were still skipped without a word.
+        names = [f"clip{i}{ext}" for i, ext in enumerate((".webm", ".MOV", ".avi", ".m4v", ".wmv", ".flv", ".mpeg",
+                                                          ".mpg", ".3gp", ".ogv", ".hif"))]
+        for with_image in (True, False):
+            others = os.path.dirname(self.path(f"others{with_image}", "x"))
+            if with_image:
+                gradient().save(os.path.join(others, "a.png"), pnginfo=png_info(parameters=SECRET))
+            for name in names + ["notes.txt"]:
+                with open(os.path.join(others, name), "wb") as fh:
+                    fh.write(b"never opened description=" + SECRET_B)
+            report = self.mr.clean_directory(others, False)
+            for name in names:
+                with self.subTest(name, with_image=with_image):
+                    self.assertIn(f"<code>{name}</code>", report)
+                    self.assertEqual(raw(os.path.join(others, name)), b"never opened description=" + SECRET_B)
+            self.assertNotIn("notes.txt", report)
+            self.assertIn("#d97706", report)
+        # Automatic cleaning still looks only at the videos the web UI writes.
+        self.assertEqual(self.mr._video_files(others), {})
 
     def test_video_note_names_automatic_cleaning_only_on_a_host_with_videos(self):
         # AUTOMATIC1111 has no videos setting and its automatic cleaning cleans no video (e.g. an
@@ -8230,6 +8376,45 @@ class UploadsAndButtons(Base):
         self.assertIn("<code>c_1.png</code>", status)
         self.assertNoSecret(os.path.join(out, "c_1.png"))
         self.assertTrue(raw(dirty) == kept)
+
+    def test_a_file_in_a_format_not_written_here_is_never_taken_for_a_clean_copy(self):
+        # Pillow does not say that a Photoshop file holds XMP, nor that an icon holds a PNG with
+        # text: named like a clean copy, or put into the dedicated folder, it was called clean, and
+        # with a.png next to it the user's own a_clean.png was replaced by the copy of a.png.
+        png = io.BytesIO()
+        gradient(size=(16, 16)).save(png, format="PNG", pnginfo=png_info(parameters=SECRET))
+        png = png.getvalue()
+        icon = struct.pack("<3H4B2H2I", 0, 1, 1, 16, 16, 0, 0, 1, 24, len(png), 22) + png
+        for fmt, data in (("PSD", CoreCleaning.layered_psd(self, 0)), ("ICO", icon)):
+            with self.subTest(fmt):
+                self.assertIn(SECRET_B, data)
+                self.opts.mr_output_mode = self.mr.MODE_COPY
+                own = self.path(fmt, "a_clean.png")
+                folder = os.path.dirname(own)
+                with open(own, "wb") as fh:
+                    fh.write(data)
+                with Image.open(own) as im:
+                    self.assertEqual(im.format, fmt)
+                self.assertIn("<code>a_clean.png</code>", self.mr.clean_directory(folder, False))
+                _, status = self.mr.ib_delete_metadata(own)
+                self.assertNotIn("already a clean copy", status)
+                self.assertNoSecret(os.path.join(folder, "a_clean_clean.png"))
+                self.assertEqual(self.mr._removable_metadata(os.path.join(folder, "a_clean_clean.png")), [])
+                # Its original appears: the file is still the user's own.
+                gradient().save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=SECRET))
+                report = self.mr.clean_directory(folder, False)
+                self.assertIn("errors: 1", report)
+                self.assertIn("a format it does not write", report)
+                self.assertEqual(raw(own), data)
+                self.opts.mr_output_mode = self.mr.MODE_FOLDER
+                kept = os.path.join(self.mr._extension_dir(), fmt + ".png")
+                os.makedirs(os.path.dirname(kept), exist_ok=True)
+                with open(kept, "wb") as fh:
+                    fh.write(data)
+                _, status = self.mr.ib_delete_metadata(kept)
+                self.assertNotIn("is already in the dedicated folder", status)
+                self.assertNoSecret(os.path.join(os.path.dirname(kept), fmt + "_1.png"))
+                self.assertEqual(raw(kept), data)
 
     def test_image_browser_button_does_not_decode_an_image_over_the_size_limit(self):
         # A copy-named image without its original (copy mode) or one already in the dedicated
