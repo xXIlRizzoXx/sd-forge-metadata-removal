@@ -9223,6 +9223,36 @@ class UploadsAndButtons(Base):
                 self.assertNotIn("already in the dedicated folder", self.mr.ib_delete_metadata(path)[1])
                 self.assertNoSecret(os.path.join(out, name + "_1.gif"))
 
+    def test_webp_with_a_prompt_after_its_end_or_in_a_c2pa_block_is_never_called_clean(self):
+        # Not among the files of test_files_with_metadata_outside_the_text_fields_are_never_called_clean
+        # (the report there names 20 files at most), whose only WebP holds an ICC profile: Pillow lists
+        # that one, while it opens these two without a word about the prompt.
+        def webp(**kwargs):
+            buf = io.BytesIO()
+            noise().save(buf, format="WEBP", **kwargs)
+            return buf.getvalue()
+
+        lossy, lossless = webp(quality=80), webp(lossless=True)
+        body = b"jumb" + SECRET_B
+        chunks = lossless[8:] + b"C2PA" + struct.pack("<I", len(body)) + body + b"\0" * (len(body) & 1)
+        dirty = {"tail": lossy + SECRET_B, "c2pa": b"RIFF" + struct.pack("<I", len(chunks)) + chunks}
+        folder = os.path.dirname(self.path("lib", "x"))
+        out = self.mr._extension_dir()
+        os.makedirs(out)
+        for mode, place, end, copy_end, words in (
+                (self.mr.MODE_FOLDER, out, "", "_1", "already in the dedicated folder"),
+                (self.mr.MODE_COPY, folder, "_clean", "_clean_clean", "already a clean copy")):
+            self.opts.mr_output_mode = mode
+            for name, data in dirty.items():
+                with self.subTest(name, mode=mode):
+                    path = os.path.join(place, name + end + ".webp")
+                    with open(path, "wb") as fh:
+                        fh.write(data)
+                    self.assertNotIn(words, self.mr.ib_delete_metadata(path)[1])
+                    copy = os.path.join(place, name + copy_end + ".webp")
+                    self.assertNoSecret(copy)
+                    self.assertIn(words, self.mr.ib_delete_metadata(copy)[1])  # the copy itself is clean
+
     def test_png_with_text_after_its_header_colour_key_or_palette_is_never_called_clean(self):
         # The quick check skipped IHDR, PLTE and tRNS whatever their length: a PNG with a prompt
         # after the 13 bytes of its header, after the bytes its colour key needs, or in a palette
