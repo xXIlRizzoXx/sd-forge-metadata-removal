@@ -3998,6 +3998,9 @@ class AutoClean(Base):
                     data = data.replace(SECRET_B, b"")
                 with open(cmd[-1], "wb") as fh:
                     fh.write(data)
+            else:  # stopped halfway (e.g. disk full): a piece of the video is already written
+                with open(cmd[-1], "wb") as fh:
+                    fh.write(b"video-")
             return subprocess.CompletedProcess(cmd, code, b"", b"Invalid data found")
         return mock.patch.object(subprocess, "run", run)
 
@@ -4633,6 +4636,14 @@ class BatchFromDirectory(Base):
         self.assertNoSecret(os.path.join(out, "b.jpg"))
         self.assertNoSecret(os.path.join(out, "sub", "c.png"))
         self.assertEqual(raw(os.path.join(folder, "a.png")), before)
+
+    def test_folder_whose_name_starts_like_the_dedicated_folder_is_cleaned(self):
+        # Only the dedicated folder itself is left out, not e.g. an old copy of it kept beside it.
+        for name in ("Metadata Removal", "Metadata Removal old"):
+            gradient().save(self.path("outputs", name, "a.png"), pnginfo=png_info(parameters=SECRET))
+        report = self.mr.clean_directory(self.root, True)
+        self.assertIn("Images found: 1 — cleaned: 1 — errors: 0", report)
+        self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "Metadata Removal old", "a.png"))
 
     def test_report_naming_a_file_with_a_lone_surrogate_can_be_sent_to_the_page(self):
         # A name with half an emoji (Windows) or bytes that are not UTF-8 (Linux) holds a lone
@@ -6432,11 +6443,11 @@ class BatchFromDirectory(Base):
         self.assertIn("d.avif", report)
         self.assertIn("#d97706", report)  # the warning colour, not the all-good one
         self.assertNotIn("#3b82f6", report)
-        only = os.path.dirname(self.path("jxl-only", "e.jxl"))
-        with open(os.path.join(only, "e.jxl"), "wb") as fh:
-            fh.write(b"never decoded " + SECRET_B)
-        report = self.mr.clean_directory(only, False)
-        self.assertIn("e.jxl", report)
+        for name in ("e.jxl", "f.heif", "g.heic", "IMG_1.HEIC"):  # each one alone in its folder
+            path = self.path(f"only-{name}", name)
+            with open(path, "wb") as fh:
+                fh.write(b"never decoded " + SECRET_B)
+            self.assertIn(f"<code>{name}</code>", self.mr.clean_directory(os.path.dirname(path), False))
         # Files inside the dedicated folder are skipped before any check.
         self.opts.mr_output_mode = self.mr.MODE_FOLDER
         with open(self.path("outputs", "Metadata Removal", "z.avif"), "wb") as fh:
@@ -7280,6 +7291,12 @@ class UploadsAndButtons(Base):
         self.assertEqual(raw(src), before)
         self.assertEqual(os.listdir(os.path.dirname(src)), ["holiday.png"])
         self.assertEqual(os.listdir(self.root), [])
+        # Nor is a folder whose name only starts like the one of an output folder.
+        near = self.path(os.path.basename(self.root) + "-private", "holiday.png")
+        shutil.copyfile(src, near)
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        self.assertIn("was NOT cleaned", self.mr.ib_delete_metadata(near)[1])
+        self.assertEqual(raw(near), before)
         # An image in the web UI's output folders is still cleaned: in the images root, and in the
         # folder of another output setting (here the Save button's, outside the images root).
         self.opts.mr_output_mode = self.mr.MODE_FOLDER
@@ -7849,6 +7866,25 @@ class UploadsAndButtons(Base):
             self.assertEqual(len(blocks), 1, name)
             for words in ("GIF", "BMP", "each TIFF page", "Other TIFF tags" if name == "README.md" else "other TIFF tags"):
                 self.assertIn(words, blocks[0], name)
+
+    def test_gif_with_an_application_block_is_never_called_clean(self):
+        # Not among the files of test_files_with_metadata_outside_the_text_fields_are_never_called_clean:
+        # the report there names 20 files at most.
+        buf = io.BytesIO()
+        noise().save(buf, format="GIF")
+        gif = buf.getvalue()
+        self.assertEqual(gif[-1:], b";")  # the trailer
+        blocks = {"xmp": b"XMP DataXMP" + SECRET_B + b"\x01" + bytes(range(255, -1, -1)) + b"\x00",
+                  "app": b"EXAMPLE 1.0" + bytes((len(SECRET_B),)) + SECRET_B + b"\x00"}
+        out = self.mr._extension_dir()
+        os.makedirs(out)
+        for name, block in blocks.items():
+            with self.subTest(name):
+                path = os.path.join(out, name + ".gif")
+                with open(path, "wb") as fh:
+                    fh.write(gif[:-1] + b"\x21\xff\x0b" + block + b";")
+                self.assertNotIn("already in the dedicated folder", self.mr.ib_delete_metadata(path)[1])
+                self.assertNoSecret(os.path.join(out, name + "_1.gif"))
 
     def test_png_with_text_after_its_header_colour_key_or_palette_is_never_called_clean(self):
         # The quick check skipped IHDR, PLTE and tRNS whatever their length: a PNG with a prompt
