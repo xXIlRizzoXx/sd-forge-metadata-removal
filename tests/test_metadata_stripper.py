@@ -1697,6 +1697,7 @@ class CoreCleaning(Base):
             with Image.open(path) as im:
                 return list(im.convert("RGB").getchannel("B").tobytes())
 
+        reads_well = int(Image.__version__.split(".")[0]) >= 13  # Forge Neo's Pillow: nothing to refuse
         for found in (None, False):  # this host's own reader, then one known to misread them
             with mock.patch.object(self.mr, "_bmp_rle_reader", [] if found is None else [found]):
                 for name, (data, expected) in {**cases, **whole}.items():
@@ -1709,6 +1710,7 @@ class CoreCleaning(Base):
                                 self.mr.strip_file(src, dst)
                             except ValueError as e:
                                 self.assertNotIn(name, whole)
+                                self.assertTrue(found is False or not reads_well, "refused")
                                 self.assertIn("RLE-compressed BMP", str(e))
                                 self.assertTrue(raw(src) == data, "the file was rewritten")
                                 self.assertEqual(os.path.exists(dst), dst == src)
@@ -2164,6 +2166,24 @@ class CoreCleaning(Base):
                 self.assertEqual([d for k, d in chunks if k == b"tRNS"], [key] if key else [], dst)
                 with Image.open(dst) as out:
                     out.load()
+
+    def test_16bit_grey_png_keeps_its_16_bits(self):
+        # A depth map. Unlike 16-bit colour, Pillow holds and rewrites it with all its bits.
+        w, h = 9, 7
+        values = [i * 4099 % 65536 for i in range(w * h)]  # all different, low byte included
+        rows = b"".join(b"\x00" + struct.pack(f">{w}H", *values[y * w:(y + 1) * w]) for y in range(h))
+        src = self.path("in", "depth.png")
+        with open(src, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 16, 0, 0, 0, 0))
+                     + png_chunk(b"tEXt", b"parameters\x00" + SECRET_B)
+                     + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+        for dst in (self.path("out", "depth.png"), src):  # a copy, then in place
+            with self.subTest(dst=dst):
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                self.assertEqual(struct.unpack(">IIBB", png_chunks(dst)[0][1][:10]), (w, h, 16, 0))
+                with Image.open(dst) as out:  # mode I with Pillow 9.5, I;16 with Pillow 13
+                    self.assertEqual([out.getpixel((x, y)) for y in range(h) for x in range(w)], values)
 
     def test_16bit_colour_png_drops_text_put_after_its_header_or_colour_key(self):
         # Pillow reads only the first 13 bytes of IHDR and the first 6 of an RGB tRNS: the 16-bit
@@ -3327,7 +3347,8 @@ class AutoClean(Base):
                 image.save(path, **kwargs, **extra)
                 self.assertEqual(bare(path), not extra, path)
         # Anything else is not bare: an unknown chunk (also inside a frame), data after the image,
-        # an ANIM chunk or an Adobe segment longer than its fixed 6 or 12 bytes.
+        # an ANIM chunk, a JFIF header or an Adobe segment longer than its fixed 6, 14 or 12 bytes,
+        # an APP0 segment of 14 bytes that is not a JFIF header.
         extra = b"PRMT" + struct.pack("<I", len(SECRET_B)) + SECRET_B + b"\0" * (len(SECRET_B) & 1)
 
         def riff(chunks):
@@ -3338,12 +3359,16 @@ class AutoClean(Base):
         size = struct.unpack("<I", anim[frame + 4:frame + 8])[0]
         adobe = cmyk.index(b"\xff\xee")
         head = anim.index(b"ANIM")
+        plain = raw(self.path("bare", "plain.jpg"))
+        self.assertEqual(plain[2:11], b"\xff\xe0\x00\x10JFIF\x00")  # the header's data: bytes 6 to 20
         variants = {"chunk.webp": riff(alpha[12:] + extra), "tail.webp": alpha + SECRET_B,
                     "flag.webp": anim[:20] + bytes([anim[20] | 0x08]) + anim[21:],  # says it has EXIF
                     "frame.webp": riff(anim[12:frame + 4] + struct.pack("<I", size + len(extra))
                                        + anim[frame + 8:frame + 8 + size] + extra + anim[frame + 8 + size:]),
                     "anim-grown.webp": riff(anim[12:head + 4] + struct.pack("<I", 6 + len(extra))
                                             + anim[head + 8:head + 14] + extra + anim[head + 14:]),  # still plays
+                    "jfif.jpg": plain[:4] + struct.pack(">H", 16 + len(SECRET_B)) + plain[6:20] + SECRET_B + plain[20:],
+                    "app0.jpg": plain[:6] + SECRET_B[:14] + plain[20:],
                     "adobe.jpg": (cmyk[:adobe + 2] + struct.pack(">H", 14 + len(SECRET_B)) + cmyk[adobe + 4:adobe + 16]
                                   + SECRET_B + cmyk[adobe + 16:])}
         for name, data in variants.items():
@@ -3352,6 +3377,11 @@ class AutoClean(Base):
                 fh.write(data)
             self.assertFalse(bare(path), name)
         self.assertEqual(len(pages(self.path("bare", "anim-grown.webp"))), 2)  # the players skip the extra bytes
+        for name in ("jfif.jpg", "app0.jpg"):  # a bare file would be left as it is in overwrite mode
+            path = self.path("bare", name)
+            self.assertIn(SECRET_B[:14], raw(path))
+            self.mr.strip_file(path, path)
+            self.assertNotIn(SECRET_B[:14], raw(path), name)
         # A progressive JPEG (several scans, tables between them), as strip_file writes one from a
         # progressive source; a comment or an APP segment between two scans is not bare.
         prog = self.path("bare", "prog.jpg")
