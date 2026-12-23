@@ -10756,6 +10756,27 @@ class FilePermissions(Base):
         self.assertEqual(os.listdir(os.path.dirname(src)), ["a.png"])
 
     @unittest.skipUnless(os.name == "nt", "Windows access lists")
+    def test_a_drive_with_other_owners_still_cleans_a_private_image_on_windows(self):
+        # A network drive may not take the caller for the owner of the file: a temporary file that
+        # only its owner can write is then made again with the permissions of the original.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        src = self.path("pics", "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        read_only, own = self.own_access(src, 0x1200A9), self.own_access(src, 0x1F01FF)
+        real, asked = self.mr._new_file, []
+
+        def new_file(path, permissions):
+            asked.append(permissions)
+            return real(path, read_only if permissions == self.mr._OWNER_ONLY else permissions)
+        with mock.patch.object(self.mr, "_new_file", new_file), contextlib.redirect_stdout(io.StringIO()):
+            report = self.mr.clean_directory(os.path.dirname(src), False)
+        self.assertIn("cleaned: 1 — errors: 0", report)
+        self.assertEqual(asked, [self.mr._OWNER_ONLY, own])
+        self.assertNoSecret(src)
+        self.assertEqual(self.access_list(src), own)
+        self.assertEqual(os.listdir(os.path.dirname(src)), ["a.png"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows access lists")
     def test_usual_permissions_are_never_written_on_windows(self):
         # An image with the permissions of its folder, or on a drive without permissions (exFAT):
         # nothing to keep, so nothing that a drive could refuse.
