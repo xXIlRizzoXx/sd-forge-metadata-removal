@@ -139,6 +139,9 @@ versioning follows [SemVer](https://semver.org/).
   on AUTOMATIC1111 they took the grey of their palette index), and it was reported as
   cleaned (in overwrite mode the original was lost). It is now stored as RGBA, with the
   same colours and transparency, as is each such page of a multi-page TIFF.
+- A **palette TIFF whose colour table holds 8-bit values** (0 to 255 instead of 0 to 65535, as
+  some old programs write it) keeps its colours: it came out all black, reported as cleaned (in
+  overwrite mode the image was lost).
 - On AUTOMATIC1111, an **RLE-compressed BMP** that the image library there misreads (one that skips
   pixels, or has 4 bits per pixel and a run of an odd number of single pixels) is left as it is and
   listed as an error: it was rewritten with wrong pixels, at times almost blank, and reported as
@@ -231,7 +234,9 @@ versioning follows [SemVer](https://semver.org/).
   pixels on a 1x1 screen) is refused before the image library reads the frame: with its
   global limit raised or turned off by another extension, the image library first filled a
   buffer as big as the frame (about 2 to 8 GB) when it opened the file or moved to that
-  frame, also just to check the file for metadata.
+  frame, also just to check the file for metadata. The same goes for a small **ICO** file (also
+  named e.g. `.jpg`) that holds an image over that limit, which was decoded whole before the
+  refusal, and for a **WebP** that declares such a canvas.
 - On **Linux/macOS**, cleaned images (also the originals rewritten by automatic cleaning or
   the overwrite mode) keep normal file permissions: they became readable only by their owner,
   so e.g. a web server or another user could no longer open them.
@@ -254,7 +259,8 @@ versioning follows [SemVer](https://semver.org/).
   long as the path of its clean file also stays under 260 characters (the suffix of a copy, or its
   folder inside the dedicated one, can make it longer): if not, *Batch from Directory* and the
   Image Browser button now say so (they gave the bare system error, or only "see console"), and
-  the original is left as it is.
+  the original is left as it is. *Single Image*, *Batch Process* and the *PNG Info* button say so
+  too when the clean file of an upload would have such a path in the dedicated folder.
 - Two operations running **at the same time** (e.g. an Image Browser click during a *Batch
   from Directory* run, or a *PNG Info* click and an upload) no longer pick the same free name
   in the dedicated folder: one clean copy replaced the other, and a message could name a file

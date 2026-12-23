@@ -470,9 +470,16 @@ def _tiff_sign_lost(im: Image.Image) -> bool:
 def _clean_page(im: Image.Image) -> Image.Image:
     """_build_clean_static for a still image or a page read from a file: a deep grey TIFF page
     also keeps its look. Pillow reads two kinds of them without a word on what their values mean
-    and writes them as "zero is black, 16 bits per sample"."""
-    clean = _build_clean_static(im)
+    and writes them as "zero is black, 16 bits per sample". So does a palette page whose colour
+    table was written with 8-bit values (0-255) by an old program: Pillow takes them for 16-bit
+    ones, all black; as libtiff does, a table with no value over 255 is read as an 8-bit one."""
     tags = getattr(im, "tag_v2", None) or {}  # of the current page of a TIFF
+    table = tags.get(320) if im.mode in ("P", "PA") else None  # ColorMap
+    if table and 0 < max(table) < 256:
+        n = len(table) // 3  # all the reds, then the greens, then the blues
+        im.load()  # first: it would put Pillow's palette back
+        im.putpalette([table[band * n + i] for i in range(n) for band in range(3)])
+    clean = _build_clean_static(im)
     white = tags.get(262) == 0  # PhotometricInterpretation: zero is white
     if im.mode.startswith("I;16"):
         if white:  # 65535 - value (Pillow turns the 1 to 8-bit ones itself)
@@ -1277,7 +1284,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     # is rewritten as any other).
     if in_place and st.st_ino and _bare_jpeg_or_webp(src_path):
         return False
-    _check_gif_frames(src_path, budget=True)  # before the image library fills a huge GIF frame
+    _check_gif_frames(src_path, budget=True)  # before the image library fills a huge frame
     text_free = _png_without_huge_text(src_path)  # None for almost every file
     source = open(src_path, "rb") if text_free is None else io.BytesIO(text_free)
     with source, _open_unmapped(source, src_path) as im:
@@ -1574,7 +1581,7 @@ def _residual_metadata(path: str):
     over _pixel_cap (refused by every cleaning) is not decoded: only what the image library reads
     when it opens the file is looked at (a PNG's text after its pixels, EXIF and a stealth
     infotext need the image decoded). A GIF with a frame over it is not even opened: only its
-    blocks are read (_gif_extra_blocks)."""
+    blocks are read (_gif_extra_blocks); nor is an ICO or WebP file _check_gif_frames refuses."""
     try:
         _check_gif_frames(path)
     except ValueError:
@@ -1688,7 +1695,8 @@ def _removable_metadata(path: str):
     _bare_jpeg_or_webp), nor a prompt hidden in the pixels: cleaning cannot remove that. None
     when the file cannot be read (unknown, never "nothing to remove"), unless it is a PNG with
     text chunks (e.g. one Pillow refuses to open: a huge compressed text, a damaged chunk), and
-    for a GIF with a frame over _pixel_cap (not opened, see _check_gif_frames)."""
+    for a file refused before it is opened (e.g. a GIF with a frame over _pixel_cap, see
+    _check_gif_frames)."""
     try:
         _check_gif_frames(path)
         with Image.open(path) as im:
@@ -1790,18 +1798,46 @@ def _gif_walk(path: str):
 _GIF_BLOCK_START = re.compile(rb"[\x21\x2c\x3b]")  # an extension, an image, the end
 
 
+def _ico_sizes(fh):
+    """The size of every image an open ICO file holds, whatever its list says of them, read from
+    their headers as the image library reads them (nothing is decoded). One that cannot be read is
+    left out."""
+    from PIL import BmpImagePlugin, PngImagePlugin
+    fh.seek(4)
+    entries = fh.read(16 * int.from_bytes(fh.read(2), "little"))
+    sizes = []
+    for at in {int.from_bytes(entries[i + 12:i + 16], "little") for i in range(0, len(entries) - 15, 16)}:
+        try:
+            fh.seek(at)
+            png = fh.read(8) == b"\x89PNG\r\n\x1a\n"
+            fh.seek(at)
+            w, h = (PngImagePlugin.PngImageFile if png else BmpImagePlugin.DibImageFile)(fh).size
+            sizes.append((w, h if png else h // 2))  # a bitmap is stored with its mask: twice as high
+        except Exception:
+            pass
+    return sizes
+
+
 def _check_gif_frames(path: str, budget: bool = False) -> None:
     """ValueError (as _check_bomb) for a GIF file with a frame over _pixel_cap, or one that grows
     the canvas over it, read from its frame descriptors before the image library opens the file:
     it fills a buffer as big as a frame when it reads it (the first one while opening the file)
     and checks it only against its own global limit, which other code raises or turns off (see
     _pixel_cap). budget: also the total of _clean_frames (_BUDGET_ERROR), within _MAX_FRAMES
-    frames (more are refused there). Other files, and a GIF that cannot be read, pass."""
+    frames (more are refused there). The same for the other formats whose pixels are decoded, or
+    given their memory, while the file is opened: an ICO file with an image over _pixel_cap and a
+    WebP with such a canvas (not a JPEG XL). Other files, and one that cannot be read, pass."""
     try:
         with open(path, "rb") as fh:
-            if fh.read(3) != b"GIF":
+            head = fh.read(30)
+            if head[:4] == b"\x00\x00\x01\x00":
+                for size in _ico_sizes(fh):
+                    _check_bomb(size)
+            elif head[:4] == b"RIFF" and head[8:16] == b"WEBPVP8X" and len(head) == 30:
+                _check_bomb([int.from_bytes(head[i:i + 3], "little") + 1 for i in (24, 27)])
+            if head[:3] != b"GIF":
                 return
-            data = b"GIF" + fh.read()
+            data = head + fh.read()
     except OSError:
         return
 
@@ -3179,8 +3215,9 @@ def clean_single(file_path, progress=gr.Progress()):
         # same name (+ suffix on collision; an identical earlier copy is reused)
         dst, _ = _clean_into(src, out_dir, base, set())
     except Exception as e:  # noqa: BLE001
-        _log(f"Single Image: ERROR on {os.path.basename(src)}: {e}")
-        return _msg(f"Error: {html.escape(str(e))}", "err"), gr.update(visible=False), gr.update(visible=False)
+        why = _long_path_error(e) or str(e)
+        _log(f"Single Image: ERROR on {os.path.basename(src)}: {why}")
+        return _msg(f"Error: {html.escape(why)}", "err"), gr.update(visible=False), gr.update(visible=False)
     progress(1.0, desc="Done")
     _log(f"Single Image: done → {os.path.basename(dst)}")
 
@@ -3227,8 +3264,9 @@ def clean_batch(file_paths, progress=gr.Progress()):
             if _residual_metadata(dst):
                 residual.append(dst)
         except Exception as e:  # noqa: BLE001
-            errors.append((os.path.basename(src), str(e)))
-            _log(f"Batch Process: ERROR on {os.path.basename(src)}: {e}")
+            why = _long_path_error(e) or str(e)
+            errors.append((os.path.basename(src), why))
+            _log(f"Batch Process: ERROR on {os.path.basename(src)}: {why}")
     progress(1.0, desc="Done")
     _log(f"Batch Process: done — {ok}/{n} cleaned, {len(errors)} error(s).")
 
@@ -3547,7 +3585,7 @@ def pnginfo_clean(pil_image, fname=""):
                 f"<code>{html.escape(os.path.basename(dst))}</code> (download below)." + _fallback_note(out_dir))
         return gr.update(value=dst, visible=True), _msg(head + _residual_block(residual), "warn" if residual else "info")
     except Exception as e:  # noqa: BLE001
-        return gr.update(visible=False), _msg(f"Error: {html.escape(str(e))}", "err")
+        return gr.update(visible=False), _msg(f"Error: {html.escape(_long_path_error(e) or str(e))}", "err")
 
 
 # ---------------------------------------------------------------------------

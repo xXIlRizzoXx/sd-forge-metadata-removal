@@ -1426,6 +1426,62 @@ class CoreCleaning(Base):
         clean = self.mr._build_clean_static(first)
         self.assertEqual(clean.convert("RGBA").tobytes(), first.convert("RGBA").tobytes())
 
+    def test_palette_tiff_with_an_8bit_colour_table_keeps_its_colours(self):
+        # Some old programs write the colour table of a palette TIFF with values from 0 to 255, not
+        # 0 to 65535. Other readers (libtiff, Windows) know it; Pillow divides them by 256 all the
+        # same, so the image was rewritten all black and reported as cleaned.
+        def image(colours, alphas=None):
+            img = Image.new("P", (len(colours), 2))
+            img.putpalette([c for rgb in colours for c in rgb])
+            img.putdata(list(range(len(colours))) * 2)
+            if alphas:
+                img = img.convert("PA")
+                alpha = Image.new("L", img.size)
+                alpha.putdata(alphas * 2)
+                img.putalpha(alpha)
+            return img
+
+        def colour_tables_in_8_bits(path):
+            data = raw(path)
+            with Image.open(path) as im:
+                for page in range(im.n_frames):
+                    im.seek(page)
+                    table = im.tag_v2[320]
+                    old = struct.pack(f"<{len(table)}H", *table)
+                    self.assertEqual(data.count(old), 1)
+                    data = data.replace(old, struct.pack(f"<{len(table)}H", *(v // 256 for v in table)))
+            with open(path, "wb") as fh:
+                fh.write(data)
+
+        one, two = [(200, 30, 40), (20, 180, 60), (30, 60, 220)], [(255, 255, 255), (1, 2, 3), (90, 0, 160)]
+        alphas = [255, 128, 0]
+        cases = {"still.tif": [(one, None)], "pages.tif": [(one, None), (two, None)],
+                 "alpha.tif": [(one, alphas)], "alpha-pages.tif": [(two, alphas), (one, None)]}
+        for name, content in cases.items():
+            expected = [bytes(v for _row in range(2) for c, a in zip(colours, alpha or [255] * 3) for v in c + (a,))
+                        for colours, alpha in content]
+            for narrow in (True, False):  # False: the usual 16-bit table, as before
+                src = self.path("in", name)
+                imgs = [image(*c) for c in content]
+                imgs[0].save(src, save_all=True, append_images=imgs[1:], description=SECRET)
+                if narrow:
+                    colour_tables_in_8_bits(src)
+                for dst in (self.path("out", name), src):  # a copy, then in place (overwrite mode)
+                    with self.subTest(name=name, narrow=narrow, dst=dst):
+                        self.mr.strip_file(src, dst)
+                        self.assertNoSecret(dst)
+                        self.assertEqual([p[2] for p in pages(dst, "RGBA")], expected)
+        # 4 bits per pixel: a table of 16 colours.
+        table = [v for band in zip(*one) for v in list(band) + [0] * 13]
+        tags = [(256, 3, 1, 3), (257, 3, 1, 1), (258, 3, 1, 4), (259, 3, 1, 1), (262, 3, 1, 3), (273, 4, 1, 8),
+                (277, 3, 1, 1), (278, 3, 1, 1), (279, 4, 1, 2), (320, 3, 48, 10)]
+        src = self.path("in", "four.tif")
+        with open(src, "wb") as fh:
+            fh.write(b"II*\0" + struct.pack("<I", 106) + b"\x01\x20" + struct.pack("<48H", *table)
+                     + struct.pack("<H", len(tags)) + b"".join(struct.pack("<HHII", *t) for t in tags) + bytes(4))
+        self.mr.strip_file(src, src)
+        self.assertEqual([p[2] for p in pages(src, "RGB")], [bytes(v for c in one for v in c)])
+
     def test_16bit_colour_tiff_is_left_as_it_is(self):
         # Pillow reads a TIFF with 16 bits per colour sample (RGB, RGBA) as 8 bits per sample: it
         # was written back with the high byte of each sample only (0/257/1000 -> 0/1/3) and
@@ -2728,6 +2784,76 @@ class CoreCleaning(Base):
             self.assertEqual(os.listdir(out), ["normal.gif"])  # nothing written for the uploads
             for src in nameless:
                 self.assertEqual(raw(src), bombs["first.gif"])
+
+    def test_image_the_library_decodes_while_opening_is_refused_before(self):
+        # The image library decodes an icon while it opens the file: a 33 KB ICO named .jpg that says
+        # 16x16 and holds a 16500x16500 PNG filled up to 1 GB before the refusal, with the library's
+        # own limit raised by another extension. An animated WebP has its canvas reserved there too.
+        # The limit is lowered here: such a file must be refused without being opened at all.
+        def data(img, fmt, **kwargs):
+            out = io.BytesIO()
+            img.save(out, fmt, **kwargs)
+            return out.getvalue()
+
+        def ico(*images):  # (side written in the list, image data); a later one may be the one read
+            head, body = struct.pack("<HHH", 0, 1, len(images)), b""
+            for side, image in images:
+                head += struct.pack("<BBBBHHII", side, side, 0, 0, 1, 24, len(image),
+                                    6 + 16 * len(images) + len(body))
+                body += image
+            return head + body
+
+        big, small = data(gradient(size=(40, 30)), "PNG"), data(gradient(size=(16, 16)), "PNG")
+        text_first = big[:8] + png_chunk(b"tEXt", b"note\0" + b"x" * 40) + big[8:]  # before IHDR
+        frames = [gradient(size=(40, 30)), gradient(size=(40, 30)).transpose(Image.FLIP_LEFT_RIGHT)]
+        refused = {"png.jpg": ico((16, big)), "png.png": ico((16, big)), "text.jpg": ico((16, text_first)),
+                   "second.jpg": ico((16, small), (32, big)), "broken-first.jpg": ico((16, b"?" * 60), (32, big)),
+                   # an icon's bitmap is stored twice as high: the picture, then its mask
+                   "bitmap.jpg": ico((16, data(gradient(size=(40, 60)), "DIB"))),
+                   "canvas.webp": data(frames[0], "WEBP", save_all=True, append_images=frames[1:])}
+        folder = os.path.dirname(self.path("icons", "x"))
+        for name, content in refused.items():
+            with open(os.path.join(folder, name), "wb") as fh:
+                fh.write(content)
+        limits = mock.patch.object(self.mr, "_MAX_IMAGE_PIXELS", 1000)
+        for name, content in refused.items():
+            src = os.path.join(folder, name)
+            with self.subTest(name=name), limits, mock.patch.object(Image, "open", wraps=Image.open) as opened:
+                with self.assertRaisesRegex(ValueError, "too large"):
+                    self.mr.strip_file(src, self.path("out", name))
+                opened.assert_not_called()
+                self.assertIsNone(self.mr._removable_metadata(src))
+                self.mr._residual_metadata(src)
+                self.assertFalse(self.mr._stealth_in_file(src))
+                self.assertEqual(self.mr._read_geninfo(src), "")
+                self.assertFalse(self.mr._unrewritable_metadata(src))
+                self.mr._browser_shows(src)
+                opened.assert_not_called()
+            self.assertEqual(raw(src), content)
+        self.assertEqual(os.listdir(os.path.dirname(self.path("out", "x"))), [])
+        # Within the limit they are cleaned as before, with the same pixels.
+        bitmap = Image.new("RGB", (30, 60))
+        bitmap.paste(gradient(size=(30, 30)), (0, 30))  # its lower half: the picture; the mask is all 0
+        for name, content, size in (("small.png", ico((16, small)), (16, 16)),
+                                    ("bitmap.png", ico((30, data(bitmap, "DIB"))), (30, 30)),
+                                    ("unused.png", ico((16, b"?"), (30, data(bitmap, "DIB"))), (30, 30))):
+            src, dst = os.path.join(folder, name), self.path("out", name)
+            with open(src, "wb") as fh:
+                fh.write(content)
+            with self.subTest(name=name), limits:
+                self.mr.strip_file(src, dst)
+                with Image.open(dst) as im:
+                    self.assertEqual((im.format, im.size), ("PNG", size))
+                    self.assertEqual(im.convert("RGB").tobytes(), gradient(size=size).tobytes())
+        # A file that only starts like one is left to the image library's own error.
+        for name, content in (("cut.png", ico((16, big))[:15]), ("nowhere.png", ico((16, b""))),
+                              ("cut.webp", refused["canvas.webp"][:20])):
+            src = os.path.join(folder, name)
+            with open(src, "wb") as fh:
+                fh.write(content)
+            with self.subTest(name=name), self.assertRaises(Exception) as caught:
+                self.mr.strip_file(src, self.path("out", name))
+            self.assertNotIn("too large", str(caught.exception))
 
     def test_gif_frame_check_reads_odd_blocks_as_the_image_library_does(self):
         # The same check against the real image library of this host, on GIFs built from odd
@@ -6914,6 +7040,57 @@ class UploadsAndButtons(Base):
         self.assertEqual(files.get("value"), [download.get("value")])  # the identical copy is reused
         self.assertEqual(os.path.dirname(pnginfo_download.get("value")), first)
         self.assertNoSecret(download.get("value"))
+
+    @unittest.skipUnless(os.name == "nt", "the 259-character limit is Windows' own")
+    def test_upload_whose_clean_file_path_is_too_long_for_windows_says_so(self):
+        # The upload can be opened, but its clean file, in a deeper dedicated folder, would not fit
+        # with long paths off (the default): Single Image, Batch Process and PNG Info showed Windows'
+        # own "cannot find the path", about a .tmp file. The limit is simulated: this PC may have it off.
+        real_replace = os.replace
+
+        def replace(tmp, dst):
+            if len(os.path.abspath(dst)) > 259:
+                raise FileNotFoundError(2, "cannot find the path", tmp, 3, dst)
+            real_replace(tmp, dst)
+
+        self.opts.outdir_samples = os.path.join(self.root, "d" * (150 - len(self.root)))
+        out = self.mr._extension_dir()
+        os.makedirs(out)
+        too_long = "the path of its clean file is too long for Windows"
+
+        def run(src):
+            """{tool: (its message, what the console says)}"""
+            seen = {}
+            for tool, call in (("single", lambda: self.mr.clean_single(src)[0]),
+                               ("batch", lambda: self.mr.clean_batch([src])[0]),
+                               ("pnginfo", lambda: self.mr.pnginfo_clean(gradient(), os.path.basename(src))[1])):
+                with contextlib.redirect_stdout(io.StringIO()) as console, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    seen[tool] = (call(), console.getvalue())
+            return seen
+
+        for length in (259, 260):
+            src = self.path("up", "a" * (length - len(out) - 5) + ".png")
+            gradient().save(src, pnginfo=png_info(parameters=SECRET))
+            self.assertLess(len(src), 240)
+            with mock.patch.object(os, "replace", replace):
+                seen = run(src)
+            for tool, (status, console) in seen.items():
+                with self.subTest(tool=tool, length=length):
+                    self.assertEqual(too_long in status, length > 259, status)
+                    self.assertNotIn(".tmp", status + console)
+                    if tool != "pnginfo":  # which writes no line about an error
+                        self.assertEqual(too_long in console, length > 259, console)
+            left = os.listdir(out)
+            self.assertEqual(left, [os.path.basename(src)] if length == 259 else [])
+            for name in left:
+                os.remove(os.path.join(out, name))
+        # Another error keeps its own text.
+        with mock.patch.object(self.mr, "_place_clean", mock.Mock(side_effect=PermissionError(13, "denied", "x" * 300))):
+            for tool, (status, _console) in run(src).items():
+                with self.subTest(tool=tool):
+                    self.assertIn("denied", status)
+                    self.assertNotIn("too long for Windows", status)
 
     def test_batch_process_cleans_every_upload(self):
         srcs = []
