@@ -133,7 +133,8 @@ three modes (an unknown value counts as the default):
     <name>.txt next to an image that still holds the prompt (the web UI's "save_txt" file)
     is reported, never deleted (through a file symlink, also the one next to the image it
     points to); the Image Browser's "Send to" buttons then send the clean image; the image keeps its modification date (and on Windows its
-    Hidden flag), a file symlink has the image it points to rewritten (a file in a format
+    Hidden flag; on Windows an image with permissions of its own, e.g. readable only by you,
+    gets those of its folder), a file symlink has the image it points to rewritten (a file in a format
     not written here, e.g. an AVIF, is reported as an error and left as it is), and an
     image with other names (hard
     links) is reported (by Batch from Directory with its subfolder, all of them in the
@@ -207,7 +208,8 @@ its depth):
     in a 32-bit BMP.
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
     is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, a 16-bit
-    animated PNG, whose frames are rebuilt with 8, and a multi-page TIFF that mixes float pages
+    animated PNG, whose frames are rebuilt with 8, a TIFF with an extra channel that Pillow
+    does not read, e.g. a mask saved by a photo editor, and a multi-page TIFF that mixes float pages
     whose zero is white with pages of other kinds, except 1 to 8-bit grey, are reported as an
     error and left as they are; a 12-bit grey TIFF is rewritten with 16 bits per sample, every
     shade kept; a palette PNG, BMP or TIFF, such as a PNG made smaller with pngquant or an 8-bit BMP,
@@ -405,6 +407,8 @@ def _build_clean_static(src: Image.Image) -> Image.Image:
 
 _TIFF_DEEP_ERROR = ("16-bit colour TIFF (more than 8 bits per sample): it cannot be rewritten here "
                     "without losing its bit depth, so it is left as it is")
+_TIFF_CHANNEL_ERROR = ("TIFF with an extra channel (e.g. a saved mask) that the image library of this web UI does "
+                       "not read: it cannot be rewritten here without losing it, so it is left as it is")
 _TIFF_WHITE_ERROR = ("multi-page TIFF with float pages whose zero is white next to other pages: they cannot "
                      "be rewritten together here without turning some into a negative, so it is left as it is")
 _APNG_DEEP_ERROR = ("16-bit animated PNG: its frames cannot be rewritten here without losing their "
@@ -419,6 +423,16 @@ def _tiff_depth_lost(im: Image.Image) -> bool:
         bits = im.tag_v2.get(258) or (1,)  # BitsPerSample of the current page
         bits = bits if isinstance(bits, tuple) else (bits,)
         return max(bits) > 8 and im.mode not in ("I", "F") and not im.mode.startswith("I;16")
+    except Exception:
+        return False
+
+
+def _tiff_channel_lost(im: Image.Image) -> bool:
+    """True for a TIFF page that stores more channels than Pillow reads: it skips, without a word,
+    one that the file calls "unspecified" (e.g. a mask or an alpha channel added in a photo
+    editor), and the page would be rewritten without it. Which ones depends on its version."""
+    try:
+        return (im.tag_v2.get(277) or 1) > len(im.getbands())  # SamplesPerPixel of the current page
     except Exception:
         return False
 
@@ -474,6 +488,8 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng:
         if keep_mode:
             if _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)
+            if _tiff_channel_lost(im):
+                raise ValueError(_TIFF_CHANNEL_ERROR)
             # Pillow 9.5 turns a page by its EXIF Orientation only when it decodes it, which
             # changes its size: decoded first, the page and its copy have the same size.
             im.load()
@@ -1078,17 +1094,25 @@ _POSIX = os.name == "posix"
 
 # Start of the name of every temporary file (".metadata-removal-1a2b3c4d.png.tmp"): one left
 # behind when the web UI is killed while a file is written says what made it, and its ".tmp"
-# end keeps it out of the image lists (Batch from Directory, the Image Browser).
+# end keeps it out of the image lists (Batch from Directory, the Image Browser). In a folder so
+# deep that Windows would not open that name, a short one is used (".1a2b.tmp", see _mkstemp).
 _TMP_PREFIX = ".metadata-removal-"
 
 
 def _mkstemp(folder: str, suffix: str):
     """Like tempfile.mkstemp, (fd, path), but the file gets the permissions of a normal new file
     (0o666 less the umask, as the web UI's own saves) instead of 0o600: an image it replaces
-    stays readable to other users and services (a web server, a shared group)."""
+    stays readable to other users and services (a web server, a shared group).
+    On Windows with long paths off (the default) no path of 260 characters or more opens: where
+    the usual name would pass that limit a short one is used, as an image's own name may still
+    fit there (such a Windows makes no folder of 248 characters or more, so this one always fits)."""
     flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     for _ in range(100):
         path = os.path.join(folder, f"{_TMP_PREFIX}{os.urandom(4).hex()}{suffix}")
+        if os.name == "nt" and len(os.path.abspath(path)) > 259:
+            # Another suffix (a video's) is the extension ffmpeg picks the container from: kept.
+            end = ".tmp" if suffix.endswith(".tmp") else suffix
+            path = os.path.join(folder, f".{os.urandom(2).hex()}{end}")
         try:
             return os.open(path, flags, 0o666), path
         except FileExistsError:
@@ -1097,7 +1121,8 @@ def _mkstemp(folder: str, suffix: str):
 
 
 def _replace(tmp: str, dst: str) -> None:
-    """os.replace(tmp, dst); on Linux/macOS a file that is replaced keeps its permissions."""
+    """os.replace(tmp, dst); on Linux/macOS a file that is replaced keeps its permissions (on
+    Windows the new one has those of its folder)."""
     if _POSIX and os.path.isfile(dst):
         try:
             shutil.copymode(dst, tmp)
@@ -1143,7 +1168,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     do not under Pillow 9.5, whose APNG writer would lose that change; a GIF falls back to one
     clean frame);
     for PNG the rewrite is lossless. A multi-page TIFF keeps every page; a 16-bit colour TIFF
-    raises ValueError (Pillow reads it with 8 bits per sample), and so does one that mixes float
+    raises ValueError (Pillow reads it with 8 bits per sample), and so do one with a channel that
+    Pillow does not read (see _tiff_channel_lost) and one that mixes float
     pages whose zero is white with pages it cannot be written with. The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
     not written here see `kind` below). A file rewritten in place keeps its dates. ext: the
@@ -1252,6 +1278,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
         else:
             if src_format == "TIFF" and _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)
+            if src_format == "TIFF" and _tiff_channel_lost(im):
+                raise ValueError(_TIFF_CHANNEL_ERROR)
             clean = _clean_page(im)
             key = clean.info.get("transparency")
             depth = _png_grey_depth(src_path) if src_format == "PNG" and isinstance(key, int) else 0
@@ -3703,7 +3731,8 @@ def on_ui_tabs():
             "«PNG Info» (prompt, parameters, EXIF, XMP, …) from your images, except a prompt "
             "hidden in the pixels themselves (a stealth infotext), which is only reported. "
             "PNG, lossless WEBP and TIFF are rewritten losslessly (a 16-bit colour TIFF and a "
-            "16-bit animated PNG are left as they are and listed as an error, and so is, on "
+            "16-bit animated PNG are left as they are and listed as an error, and so are a TIFF "
+            "with an extra channel that cannot be kept, e.g. a saved mask, and, on "
             "AUTOMATIC1111, an animated PNG that cannot be written back as an animation, e.g. a "
             "fade of its transparency (its see-through parts change where its colours do not) or a "
             "frame (or identical frames in a row) shown for 65.5 seconds or more); JPEG keeps its "

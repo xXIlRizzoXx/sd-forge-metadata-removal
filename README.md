@@ -192,6 +192,9 @@ modes**:
   Photoshop TIFF, the second image of a JPEG such as an Ultra HDR gain map, the video of a
   Motion Photo: see *What is removed*) is then lost for good. The file keeps
   its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
+  On Windows an image with permissions of its own (e.g. readable only by you) gets those of its
+  folder: to keep them, use one of the other two modes, which leave the original as it is (the
+  copy gets those of the folder it is saved in).
   Through a file symlink, the image it points to is rewritten and the link stays (a link to a
   file in a format the extension does not write, e.g. an AVIF, is reported as an error and
   that file is left as it is); an image that also has other names (hard links) is reported,
@@ -323,7 +326,10 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   is **lossless**. A 16-bit colour TIFF (e.g. a photo exported from a raw converter) and a
   16-bit animated PNG (e.g. exported by a video tool) are the exceptions: they cannot be
   rewritten without losing their bit depth, so they are listed as an error and left as they
-  are. So is a multi-page TIFF that mixes floating-point pages whose zero is white with pages of
+  are. So are a TIFF with an extra channel that the web UI's image library does not read (e.g. a
+  mask or an alpha channel added in a photo editor and saved as an "unspecified" one; on
+  AUTOMATIC1111 the first one of an RGB image is read, and kept), which would be lost, and a
+  multi-page TIFF that mixes floating-point pages whose zero is white with pages of
   other kinds (not 1 to 8-bit grayscale ones), which cannot be written together. A 12-bit
   grayscale TIFF is rewritten with 16 bits per sample (every shade is kept). A palette image, such as a PNG made smaller with pngquant, an 8-bit BMP or a palette
   TIFF, is rewritten in full colour (RGB, or RGBA when it has transparency): its pixels stay
@@ -530,7 +536,9 @@ publication) and includes several protections:
   atomically; an empty (0-byte) save is refused so the original is never ruined, and a clean
   copy that ends up empty or missing is reported as an error, never as cleaned. If the web
   UI is closed in the middle of a write, the unfinished temporary file keeps a name that says
-  what it is (`.metadata-removal-….tmp`) and is never taken for an image; it can be deleted.
+  what it is (`.metadata-removal-….tmp`; on Windows, in a folder so deep that the path would
+  reach 260 characters, a short one such as `.1a2b.tmp`) and is never taken for an image; it
+  can be deleted.
 - **Best-effort auto-clean**: if automatic cleaning fails for a file, a **visible
   warning** appears in the UI, in the text **below the image gallery** (AUTOMATIC1111 also
   shows it as a pop-up, unless it is launched with `--no-gradio-queue`), and the console

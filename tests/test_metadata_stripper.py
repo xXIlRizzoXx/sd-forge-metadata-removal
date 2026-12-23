@@ -188,6 +188,37 @@ def tiff_grey(*pages, description=SECRET):
     return bytes(data)
 
 
+def tiff_channels(*pages, description=SECRET):
+    """A little-endian, uncompressed 8-bit TIFF of 3x2 pixels, one strip per page, whose pages may
+    hold channels beside the colours. pages: (value of PhotometricInterpretation: 1 grey, 2 RGB,
+    3 palette, 5 CMYK; samples per pixel; values of ExtraSamples: 0 = unspecified, e.g. a mask,
+    2 = transparency, none = no such tag). A page of one sample has no SamplesPerPixel tag."""
+    data, link = bytearray(b"II*\x00" + bytes(4)), 4  # link: where the offset of the next page goes
+    for photometric, samples, extra in pages:
+        strip, size = len(data), 3 * 2 * samples
+        data += bytes(i * 37 % 256 for i in range(size))
+        tags = [(256, "H", [3]), (257, "H", [2]), (258, "H", [8] * samples), (259, "H", [1]),
+                (262, "H", [photometric]), (270, "B", description.encode() + b"\x00"), (273, "I", [strip]),
+                (277, "H", [samples]), (278, "H", [2]), (279, "I", [size]), (284, "H", [1]),
+                (320, "H", [v * 257 for v in range(256)] * 3), (338, "H", extra)]
+        absent = {277: samples == 1, 320: photometric != 3, 338: not extra}
+        entries = b""
+        for tag, code, values in tags:
+            if absent.get(tag):
+                continue
+            packed = struct.pack(f"<{len(values)}{code}", *values)
+            if len(packed) > 4:  # a value that does not fit in the entry
+                at = len(data)
+                data += packed + bytes(len(packed) % 2)
+                packed = struct.pack("<I", at)
+            entries += struct.pack("<HHI", tag, {"B": 2, "H": 3, "I": 4}[code], len(values)) + packed.ljust(4, b"\x00")
+        struct.pack_into("<I", data, link, len(data))
+        data += struct.pack("<H", len(entries) // 12) + entries
+        link = len(data)
+        data += bytes(4)
+    return bytes(data)
+
+
 def tiff_shown(path):
     """(bits per sample, how bright each pixel is shown, from 0 black to 1 white) of every page of
     a grey TIFF, floats from 0 to 1. Pillow turns the values of an 8-bit "zero is white" page itself,
@@ -1418,6 +1449,64 @@ class CoreCleaning(Base):
             self.assertNoSecret(src)
             self.assertEqual(pages(src), before, mode)
 
+    def test_tiff_channel_the_image_library_does_not_read_is_never_dropped(self):
+        # A channel that ExtraSamples calls "unspecified" (e.g. a mask or an alpha channel added in a
+        # photo editor) is skipped by Pillow without a word: the file was written back without it and
+        # reported as cleaned, so in overwrite mode it was gone. Pillow 9.5 (AUTOMATIC1111) reads the
+        # first one of an RGB image (mode RGBX): there it stays, and the file is cleaned.
+        rgb = (2, 3, ())
+        cases = {"cmyk.tif": [(5, 5, (0,))], "rgb2.tif": [(2, 5, (0, 0))], "alpha.tif": [(2, 5, (2, 0))],
+                 "rgb1.tif": [(2, 4, (0,))], "second.tif": [rgb, (2, 4, (0,))], "grey.tif": [(1, 2, (0,))],
+                 "palette.tif": [(3, 2, (0,))], "mask.png": [(5, 5, (0,))]}  # the last one: a TIFF by content
+        refused = []
+        for name, content in cases.items():
+            src, data = self.path("extra", name), tiff_channels(*content)
+            with open(src, "wb") as fh:
+                fh.write(data)
+            stored, read = [samples for _photometric, samples, _extra in content], None
+            try:
+                read = [len(Image.new(mode, (1, 1)).getbands()) for mode, _size, _pixels in pages(src)]
+            except Image.UnidentifiedImageError:
+                pass  # Pillow 9.5 cannot open the grey and the palette one
+            if name in ("cmyk.tif", "rgb2.tif", "alpha.tif", "mask.png"):
+                self.assertNotEqual(read, stored, name)  # on both hosts
+            for dst in (self.path("extra_out", name), src):  # a copy, then in place
+                with self.subTest(name=name, dst=dst):
+                    if read == stored:
+                        before = pages(src)
+                        self.mr.strip_file(src, dst)
+                        self.assertEqual(pages(dst), before)
+                        self.assertNoSecret(dst)
+                        continue
+                    with self.assertRaises((ValueError, Image.UnidentifiedImageError)) as caught:
+                        self.mr.strip_file(src, dst)
+                    if read is not None:
+                        self.assertIn("extra channel", str(caught.exception))
+                    self.assertTrue(raw(src) == data)
+                    self.assertEqual(os.path.exists(dst), dst == src)
+            if read != stored:
+                refused.append(name)
+        folder = os.path.dirname(self.path("extra", "cmyk.tif"))
+        self.assertEqual(sorted(os.listdir(folder)), sorted(cases))  # no temporary file left
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn(f"cleaned: {len(cases) - len(refused)} — errors: {len(refused)}", report)
+        self.assertIn("TIFF with an extra channel", report)
+        # Nothing is lost in these: they are cleaned as before (also without a SamplesPerPixel tag,
+        # or with a fourth RGB sample that no ExtraSamples tag describes).
+        for name, content in {"rgb.tif": [rgb], "rgba.tif": [(2, 4, (2,))], "premultiplied.tif": [(2, 4, (1,))],
+                              "untold.tif": [(2, 4, ())], "cmyk4.tif": [(5, 4, ())], "grey1.tif": [(1, 1, ())],
+                              "la.tif": [(1, 2, (2,))], "palette1.tif": [(3, 1, ())],
+                              "pages.tif": [rgb, (1, 1, ()), (2, 4, (2,))]}.items():
+            with self.subTest(name=name):
+                src = self.path("whole", name)
+                with open(src, "wb") as fh:
+                    fh.write(tiff_channels(*content))
+                before = pages(src, "RGBA")
+                self.mr.strip_file(src, src)
+                self.assertNoSecret(src)
+                self.assertEqual(pages(src, "RGBA"), before)
+
     def test_tiff_whose_zero_is_white_does_not_become_a_negative(self):
         # A 16-bit or float grey TIFF may store white as zero (PhotometricInterpretation 0). Pillow
         # reads its values as they are and always writes "zero is black": the clean file was a
@@ -2242,6 +2331,52 @@ class CoreCleaning(Base):
         for path, data in before.items():
             self.assertTrue(raw(path) == data, f"{path} was replaced")
             self.assertEqual(os.listdir(os.path.dirname(path)), ["a.png"])  # no temporary file left
+
+    @unittest.skipUnless(os.name == "nt", "the 259-character limit is Windows' own")
+    def test_temporary_name_fits_where_the_image_does_in_a_deep_folder(self):
+        # With long paths off (the default) Windows opens no path of 260 characters or more: in a
+        # folder of 225 or more, the temporary name passed that limit while the image's own did not,
+        # so the image was not cleaned and the error spoke of a missing .tmp file. Such a Windows
+        # makes no folder of 248 characters or more, so none is made here.
+        def folder_of(length):
+            path = os.path.join(self.tmp, "d" * 40)
+            path = os.path.join(path, "e" * (length - len(path) - 1))
+            os.makedirs(path, exist_ok=True)
+            return path
+
+        for length, suffix, end in ((224, ".png.tmp", ".png.tmp"), (225, ".png.tmp", ".tmp"),
+                                    (240, ".tmp", ".tmp"), (247, ".jpeg.tmp", ".tmp"),
+                                    (247, ".mpeg", ".mpeg")):  # ffmpeg picks a video's container from it
+            with self.subTest(length=length, suffix=suffix):
+                folder = folder_of(length)
+                made = [self.mr._mkstemp(folder, suffix) for _ in range(3)]
+                for fd, path in made:
+                    os.close(fd)
+                    self.assertLessEqual(len(os.path.abspath(path)), 259)
+                    self.assertTrue(path.endswith(end), path)
+                    self.assertFalse(self.mr._is_supported(path), path)
+                    if length == 224:  # there is room: the name says what made it
+                        self.assertIn("metadata-removal", os.path.basename(path))
+                self.assertEqual(len({path for _fd, path in made}), 3)
+                shutil.rmtree(folder)
+        # Cleaned there, in place and as a copy, with every temporary path inside the limit.
+        folder, made, real_mkstemp = folder_of(240), [], self.mr._mkstemp
+
+        def mkstemp(where, suffix):
+            fd, path = real_mkstemp(where, suffix)
+            made.append(len(os.path.abspath(path)))
+            return fd, path
+
+        src = os.path.join(folder, "1.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        with mock.patch.object(self.mr, "_mkstemp", mkstemp):
+            self.mr.strip_file(src, os.path.join(folder, "1_clean.png"))
+            self.mr.strip_file(src, src)
+        self.assertEqual(sorted(os.listdir(folder)), ["1.png", "1_clean.png"])  # no temporary file left
+        self.assertNoSecret(src)
+        self.assertNoSecret(os.path.join(folder, "1_clean.png"))
+        self.assertEqual(len(made), 2)
+        self.assertLessEqual(max(made), 259)
 
     def test_temporary_file_left_by_a_killed_run_is_not_taken_for_an_image(self):
         # Closing the console while a file is written leaves its temporary file behind (no
@@ -9753,6 +9888,7 @@ class PublicTexts(Base):
         intro = next(c for c in forge_stubs.COMPONENTS[start:] if type(c).__name__ == "HTML" and c.args)
         text = " ".join(intro.args[0].split())
         for part in ("a 16-bit colour TIFF and a 16-bit animated PNG are left as they are and listed as an error",
+                     "a TIFF with an extra channel that cannot be kept",
                      "The colour profile (ICC) is removed too"):
             self.assertIn(part, text)
         # On AUTOMATIC1111 an animated PNG it cannot write as an animation (a fade, a frame of
@@ -9827,6 +9963,16 @@ class PublicTexts(Base):
             near = text[max(0, at - 300):at + 300]
             self.assertIn("delete", near, name)
             self.assertIn("already there", near, name)
+
+    def test_docs_say_an_overwritten_image_gets_the_permissions_of_its_folder_on_windows(self):
+        # On Windows the clean file that replaces the original has the permissions of its folder:
+        # an image readable only by its owner became readable by all who can read the folder, while
+        # the overwrite mode's description spoke only of the date and the Hidden flag.
+        for name, text in (("README.md", repo_text("README.md")), ("module docstring", self.mr.__doc__),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
+            blocks = [" ".join(b.split()) for b in text_blocks(text) if "verwrite" in b]
+            self.assertTrue(any(re.search(r"on Windows an image with permissions of its own.{0,40} gets those of its folder", b, re.I)
+                                for b in blocks), name)
 
     def test_docs_say_the_print_resolution_is_not_kept(self):
         # A rewritten image gets no print resolution (PNG pHYs, JPEG density, TIFF resolution tags;

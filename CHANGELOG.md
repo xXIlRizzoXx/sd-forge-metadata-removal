@@ -114,6 +114,11 @@ versioning follows [SemVer](https://semver.org/).
   listed as an error: it was rewritten with 8 bits per sample (only the high byte of each)
   and reported as cleaned, so in overwrite mode the 16-bit original was lost. 16-bit
   grayscale TIFF pages still keep their depth.
+- A **TIFF with an extra channel** that the web UI's image library does not read (e.g. a mask or
+  an alpha channel added in a photo editor and saved as an "unspecified" one) is left as it is
+  and listed as an error: it was rewritten without that channel and reported as cleaned, so in
+  overwrite mode the channel was lost. On AUTOMATIC1111 the first such channel of an RGB image
+  is read, and kept.
 - A 16-bit or floating-point **grayscale TIFF whose zero is white** (as some scanners and
   scientific programs write it) keeps its look: it came out as a negative, reported as cleaned.
   A multi-page TIFF that mixes such floating-point pages with pages of other kinds (not 1 to
@@ -230,7 +235,9 @@ versioning follows [SemVer](https://semver.org/).
   saved as `.jpg` is listed as an error and left as it is.
 - The **temporary file** left behind when the web UI is closed while an image is being written
   is now named `.metadata-removal-….tmp`: it was an anonymous `tmpXXXXXXXX.png` that the Image
-  Browser listed and that every later *Batch from Directory* run reported as an error.
+  Browser listed and that every later *Batch from Directory* run reported as an error. On
+  Windows, in a folder so deep that the path would reach 260 characters, it gets a short name
+  (e.g. `.1a2b.tmp`): with long paths off, an image that can be opened there can be cleaned too.
 - Two operations running **at the same time** (e.g. an Image Browser click during a *Batch
   from Directory* run, or a *PNG Info* click and an upload) no longer pick the same free name
   in the dedicated folder: one clean copy replaced the other, and a message could name a file
@@ -569,6 +576,9 @@ versioning follows [SemVer](https://semver.org/).
   which then shows in SDR on an HDR screen, or the second view of a 3D photo) and the video of
   a **Motion Photo**; in overwrite mode they are lost for good, as the description of that
   mode now says too.
+- Documentation: the README and the description at the top of the source file now say that in
+  overwrite mode on Windows an image with permissions of its own (e.g. readable only by you)
+  gets those of its folder.
 - Documentation: the README and the description at the top of the source file now give the
   limits of animations and multi-page TIFF files: more than 2000 frames or pages, or over
   about 268 million pixels summed over all their frames or pages (e.g. a 1024x1024 GIF of
