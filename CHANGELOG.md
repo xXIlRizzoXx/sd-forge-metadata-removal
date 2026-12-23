@@ -301,12 +301,13 @@ versioning follows [SemVer](https://semver.org/).
   is now named `.metadata-removal-….tmp`: it was an anonymous `tmpXXXXXXXX.png` that the Image
   Browser listed and that every later *Batch from Directory* run reported as an error. On
   Windows, in a folder so deep that the path would reach 260 characters, it gets a short name
-  (e.g. `.1a2b.tmp`): with long paths off, an image that can be opened there can be cleaned too, as
-  long as the path of its clean file also stays under 260 characters (the suffix of a copy, or its
-  folder inside the dedicated one, can make it longer): if not, *Batch from Directory* and the
-  Image Browser button now say so (they gave the bare system error, or only "see console"), and
-  the original is left as it is. *Single Image*, *Batch Process* and the *PNG Info* button say so
-  too when the clean file of an upload would have such a path in the dedicated folder.
+  (e.g. `.1a2b.tmp` or `a.tmp`): with long paths off, an image that can be opened there can be
+  cleaned too, as long as the path of its clean file also stays under 260 characters, an emoji
+  counting as two (the suffix of a copy, or its folder inside the dedicated one, can make it
+  longer): if not, *Batch from Directory* and the Image Browser button now say so (they gave the
+  bare system error, or only "see console"), and the original is left as it is. *Single Image*,
+  *Batch Process* and the *PNG Info* button say so too when the clean file of an upload would have
+  such a path in the dedicated folder.
 - Two operations running **at the same time** (e.g. an Image Browser click during a *Batch
   from Directory* run, or a *PNG Info* click and an upload) no longer pick the same free name
   in the dedicated folder: one clean copy replaced the other, and a message could name a file
@@ -369,9 +370,9 @@ versioning follows [SemVer](https://semver.org/).
   a drive, which is refused with the option on, it says to choose one of its subfolders.
 - **Batch from Directory** lists as an error, with its name, an image its folder shows but that
   cannot be opened (e.g. on Windows with long paths off, its default, one whose path has 260
-  characters or more, as after a parent folder was renamed): it was skipped without a word, the
-  summary said "errors: 0" and the image kept its prompt. The Image Browser button names a too
-  long path among the reasons why such a file was not cleaned.
+  characters or more, an emoji counting as two, as after a parent folder was renamed): it was
+  skipped without a word, the summary said "errors: 0" and the image kept its prompt. The Image
+  Browser button names a too long path among the reasons why such a file was not cleaned.
 - **Batch from Directory** on Forge Neo shows its summary also when it names a file whose
   name holds half an emoji (Windows) or bytes that are not UTF-8 (Linux): such characters are
   shown as `\udXXX` codes. Gradio 4 could not send that summary and showed a generic error

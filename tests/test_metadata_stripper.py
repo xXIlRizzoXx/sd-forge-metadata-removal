@@ -7352,6 +7352,32 @@ class BatchFromDirectory(Base):
         self.assertGreater(len(long), 259)
         self.assertIn("too long for Windows", self.mr.ib_delete_metadata(long)[1])
         self.assertNotIn("too long", self.mr.ib_delete_metadata(self.path("lib", "gone.png"))[1])
+        # Windows counts an emoji as two: such a path can show fewer than 260 characters.
+        for length, named in ((259, False), (260, True)):
+            path = os.path.join(self.tmp, "\U0001F600" * 20, "")
+            path += "a" * (length - 20 - len(path) - 4) + ".png"
+            self.assertEqual(len(path), length - 20)
+            message = self.mr.ib_delete_metadata(path)[1]
+            self.assertEqual("260 characters or more, an emoji counts as two" in message, named, message)
+
+    @unittest.skipUnless(os.name == "nt", "the 248-character limit of a folder is Windows' own")
+    def test_only_a_folder_windows_would_refuse_is_made_with_the_long_form(self):
+        def asked(folder):
+            with mock.patch.object(os, "makedirs") as makedirs:
+                self.mr._make_folder(folder)
+            makedirs.assert_called_once_with(mock.ANY, exist_ok=True)
+            return makedirs.call_args[0][0]
+
+        drive = os.path.join(os.path.splitdrive(self.tmp)[0] + "\\", "pictures", "")
+        share = "\\\\server\\share\\"
+        for start, long_start in ((drive, "\\\\?\\" + drive), (share, "\\\\?\\UNC\\server\\share\\")):
+            fits, refused = "d" * (247 - len(start)), "d" * (248 - len(start))
+            self.assertEqual(asked(start + fits), start + fits)
+            self.assertEqual(asked(start + refused), long_start + refused)
+            self.assertEqual(asked(long_start + refused), long_start + refused)  # already so: left as it is
+            emoji = "\U0001F600" + "d" * (246 - len(start))  # 248 for Windows, 247 characters
+            self.assertEqual(asked(start + emoji), long_start + emoji)
+        self.assertEqual(asked(drive.replace("\\", "/") + "d" * 240), "\\\\?\\" + drive + "d" * 240)
 
     @unittest.skipUnless(os.name == "nt", "the 259-character limit is Windows' own")
     def test_clean_file_whose_path_is_too_long_for_windows_says_so(self):
@@ -7426,7 +7452,67 @@ class BatchFromDirectory(Base):
         entry = " ".join(repo_text("CHANGELOG.md").split("- The **temporary file** left behind")[1]
                          .split("\n- ")[0].split())
         self.assertRegex(entry, r"can be cleaned too, as long as the path of its clean file also stays under "
-                                r"260 characters")
+                                r"260 characters, an emoji counting as two")
+        self.assertIn("an emoji counting as two", self.mr._UNREACHABLE)  # an image that cannot be opened
+        self.assertIn("260 characters or more, an emoji counting as two)", " ".join(repo_text("README.md").split()))
+
+    @unittest.skipUnless(os.name == "nt", "the 259-character limit is Windows' own")
+    def test_every_image_whose_clean_file_fits_in_windows_limit_is_cleaned(self):
+        # With long paths off Windows makes no folder of 248 characters or more, and the temporary
+        # file could pass 259 where the clean file did not (a deep folder made by another program,
+        # an emoji, which counts as two): such images kept their prompt. One rule: an image is
+        # cleaned when the path of its clean file has 259 characters or less, else the summary says
+        # it is too long. The limits are simulated: this PC may have long paths on.
+        prefix = "\\\\?\\"
+
+        def size(path):
+            return len(os.path.abspath(path).encode("utf-16-le")) // 2
+
+        def limited(real, limit, winerror, paths=1, long_form=False):
+            def call(*args, **kwargs):
+                for path in args[:paths]:
+                    if path.startswith(prefix):  # only a folder is ever made so, never a file
+                        self.assertTrue(long_form, path)
+                    elif size(path) > limit and not os.path.isdir(path):
+                        if paths == 2:
+                            raise FileNotFoundError(2, "cannot find the path", args[0], winerror, args[1])
+                        raise FileNotFoundError(2, "cannot find the path", path, winerror)
+                return real(*args, **kwargs)
+            return call
+
+        too_long = "the path of its clean file is too long for Windows"
+        folder_mode, copy_mode, overwrite = self.mr.MODE_FOLDER, self.mr.MODE_COPY, self.mr.MODE_OVERWRITE
+        emoji = "\U0001F600" * 8
+        for mode, start, folder_length, length, cleaned in (
+                (folder_mode, "", 231, 241, True), (folder_mode, "", 236, 242, True),
+                (folder_mode, "", 236, 243, False), (folder_mode, "", 240, 246, False),
+                (overwrite, "", 250, 256, True), (overwrite, "", 253, 259, True),
+                (copy_mode, "", 247, 253, True), (copy_mode, "", 247, 254, False),
+                (overwrite, emoji, 228, 240, True), (copy_mode, emoji, 230, 254, False)):
+            with self.subTest(mode=mode, folder=folder_length, path=length):
+                self.opts.mr_output_mode = mode
+                shutil.rmtree(prefix + self.root)
+                folder = os.path.join(self.root, "day", start)
+                folder += "e" * (folder_length - len(folder.encode("utf-16-le")) // 2)
+                self.assertEqual(size(folder), folder_length)
+                os.makedirs(prefix + folder)
+                src = os.path.join(folder, "a" * (length - folder_length - 5) + ".png")
+                gradient().save(prefix + src, pnginfo=png_info(parameters=SECRET))
+                with mock.patch.object(os, "mkdir", limited(os.mkdir, 247, 206, long_form=True)), \
+                        mock.patch.object(os, "open", limited(os.open, 259, None)), \
+                        mock.patch.object(os, "replace", limited(os.replace, 259, 3, 2)), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    report = self.mr.clean_directory(self.root, True)
+                self.assertIn(f"cleaned: {int(cleaned)} — errors: {int(not cleaned)}", report)
+                self.assertEqual(too_long in report, not cleaned, report)
+                if not cleaned:  # its path can have fewer than 260 characters for who counts them
+                    self.assertIn("an emoji counts as two", report)
+                files = [os.path.join(d, f) for d, _s, names in os.walk(prefix + self.root) for f in names]
+                self.assertEqual(len(files), 2 if cleaned and mode != overwrite else 1, files)
+                self.assertFalse([f for f in files if f.endswith(".tmp")])
+                self.assertEqual(sum(SECRET_B in raw(f) for f in files), 0 if cleaned and mode == overwrite else 1)
+                if not cleaned:  # no folder that other programs could not open is left behind
+                    self.assertFalse([d for d, _s, _f in os.walk(prefix + self.root) if size(d[4:]) > 247])
 
     def test_input_folder_that_cannot_be_read_gives_the_same_error_with_subfolders(self):
         folder = self.make_folder()

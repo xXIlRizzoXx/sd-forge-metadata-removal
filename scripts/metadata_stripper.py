@@ -73,7 +73,8 @@ What it adds:
          its dated subfolders). Images in a format it cannot clean
          (AVIF, JXL, HEIF), videos (only auto-clean cleans one: a Wan video, on Forge Neo)
          and folders it cannot read are listed in the summary, an image it cannot open (e.g.
-         a path too long for Windows) or whose clean copy would have such a path among the
+         a path too long for Windows: 260 characters or more with long paths off, an emoji
+         counting as two) or whose clean copy would have such a path among the
          errors; every file the summary names (e.g. an image that failed or still holds
          metadata) is named with its subfolder (all of them in the console). The
          summary and every other final message name the folder; one folder at a time (a
@@ -1244,8 +1245,26 @@ _POSIX = os.name == "posix"
 # Start of the name of every temporary file (".metadata-removal-1a2b3c4d.png.tmp"): one left
 # behind when the web UI is killed while a file is written says what made it, and its ".tmp"
 # end keeps it out of the image lists (Batch from Directory, the Image Browser). In a folder so
-# deep that Windows would not open that name, a short one is used (".1a2b.tmp", see _mkstemp).
+# deep that Windows would not open that name, a short one is used (".1a2b.tmp" or "a.tmp", see
+# _mkstemp).
 _TMP_PREFIX = ".metadata-removal-"
+_TMP_LETTERS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _too_long(path: str) -> bool:
+    """True for a path that Windows opens only with its long paths on (off by default): 260
+    characters or more, counted as Windows does (an emoji is two)."""
+    return os.name == "nt" and _name_units(os.path.abspath(path)) > 259
+
+
+def _make_folder(folder: str) -> None:
+    """os.makedirs(folder, exist_ok=True), also for a folder of 248 characters or more, which Windows
+    makes with long paths off (the default) only when it is named as \\\\?\\D:\\...: a clean file in
+    it can still have a path that every program opens. Only the folder is named so, never a file."""
+    full = os.path.abspath(folder)
+    if os.name == "nt" and _name_units(full) > 247 and not full.startswith(("\\\\?\\", "\\\\.\\")):
+        folder = "\\\\?\\UNC" + full[1:] if full.startswith("\\\\") else "\\\\?\\" + full
+    os.makedirs(folder, exist_ok=True)
 
 
 def _mkstemp(folder: str, suffix: str):
@@ -1254,14 +1273,18 @@ def _mkstemp(folder: str, suffix: str):
     stays readable to other users and services (a web server, a shared group).
     On Windows with long paths off (the default) no path of 260 characters or more opens: where
     the usual name would pass that limit a short one is used, as an image's own name may still
-    fit there (such a Windows makes no folder of 248 characters or more, so this one always fits)."""
+    fit there. The shortest is as long as the shortest image name ("a.png"): it always fits
+    where the clean file does."""
     flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     for _ in range(100):
         path = os.path.join(folder, f"{_TMP_PREFIX}{os.urandom(4).hex()}{suffix}")
-        if os.name == "nt" and len(os.path.abspath(path)) > 259:
+        if _too_long(path):
             # Another suffix (a video's) is the extension ffmpeg picks the container from: kept.
             end = ".tmp" if suffix.endswith(".tmp") else suffix
             path = os.path.join(folder, f".{os.urandom(2).hex()}{end}")
+            shortest = os.path.join(folder, f"{_TMP_LETTERS[os.urandom(1)[0] % len(_TMP_LETTERS)]}{end}")
+            if _too_long(path) and not _too_long(shortest):  # a folder of 250 to 253 characters
+                path = shortest
         try:
             return os.open(path, flags, 0o666), path
         except FileExistsError:
@@ -3120,8 +3143,9 @@ def _dangling_folder_link(path: str) -> bool:
 
 # The error of an image its folder lists but the system finds nothing at (Windows says "No such
 # file or directory", as for a missing one).
-_UNREACHABLE = ("cannot be opened, although its folder lists it (e.g. a path of 260 characters or more while "
-                "Windows long paths are off, a disconnected drive, or a file removed meanwhile)")
+_UNREACHABLE = ("cannot be opened, although its folder lists it (e.g. a path of 260 characters or more, an "
+                "emoji counting as two, while Windows long paths are off, a disconnected drive, or a file "
+                "removed meanwhile)")
 
 
 def _collect_folder_files(folder: str, recursive: bool, skip_suffix=None, skip_dir=None,
@@ -3282,9 +3306,9 @@ def _long_path_error(e) -> str:
     after an error: with long paths on such a file is written."""
     if os.name == "nt" and isinstance(e, FileNotFoundError):
         path = e.filename2 or e.filename  # os.replace: the clean file; os.makedirs: its folder
-        if e.winerror == 206 or (isinstance(path, str) and len(os.path.abspath(path)) > 259):
+        if e.winerror == 206 or (isinstance(path, str) and _too_long(path)):
             return ("the path of its clean file is too long for Windows (its limit is 260 characters "
-                    "with long paths off, its default)")
+                    "with long paths off, its default; an emoji counts as two)")
     return ""
 
 
@@ -3307,7 +3331,10 @@ def _clean_into(src: str, out_dir: str, base: str, used):
     never replaced, and a name already used in this run is never reused."""
     first = os.path.join(out_dir, base)
     folder = os.path.dirname(first) or "."
-    os.makedirs(folder, exist_ok=True)
+    if _too_long(first):  # Windows decides: with long paths off no folder is left that has no use
+        os.makedirs(folder, exist_ok=True)
+    else:
+        _make_folder(folder)
     ext = os.path.splitext(base)[1]
     fd, tmp = _mkstemp(folder, (ext or ".png") + ".tmp")  # the clean file, before choosing its name
     os.close(fd)
@@ -4259,8 +4286,8 @@ def ib_delete_metadata(img_file_name):
             # Still shown by the Image Browser, but moved or deleted outside it (or on a drive
             # that is not connected now). Windows with long paths off says the same of a long path.
             why = "the file is not there any more (moved, deleted or on a disconnected drive)"
-            if os.name == "nt" and len(os.path.abspath(path)) > 259:
-                why += ", or its path is too long for Windows (260 characters or more)"
+            if _too_long(path):
+                why += ", or its path is too long for Windows (260 characters or more, an emoji counts as two)"
             _log(f"Image Browser: {path} not cleaned: {why}")
             return gr.update(), _msg(f"<code>{html.escape(os.path.basename(path))}</code> was NOT cleaned: {why}.",
                                      "warn")

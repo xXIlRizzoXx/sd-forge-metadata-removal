@@ -85,11 +85,11 @@ The extension works in **four places**:
      cannot clean (AVIF, JXL, HEIF), videos (only automatic cleaning cleans one, and only a
      Wan video on Forge Neo) and folders it cannot read are listed in the summary; an image it
      cannot open (e.g. on Windows with long paths off, its default, one whose path has 260
-     characters or more), or whose clean copy would have such a path, is listed among the errors;
-     every file the summary names (e.g. an image that could not be cleaned or that still holds
-     metadata) is named with its subfolder, and the console lists all of them. The summary,
-     and every other final message of a run (e.g. "No supported images found"), names the
-     folder it is about. One folder is cleaned at a time: a click while a folder is still being
+     characters or more, an emoji counting as two), or whose clean copy would have such a path,
+     is listed among the errors; every file the summary names (e.g. an image that could not be
+     cleaned or that still holds metadata) is named with its subfolder, and the console lists
+     all of them. The summary, and every other final message of a run (e.g. "No supported
+     images found"), names the folder it is about. One folder is cleaned at a time: a click while a folder is still being
      cleaned starts nothing and says so, also as a pop-up. The summary of a run appears only
      in the browser tab where it was started (not in another tab, nor after a reload of that
      page); the console logs "Batch from Directory: done" when it ends: click again after that.
@@ -586,8 +586,8 @@ publication) and includes several protections:
   copy that ends up empty or missing is reported as an error, never as cleaned. If the web
   UI is closed in the middle of a write, the unfinished temporary file keeps a name that says
   what it is (`.metadata-removal-….tmp`; on Windows, in a folder so deep that the path would
-  reach 260 characters, a short one such as `.1a2b.tmp`) and is never taken for an image; it
-  can be deleted.
+  reach 260 characters, a short one such as `.1a2b.tmp` or `a.tmp`) and is never taken for
+  an image; it can be deleted.
 - **Best-effort auto-clean**: if automatic cleaning fails for a file, a **visible
   warning** appears in the UI, in the text **below the image gallery** (AUTOMATIC1111 also
   shows it as a pop-up, unless it is launched with `--no-gradio-queue`), and the console
