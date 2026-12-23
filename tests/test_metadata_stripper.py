@@ -77,6 +77,13 @@ def exif_bytes(description=SECRET):
     return exif.tobytes()
 
 
+def user_comment_exif(text):
+    """The EXIF both hosts write into a JPG or WEBP: the infotext as a UTF-16 UserComment."""
+    exif = Image.Exif()
+    exif[0x8769] = {0x9286: b"UNICODE\0" + text.encode("utf-16-be")}
+    return exif.tobytes()
+
+
 def raw(path):
     with open(path, "rb") as fh:
         return fh.read()
@@ -506,6 +513,8 @@ class ForgeSave:
     host="a1111" follows AUTOMATIC1111 1.10: its keep-the-name action is "Replace", and
     image.already_saved_as, the JPG copy and the .txt keep the name without the suffix."""
 
+    exif = staticmethod(exif_bytes)  # plain text, easy to look for; the hosts': user_comment_exif
+
     def __init__(self, mod, host="forge"):
         self.mod, self.host = mod, host
 
@@ -524,7 +533,7 @@ class ForgeSave:
         else:
             kwargs = {}
             if geninfo is not None:
-                kwargs["exif"] = exif_bytes(geninfo)
+                kwargs = {"comment": geninfo} if ext.lower() == ".gif" else {"exif": ForgeSave.exif(geninfo)}
             image.save(tmp, format=Image.registered_extensions()[ext.lower()], quality=85, **kwargs)
         os.replace(tmp, filename)
 
@@ -4678,17 +4687,27 @@ class AutoClean(Base):
         # Text still inside the older file: only the console says it. Not there (a BMP or "Save
         # text information about generation parameters" off: the .txt is its only record; or an
         # image already clean): reported, never silent.
-        info, other = (f"{SECRET} \u00e8 \u57ce {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
-        cases = {  # images of the first job (their formats), options, held by the older image
-            "jpg, png, jpg": ((".jpg", ".png"), {}, True),
-            "JPG copy": ((".png",), {"export_for_4chan": True, "target_side_length": 16}, True),
-            "suffix": ((".png", ".png"), {"save_images_replace_action": "Number Suffix"}, True),
-            "bmp": ((".bmp",), {}, False),
-            "clean png": ((".png",), {}, False),
-            "video": ((".png",), {}, True),
-            "clean video": ((".png",), {}, False)}
+        # Each format holds the text in its own way: a PNG in UTF-8, or in Latin-1 when that is
+        # enough (accents only), a JPG or a WEBP in UTF-16, a GIF in pieces of 255 bytes.
+        cases = {  # images of the first job (their formats), options, held by the older image, new image
+            "jpg, png, jpg": ((".jpg", ".png"), {}, True, ".jpg"),
+            "JPG copy": ((".png",), {"export_for_4chan": True, "target_side_length": 16}, True, ".jpg"),
+            "suffix": ((".png", ".png"), {"save_images_replace_action": "Number Suffix"}, True, ".jpg"),
+            "accents only": ((".png",), {}, True, ".jpg"),
+            "jpg": ((".jpg",), {}, True, ".png"),
+            "webp": ((".webp",), {}, True, ".png"),
+            "gif": ((".gif",), {}, True, ".png"),
+            "bmp": ((".bmp",), {}, False, ".jpg"),
+            "clean png": ((".png",), {}, False, ".jpg"),
+            "video": ((".png",), {}, True, ".jpg"),
+            "clean video": ((".png",), {}, False, ".jpg")}
+        hosts_exif = mock.patch.object(ForgeSave, "exif", staticmethod(user_comment_exif))
+        hosts_exif.start()
+        self.addCleanup(hosts_exif.stop)
         for host in ("forge", "a1111"):
-            for case, (first, options, held) in cases.items():
+            for case, (first, options, held, new) in cases.items():
+                words = "\u00e8 " * 150 + ("" if case == "accents only" else "\u57ce ")
+                info, other = (f"{SECRET} {words}{n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
                 if case == "suffix" and host == "a1111":
                     options = {"save_images_replace_action": "Add number suffix"}
                 for text in (info, other):
@@ -4710,14 +4729,14 @@ class AutoClean(Base):
                                 with open(self.out(folder, "123.mp4"), "wb") as fh:
                                     fh.write(b"\0\0\0\x18ftypisom" + (info.encode("utf8") if held else b""))
                             before = {f: raw(self.out(folder, f)) for f in os.listdir(self.out(folder))
-                                      if not f.endswith(".jpg")}
+                                      if f != "123" + new}
                             self.opts.export_for_4chan = False
                             p, script = self.make_p(True)
                             processed = types.SimpleNamespace(images=[], comments="")
                             console = io.StringIO()
                             with contextlib.redirect_stdout(console):
                                 for _ in first:
-                                    saver(gradient(), self.out(folder, "123.jpg"), p, info=text)
+                                    saver(gradient(), self.out(folder, "123" + new), p, info=text)
                                 script.postprocess(p, processed, True)
                         for name, data in before.items():
                             self.assertTrue(os.path.exists(self.out(folder, name)), f"{name} was deleted")
