@@ -11005,6 +11005,9 @@ class PublicTexts(Base):
                     if name == "README.md":  # what removes them, and the button that does not
                         self.assertIn("`wib.sqlite3`", block)
                         self.assertIn("*Rebuild exif cache* does not remove them", block)
+                        # When the database is missing, the Image Browser fills the new one from the
+                        # file its early versions kept the parameters in.
+                        self.assertRegex(block, r"delete that file .*`exif_data\.json`.* read back")
         self.assertEqual(found, 3)
 
 

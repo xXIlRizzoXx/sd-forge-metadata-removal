@@ -221,7 +221,9 @@ modes**:
   images included), the rows of its old path stay in that database (`wib.sqlite3` in the
   images-browser extension's folder), prompt included. Its *Rebuild exif cache* does not remove them:
   to be rid of them, delete that file with the web UI closed (the Image Browser's rankings and
-  saved directories are lost with it).
+  saved directories are lost with it), together with `exif_data.json` in the same folder if an
+  early version of the Image Browser left one there: otherwise its prompts are read back into
+  the new database.
   The copies of the images shown in the Image Browser's gallery that the web
   UI keeps in its temporary folder (`GRADIO_TEMP_DIR`, or e.g. `tmp\gradio` in the web UI
   folder, see the note below) are not touched.
