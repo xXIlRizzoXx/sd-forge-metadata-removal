@@ -69,14 +69,12 @@ versioning follows [SemVer](https://semver.org/).
   quality settings (quantization tables and chroma subsampling), with coding tables made for
   the image and, if they were progressive, still progressive, instead of being re-encoded at
   quality 95 (they grew and lost more detail). So does a JPEG that numbers its quantization
-  tables in an unusual way (not 0, 1, …): it was refused ("None or too many quantization
-  tables") or written with its tables swapped or one of them lost. A photo turned a quarter
-  upright by its EXIF orientation (e.g. taken upright with a phone) gets its quantization tables turned with its
-  pixels, so it loses no more detail than one stored upright (they were kept as stored, and
-  such a photo lost more detail). A chroma subsampling the encoder cannot write
-  (4:4:0, 4:1:1) and a 4:2:2 photo turned upright by its EXIF orientation get every colour
-  sample (4:4:4), so they may grow a little. The 1.0.0 note "without altering the pixels"
-  held only for lossless formats such as PNG.
+  tables in an unusual way (not 0, 1, …). A photo turned a quarter upright by its EXIF
+  orientation (e.g. taken upright with a phone) gets its quantization tables turned with its
+  pixels, so it loses no more detail than one stored upright. A chroma subsampling the
+  encoder cannot write (4:4:0, 4:1:1) and a 4:2:2 photo turned upright by its EXIF
+  orientation get every colour sample (4:4:4), so they may grow a little. The 1.0.0 note
+  "without altering the pixels" held only for lossless formats such as PNG.
 - A **JPEG** or **WEBP** that already holds nothing but the image is no longer encoded again
   when it is cleaned in place: automatic cleaning (which has the web UI write no infotext)
   leaves the file the web UI wrote as it is, and the overwrite mode (*Batch from Directory*,
@@ -138,11 +136,10 @@ versioning follows [SemVer](https://semver.org/).
   they were reduced to 8 bits, although the PNG rewrite is lossless. Only the image size and
   depth, a transparent colour and the pixels are written again, so text placed after the
   header or the transparent colour of such a file (e.g. a prompt) does not stay either.
-- An animated **GIF that plays once** no longer becomes an endless loop. (An AVIF or HEIF
-  animation named `.gif` still loops forever: Pillow does not tell how often it repeats.)
-- An animated **GIF that loops forever** keeps looping when its loop block comes after the
-  first frame or is the `ANIMEXTS1.0` variant: Pillow does not read such a block, and the
-  cleaned copy played only once.
+- An animated **GIF that plays once** no longer becomes an endless loop. One that loops
+  forever still does, also when its loop block comes after the first frame or is the
+  `ANIMEXTS1.0` variant, which Pillow does not read. (An AVIF or HEIF animation named `.gif`
+  still loops forever: Pillow does not tell how often it repeats.)
 - **Animated GIF** files without transparency whose frames each show at most 256 colours
   (e.g. made with Pillow, as most Stable Diffusion tools make them) keep their exact colours:
   every frame shifted in colour. So do **GIF** files with transparency, still or animated,
@@ -304,10 +301,9 @@ versioning follows [SemVer](https://semver.org/).
   web UI's own drive it scanned (and in overwrite mode rewrote) the whole install folder and
   its linked output folders. A drive letter without a backslash (`F:photos`) is now read from
   the drive root. The root of a network share typed with the Windows long-path prefix (e.g.
-  `\\?\UNC\server\share\`) is refused too: on AUTOMATIC1111 (Python 3.10) the whole share was
-  scanned. A folder whose real path cannot be resolved (e.g. typed as
-  `\\?\GLOBALROOT\Device\...` on Forge Neo) gives "Cannot read the directory" instead of a
-  generic error.
+  `\\?\UNC\server\share\`) is refused too, whatever the Python version. A folder
+  whose real path cannot be resolved (e.g. typed as `\\?\GLOBALROOT\Device\...` on Forge Neo)
+  gives "Cannot read the directory" instead of a generic error.
 - **Batch from Directory** names with its subfolder each image that could not be cleaned or
   that still holds metadata, and each file of its other warnings (the `.txt` files with the
   prompt, the images in a format it cannot clean, the copies that still hold metadata), and
@@ -321,10 +317,10 @@ versioning follows [SemVer](https://semver.org/).
   its Gradio queue, not when launched with `--no-gradio-queue`), and every final message of a
   run (also "No supported images found in this directory.", "No images to clean here: …", a
   refused drive root, a folder that cannot be read) names the folder it is about. Such a
-  click, on Forge Neo and on AUTOMATIC1111 alike, showed "Cleaning metadata… please wait." again but
-  cleaned nothing, and the summary of the first folder ("Done. Images found: … — cleaned: …",
-  with no folder named) then read as the summary of the second one, whose images all kept the
-  prompt. One folder is now cleaned at a time (also from another browser tab, or when several
+  click showed "Cleaning metadata… please wait." again but cleaned nothing, and the
+  summary of the first folder ("Done. Images found: … — cleaned: …", with no folder named) then
+  read as the summary of the second one, whose images all kept the prompt. One folder is now
+  cleaned at a time (also from another browser tab, or when several
   people use the same web UI). The message of a click made meanwhile says that the summary of
   the run going on appears only in the browser tab where it was started (also after a reload
   of that page, the new page never gets it) and that the console logs

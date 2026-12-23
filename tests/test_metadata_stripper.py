@@ -9440,8 +9440,11 @@ class PublicTexts(Base):
         # (a checkbox text naming only the log.csv, a video temporary file ending in .mp4, while
         # 1.0.0 had neither; a copy-mode run calling a clean copy "an image this extension did not
         # make" and the image library's raw message for a long APNG frame, while 1.0.0 always
-        # replaced the copy and saved such an APNG as its first frame without a word). Each
-        # change is now one bullet under Fixed, Changed or Added.
+        # replaced the copy and saved such an APNG as its first frame without a word; a JPEG
+        # refused or saved with its quantization tables swapped or not turned, while 1.0.0 wrote
+        # every JPEG at quality 95; an endless GIF that played once, while 1.0.0 wrote an endless
+        # loop whenever Pillow read none; Batch from Directory runs on AUTOMATIC1111, where the
+        # tab of 1.0.0 did not load). Each change is now one bullet under Fixed, Changed or Added.
         notes = unreleased(repo_text("CHANGELOG.md"))
         self.assertEqual(re.findall(r"(?m)^### (\w+)", notes), ["Fixed", "Changed", "Added"])
         blocks = [" ".join(b.split()) for b in text_blocks(notes)]
@@ -9457,8 +9460,17 @@ class PublicTexts(Base):
                        "would refuse to start the web UI", "only the console listed them",
                        "and named only the cut to 200 bytes", "did not make\".",
                        "the image library's own message", "'H' format requires",
-                       "stay unnamed endpoints, as before"):
-            self.assertNotIn(phrase, text)
+                       "stay unnamed endpoints, as before", "too many quantization tables",
+                       "tables swapped", "they were kept as stored", "cleaned copy played only once",
+                       "the whole share was scanned", "on Forge Neo and on AUTOMATIC1111 alike"):
+            with self.subTest(phrase=phrase):
+                self.assertNotIn(phrase, text)
+        # What the clean copy keeps now is still told.
+        for phrase in ("numbers its quantization tables in an unusual way",
+                       "gets its quantization tables turned with its pixels", "`ANIMEXTS1.0` variant",
+                       "`\\\\?\\UNC\\server\\share\\`) is refused too", "Such a click showed"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
 
     def test_changelog_gives_no_before_state_to_files_1_0_0_never_wrote(self):
         # 1.0.0 never wrote a sidecar .txt (it only deleted one) nor touched a video: only its
