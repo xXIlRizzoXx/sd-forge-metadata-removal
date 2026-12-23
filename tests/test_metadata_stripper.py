@@ -9964,8 +9964,12 @@ class UploadsAndButtons(Base):
                      .split("\n- ")[0]).replace("*", "")
         self.assertIn("after Delete metadata and Batch from Directory in overwrite mode, in every tab", entry)
         self.assertRegex(entry, r"In another browser tab [^.]*selected again")
-        for text in (flat(readme).replace("*", ""), entry):  # Gradio 3 loses large messages
-            self.assertRegex(text, r"large image (\([^)]*\) )?(on AUTOMATIC1111|may not reach)[^.]*no image")
+        for name, text in (("README.md", flat(readme).replace("*", "")), ("CHANGELOG.md", entry),
+                           ("module docstring", flat(self.mr.__doc__).replace('"', ""))):
+            with self.subTest(limits_on_automatic1111=name):
+                # Gradio 3 loses large messages, and the second reading of the image's information.
+                self.assertRegex(text, r"large image (\([^)]*\) )?(on AUTOMATIC1111|may not reach)[^.]*no image")
+                self.assertRegex(text, r"Generation Info[^:]*can (also )?stay empty[^:]*:?[^:]*selected again")
 
     def test_image_browser_click_while_another_image_is_being_cleaned(self):
         # Image A being cleaned (a large PNG: seconds), image B selected and the button clicked

@@ -221,7 +221,10 @@ modes**:
   the cleaning was started: in another one an image that was already selected must be selected again
   first (until then, as while the cleaning is still running, they can still send the copy made
   when it was selected, prompt included). On AUTOMATIC1111 a large image (e.g. 9 MB) may not reach
-  the page again: they then send no image, until it is selected again. The Image Browser's
+  the page again: they then send no image, until it is selected again. There, after any overwrite
+  (also a *Batch from Directory* on another folder), the *Generation Info* of a clean image that is
+  selected can also stay empty, even with a `.txt` next to it, until the image is selected again:
+  until then *Send to img2img* and the like send an empty prompt. The Image Browser's
   own index (its *EXIF keyword search* and the sorting by parameters) forgets the old
   parameters of the rewritten images, and the text of the rows removed from its database is
   overwritten in the file, which is then compacted so that no older copy of that text stays

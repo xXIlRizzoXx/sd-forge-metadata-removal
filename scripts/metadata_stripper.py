@@ -147,7 +147,9 @@ three modes (an unknown value counts as the default):
     points to). When "Delete metadata" or Batch from Directory ends, the images selected in the
     tabs of the Image Browser are loaded again, so its "Send to" buttons send the clean image;
     in another browser tab an image already selected must be selected again first (until then
-    they can still send the old copy, prompt included).
+    they can still send the old copy, prompt included). On AUTOMATIC1111 a large image may not
+    reach the page again (they then send no image), and the "Generation Info" of a clean image
+    can stay empty, even with a .txt next to it: both until the image is selected again.
     The image keeps its modification date (and on Windows its Hidden flag) and its permissions
     (on Windows, one whose permissions cannot be given to the clean file, e.g. on some network
     drives, is reported as an error and left as it is), a file symlink has the image it points
@@ -4597,7 +4599,8 @@ def _ib_reload(*values):
     «File Name» of each. The last step only corrects a tab where another image was selected, or the
     same one cleaned, after the first. The Image Browser then reads the info again, as when an image
     is selected: without parameters in the image, the text of a .txt with the same name (if any)
-    goes into «Generation Info». An image that was not cleaned (_ib_forget_copies left its copy) gives
+    goes into «Generation Info» (on Gradio 3 that second reading can get lost: the box stays empty
+    until the image is selected again). An image that was not cleaned (_ib_forget_copies left its copy) gives
     the same value: nothing happens in the page. Returns what was sent for each tab, then the hidden
     images."""
     half = len(values) // 2

@@ -507,7 +507,9 @@ versioning follows [SemVer](https://semver.org/).
   the one where the cleaning was started, the image must still be selected again first; so must a
   large image on AUTOMATIC1111 that does not reach the page again (no image is sent until then). The
   Image Browser also reads the image's information again after the cleaning: with a
-  `.txt` of the same name next to the image, *Generation Info* can show the text of that file.
+  `.txt` of the same name next to the image, *Generation Info* can show the text of that file (on
+  AUTOMATIC1111 it can also stay empty, also after a *Batch from Directory* on another folder, until
+  the image is selected again: the prompt sent is then empty too).
 - The Image Browser **Delete metadata** button on an image in a format it does not clean (e.g.
   AVIF, SVG, a video) now says the image was NOT cleaned: it answered "Select a supported image
   first.", as if nothing were selected. So does a click on an image the Image Browser still
