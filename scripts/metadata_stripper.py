@@ -418,7 +418,9 @@ def _check_bomb(size) -> None:
         )
 
 
-_guarded = threading.local()  # .state: "opening" or "open" while _open_image holds an image in this thread
+# Of _open_image, in this thread: .opening, True while Image.open runs; .held, how many images are open
+# (a count, not the state before each: _not_image_data closes two of them in the order they were opened).
+_guarded = threading.local()
 
 
 def _guard_size_checks() -> None:
@@ -433,10 +435,10 @@ def _guard_size_checks() -> None:
     real = getattr(current, "_mr_real", current)  # after "Reload UI": in place of the old one
 
     def check(size, *args, **kwargs):
-        state = getattr(_guarded, "state", None)
+        opening, held = getattr(_guarded, "opening", False), getattr(_guarded, "held", 0)
         # Not when Image.open itself asks (not a format's reader): that is the size the file
         # declares, nothing is decoded yet, and who only reads the metadata may go on.
-        if state and not (state == "opening" and sys._getframe(1).f_globals is vars(Image)):
+        if (opening or held) and not (opening and sys._getframe(1).f_globals is vars(Image)):
             _check_bomb(size)
         return real(size, *args, **kwargs)
 
@@ -470,17 +472,20 @@ def _open_image(source, path: str = "", photoshop: bool = True, **kwargs):
         if head[:4] == b"RIFF" and head[8:16] == b"WEBPVP8X" and len(head) == 30:
             # Pillow 9.5 reserves the canvas a WebP declares without asking its size check.
             _check_bomb([int.from_bytes(head[i:i + 3], "little") + 1 for i in (24, 27)])
-        before, _guarded.state = getattr(_guarded, "state", None), "opening"
+        _guarded.opening = True
         try:
-            try:
-                im = Image.open(source, **kwargs)
-            except Image.UnidentifiedImageError:
-                raise Image.UnidentifiedImageError(f"cannot identify image file {path!r}") from None
-            _guarded.state = "open"
+            im = Image.open(source, **kwargs)
+        except Image.UnidentifiedImageError:
+            raise Image.UnidentifiedImageError(f"cannot identify image file {path!r}") from None
+        finally:
+            _guarded.opening = False
+        mine = vars(_guarded)  # this thread's own, also if another one closes the image (e.g. gc)
+        mine["held"] = mine.get("held", 0) + 1
+        try:
             with im:
                 yield im
         finally:
-            _guarded.state = before
+            mine["held"] -= 1
 
 
 # ---------------------------------------------------------------------------

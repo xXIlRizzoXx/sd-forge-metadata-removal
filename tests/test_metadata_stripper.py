@@ -3373,6 +3373,117 @@ class CoreCleaning(Base):
         self.assertIs(Image._decompression_bomb_check._mr_real, real)
         self.assertFalse(hasattr(real, "_mr_real"))
 
+    def test_size_limit_ends_when_the_extension_has_closed_its_images(self):
+        # Afterwards other code in the same thread has only Pillow's own limit, however the images
+        # were closed, e.g. by a check of text at the end of a JPEG: it holds two images and closes
+        # first the one opened first.
+        big, small, broken = (self.path("in", name) for name in ("big.png", "small.png", "broken.png"))
+        gradient(size=(40, 30)).save(big)
+        gradient(size=(16, 16)).save(small)
+        with open(broken, "wb") as fh:
+            fh.write(b"not an image")
+        tail = b"a red fox, snow."
+        self.assertEqual(len(tail), 16)
+        buf = io.BytesIO()
+        noise("RGB", (16, 16)).save(buf, "JPEG", quality=85)
+        text = self.path("in", "text.jpg")
+        with open(text, "wb") as fh:
+            fh.write(buf.getvalue()[:-2] + tail + b"\xff\xd9")
+
+        def limited():
+            """True when an Image.open of other code in this thread has the extension's limit."""
+            try:
+                with Image.open(big) as im:
+                    im.load()
+            except ValueError as e:
+                self.assertIn("Image too large", str(e))
+                return True
+            return False
+
+        def bare():
+            with mock.patch.object(self.mr, "_not_image_data", wraps=self.mr._not_image_data) as check:
+                self.assertFalse(self.mr._bare_jpeg_or_webp(text))
+            self.assertEqual(check.call_count, 1)
+
+        def two(first, second):
+            images = [self.mr._open_image(small) for _ in range(2)]
+            for im in images:
+                im.__enter__()
+            images[first].__exit__(None, None, None)
+            self.assertTrue(limited())  # the other one is still open
+            images[second].__exit__(None, None, None)
+
+        def error_inside():
+            with self.assertRaises(KeyError), self.mr._open_image(small):
+                with self.mr._open_image(small):
+                    raise KeyError("stop")
+
+        def not_opened():
+            with self.assertRaises(Image.UnidentifiedImageError), self.mr._open_image(broken):
+                pass
+            with self.mr._open_image(small):
+                with self.assertRaises(Image.UnidentifiedImageError), self.mr._open_image(broken):
+                    pass
+                self.assertTrue(limited())  # the first one is still open
+
+        def refused():
+            with self.assertRaisesRegex(ValueError, "too large"):
+                list(self.mr._decoded_frames(raw(big)))
+
+        def frames():
+            left = [self.mr._decoded_frames(raw(small)) for _ in range(2)]
+            for each in left:
+                next(each)
+            self.assertTrue(limited())
+            return left
+
+        def abandoned():
+            left = frames()
+            del left[0]
+            gc.collect()
+            self.assertTrue(limited())
+            left.clear()
+            gc.collect()
+
+        def closed_in_another_thread():
+            left, seen = frames(), []
+
+            def run():
+                for each in left:
+                    each.close()
+                seen.append(limited())
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            thread.join()
+            self.assertEqual(seen, [False])
+
+        cases = {"text at the end of a JPEG": bare, "first opened, first closed": lambda: two(0, 1),
+                 "last opened, first closed": lambda: two(1, 0), "error inside": error_inside,
+                 "not opened": not_opened, "refused": refused, "abandoned": abandoned,
+                 "closed in another thread": closed_in_another_thread}
+        for name, case in cases.items():
+            problems, seen = [], []
+
+            def run():  # each case in a thread of its own: nothing left by the one before
+                try:
+                    seen.append(limited())
+                    case()
+                    seen.append(limited())
+                    with mock.patch.object(Image, "MAX_IMAGE_PIXELS", 500), \
+                            self.assertRaises(Image.DecompressionBombError):
+                        Image.open(big)  # Pillow's own limit still counts
+                except BaseException as e:
+                    problems.append(e)
+
+            with self.subTest(case=name), mock.patch.object(self.mr, "_MAX_IMAGE_PIXELS", 1000):
+                thread = threading.Thread(target=run)
+                thread.start()
+                thread.join()
+                if problems:
+                    raise problems[0]
+                self.assertEqual(seen, [False, False])
+
     def test_metadata_of_an_image_declared_over_the_limit_is_still_read(self):
         # An image whose own size is over the limit is refused by a cleaning, but nothing is decoded
         # when it is opened: what only reads its metadata still tells it (a clean one is not called
