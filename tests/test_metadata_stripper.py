@@ -34,8 +34,8 @@ import warnings
 import zlib
 from unittest import mock
 
-from PIL import (Image, ImageChops, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin, PsdImagePlugin,
-                 TiffImagePlugin, features)
+from PIL import (Image, ImageChops, ImageDraw, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin,
+                 PsdImagePlugin, TiffImagePlugin, features)
 
 import forge_stubs
 
@@ -293,6 +293,17 @@ def pages(path, mode=None):
         return found
     finally:
         im.close()
+
+
+def loop_and_durations(path):
+    """The loop count of an animation (None: it holds none) and the duration of each frame."""
+    with Image.open(path) as im:
+        loop, durations = im.info.get("loop"), []
+        for i in range(im.n_frames):
+            im.seek(i)
+            im.load()  # Pillow updates the duration of a WebP frame only here
+            durations.append(im.info.get("duration"))
+        return loop, durations
 
 
 def gif_file(size, frames, comment=b"", disposal=2):
@@ -592,6 +603,42 @@ class CoreCleaning(Base):
         want = self.path("out", "want.webp")
         decoded.save(want, quality=95, method=6)
         self.assertEqual(raw(dst), raw(want))
+
+    def test_lossy_webp_keeps_its_transparency(self):
+        # e.g. stickers and cut-outs, still or animated: the lossless tests below do not cover
+        # them. Only the colours are lossy, the alpha channel must come out as it was.
+        frames = []
+        for k in range(3):
+            alpha = Image.new("L", (64, 48), 0)
+            ImageDraw.Draw(alpha).ellipse((6 + 6 * k, 6, 40 + 6 * k, 40), fill=255, outline=128)
+            frame = noise(size=(64, 48), seed=k)
+            frame.putalpha(alpha)
+            frames.append(frame)
+        animation = {"save_all": True, "append_images": frames[1:], "duration": 100, "loop": 0}
+        for name, kwargs in (("still.webp", {}), ("anim.webp", animation)):
+            src = self.path("in", name)
+            frames[0].save(src, quality=80, exif=exif_bytes(), **kwargs)
+            self.assertFalse(self.mr._webp_is_lossless(src))
+            before = [pixels[3::4] for _, _, pixels in pages(src, "RGBA")]
+            self.assertEqual(before, [f.getchannel("A").tobytes() for f in frames[:len(before)]])
+            self.assertEqual(len(before), 3 if kwargs else 1)
+            for dst in (self.path("out", name), src):  # a copy, then in place
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                with Image.open(dst) as out:
+                    self.assertEqual(out.mode, "RGBA", dst)
+                self.assertTrue([pixels[3::4] for _, _, pixels in pages(dst, "RGBA")] == before, dst)
+
+    def test_animated_webp_keeps_its_timings_and_loop(self):
+        frames = [noise(seed=k) for k in (1, 2, 3)]
+        for name, kwargs in (("lossy.webp", {"quality": 80}), ("lossless.webp", {"lossless": True})):
+            src = self.path("in", name)
+            frames[0].save(src, save_all=True, append_images=frames[1:], duration=[100, 900, 300], loop=3,
+                           exif=exif_bytes(), **kwargs)
+            for dst in (self.path("out", name), src):  # a copy, then in place
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                self.assertEqual(loop_and_durations(dst), (3, [100, 900, 300]), dst)
 
     def test_lossless_webp_stays_lossless(self):
         # e.g. Forge's "Lossless WebP" setting: pixels and transparency must not change.
@@ -925,8 +972,7 @@ class CoreCleaning(Base):
             self.mr.strip_file(src, dst)
             self.assertNoSecret(dst)
             self.assertEqual(b"NETSCAPE2.0" in raw(dst), loop is not None, name)
-            with Image.open(dst) as out:
-                self.assertEqual((out.n_frames, out.info.get("loop")), (3, loop), name)
+            self.assertEqual(loop_and_durations(dst), (loop, [70, 130, 200]), name)
 
     def test_gif_loop_block_pillow_does_not_read_is_kept(self):
         # Pillow reads the loop count only from a NETSCAPE2.0 block before the first frame: an
@@ -2100,6 +2146,30 @@ class CoreCleaning(Base):
             with Image.open(dst) as out:
                 self.assertEqual(out.mode, "RGBA", dst)
                 self.assertTrue(out.tobytes() == img.tobytes(), dst)
+
+    def test_palette_and_grey_alpha_png_keep_colours_and_transparency(self):
+        # A PNG shrunk by pngquant holds one alpha value per palette colour (tRNS as bytes, not
+        # as a colour key): it comes out as RGBA, an opaque one as RGB, both with the same pixels.
+        palette = Image.new("P", (3, 2))
+        palette.putpalette([200, 30, 30, 30, 140, 250, 250, 140, 30])
+        palette.putdata([0, 1, 2] * 2)
+        grey = Image.new("LA", (3, 2))
+        grey.putdata([(200, 0), (90, 128), (30, 255)] * 2)
+        for name, img, kwargs, mode in (("pngquant.png", palette, {"transparency": bytes((0, 128, 255))}, "RGBA"),
+                                        ("opaque.png", palette, {}, "RGB"), ("grey.png", grey, {}, "LA")):
+            src = self.path("in", name)
+            img.save(src, pnginfo=png_info(parameters=SECRET), **kwargs)
+            with Image.open(src) as im:
+                self.assertEqual((im.mode, type(im.info.get("transparency"))),
+                                 (img.mode, bytes if kwargs else type(None)))
+            before = pages(src, "RGBA")
+            self.assertEqual(before[0][2][3::4], bytes((255,) * 6 if name == "opaque.png" else (0, 128, 255) * 2))
+            for dst in (self.path("out", name), src):  # a copy, then in place
+                self.mr.strip_file(src, dst)
+                self.assertNoSecret(dst)
+                with Image.open(dst) as out:
+                    self.assertEqual(out.mode, mode, dst)
+                self.assertEqual(pages(dst, "RGBA"), before, dst)
 
     def test_colour_key_of_a_low_depth_grey_png_is_kept(self):
         # Optimized icons are often 1-, 2- or 4-bit greyscale PNG files with a colour key. Pillow
