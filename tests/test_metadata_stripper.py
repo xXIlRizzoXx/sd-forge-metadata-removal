@@ -4146,6 +4146,32 @@ class AutoClean(Base):
                                 self.assertTrue((raw(old), raw(txt)) == before)
                                 self.assertEqual((p._mr_failed, processed.comments), ([], ""))
 
+    def test_sidecar_txt_of_an_older_image_in_a_format_not_rewritten_stays(self):
+        # The same with an older image in a format this extension does not rewrite (Forge Neo saves
+        # AVIF, JXL and HEIF): its .txt is a user file too. Any file with that name will do here:
+        # Pillow 9.5 cannot write those formats.
+        self.opts.save_txt = True
+        info, other = (f"{SECRET} {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
+        for host in ("forge", "a1111"):
+            for ext in (".avif", ".jxl", ".heif"):
+                for text in (info, other):
+                    with self.subTest(host, ext=ext, same=text == info):
+                        folder = f"{host}{ext}{text == info}"
+                        old, new, txt = (self.out(folder, "123" + e) for e in (ext, ".png", ".txt"))
+                        self.write_text(old, "older image")
+                        self.write_text(txt, info + "\n")
+                        before = raw(old), raw(txt)
+                        for path in (old, txt):  # an earlier day
+                            os.utime(path, (1_700_000_000, 1_700_000_000))
+                        p, script = self.make_p(True)
+                        processed = types.SimpleNamespace(images=[], comments="")
+                        ForgeSave(self.mr, host)(gradient(), new, p, info=text)
+                        script.postprocess(p, processed, True)
+                        self.assertNoSecret(new)
+                        self.assertTrue(os.path.exists(txt), f"the .txt of 123{ext} was deleted")
+                        self.assertTrue((raw(old), raw(txt)) == before)
+                        self.assertEqual((p._mr_failed, processed.comments), ([], ""))
+
     def test_sidecar_txt_next_to_another_format_is_deleted_when_no_older_image_owns_it(self):
         self.opts.save_txt = True
         info, other = (f"{SECRET} {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
@@ -4484,12 +4510,12 @@ class AutoClean(Base):
         # for. Only the last one of a Batch count of 2 is handed back (video_path).
         out_root = os.path.join(self.tmp, "output")
         videos_dir = os.path.join(out_root, "videos")
-        os.makedirs(videos_dir)
         self.opts.outdir_samples = ""
         self.opts.outdir_txt2img_samples = os.path.join(out_root, "txt2img-images")
         self.opts.outdir_videos = videos_dir
         self.assertEqual(self.mr._video_folder(), videos_dir)
         p, script = self.make_p(True)
+        os.makedirs(videos_dir)  # the web UI creates it with the first video, after process()
         videos = []
         for name in ("00001-1.mp4", "00002-1.mp4"):
             videos.append(os.path.join(videos_dir, name))
@@ -4511,9 +4537,12 @@ class AutoClean(Base):
         # but the last one kept the prompt, and nothing was reported.
         self.opts.outdir_videos = ""
         frames = 81  # a Wan video: its frames are the batch, one video per Batch count
-        names = ("1234.mp4", "1315.mp4", "1396.mp4", "7.mp4")
-        for number in (False, True):
+        # The last pass has the web UI set to write .mkv videos (video_container); .mp4 is the default.
+        for number, ext in ((False, "mp4"), (True, "mp4"), (False, "mkv")):
+            names = tuple(f"{name}.{ext}" for name in (1234, 1315, 1396, 7))
             self.opts.save_images_add_number = number
+            if ext != "mp4":
+                self.opts.video_container = ext
             videos = {name: self.write_video(name) for name in names}  # left by an earlier run
             p = HostP()
             p.batch_size, p.n_iter = frames, 3
@@ -4524,14 +4553,14 @@ class AutoClean(Base):
             # stopped), and an unrelated older video changes meanwhile (e.g. being copied).
             for name in names[:2]:
                 self.write_video(name, b"new-video-" + SECRET_B + b"-frames")
-            with open(videos["7.mp4"], "ab") as fh:
+            with open(videos[names[3]], "ab") as fh:
                 fh.write(b"-more")
             calls = []
-            processed = types.SimpleNamespace(images=[], comments="", video_path=None if number else videos["1315.mp4"])
+            processed = types.SimpleNamespace(images=[], comments="", video_path=None if number else videos[names[1]])
             with self.fake_ffmpeg(calls):
                 script.postprocess(p, processed, True)
             if number:  # the web UI never writes over a video: these are not the job's videos
-                self.assertIn(SECRET_B, raw(videos["1234.mp4"]))
+                self.assertIn(SECRET_B, raw(videos[names[0]]))
                 self.assertEqual(calls, [])
             else:
                 for name in names[:2]:
@@ -4541,6 +4570,8 @@ class AutoClean(Base):
                 self.assertIn(SECRET_B, raw(videos[name]), name)  # not written by this job
             self.assertEqual(p._mr_failed, [])
             self.assertEqual(sorted(os.listdir(self.root)), sorted(names))
+            for video in videos.values():
+                os.remove(video)
 
     def test_videos_folder_unreadable_at_the_start_touches_only_the_reported_video(self):
         self.opts.outdir_videos = ""
