@@ -202,7 +202,9 @@ modes**:
   file in a format the extension does not write, e.g. an AVIF, is reported as an error and
   that file is left as it is); an image that also has other names (hard links) is reported,
   because those names still lead to the old file with its metadata (*Batch from Directory*
-  names it with its subfolder, and the console lists all of them). A `.txt` file
+  names it with its subfolder, and the console lists all of them). An image moved, renamed or
+  deleted while it is being cleaned is reported as an error and nothing is written at its old
+  path (moved or renamed, it still holds its metadata: clean it again). A `.txt` file
   with the same name that holds the prompt (written by the web UI's *save_txt* option) is
   left as it is: the summary and the Image Browser button warn about it (through a file
   symlink, also about the one next to the image it points to). After *Delete metadata* the
@@ -235,7 +237,11 @@ The **dedicated folder name** is configurable in *Settings → Metadata Removal*
 > nothing is ever overwritten, also when several operations run at the same time (e.g. an
 > Image Browser click during a *Batch from Directory* run). Cleaning the same image again does
 > not add duplicates in the same place: an identical clean copy already there (same name,
-> same subfolder) is kept as it is. The Image Browser button, the PNG Info button, *Single
+> same subfolder) is kept as it is. Identical means the same bytes: another version of the
+> web UI's image library can compress the same pixels in another way, so cleaning the same
+> images again from a second web UI that saves into the same images folder (e.g. Forge Neo and
+> AUTOMATIC1111 in Stability Matrix), or possibly after an update of that library, can add a
+> numbered copy with the same pixels, once. The Image Browser button, the PNG Info button, *Single
 > Image* and *Batch Process* save at the top of the dedicated folder, while *Batch from
 > Directory* saves under the image's path relative to the folder it scans (with *Recreate
 > the source subfolder structure*, on by default): one image cleaned both ways, or by *Batch
@@ -301,7 +307,8 @@ below):
   `mDCV` and `cLLI` chunks of an **HDR PNG** (e.g. a frame taken from an HDR video) are
   removed too: in a program that reads them it then shows as an ordinary SDR image, with very
   different brightness and colours; in overwrite mode they are lost (to keep them, clean into
-  the dedicated folder or into a copy).
+  the dedicated folder or into a copy). Automatic cleaning also keeps the profile of an img2img
+  input image out of the AVIF and HEIF files it saves.
 - **The print resolution** (dpi) of a rewritten image: a PNG's `pHYs` chunk, the density of
   a JPEG and the resolution tags of a TIFF are not written again, and a BMP gets the usual
   96 dpi. The pixels do not change, but a 300 dpi scan comes out without its stated

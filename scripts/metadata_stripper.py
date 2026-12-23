@@ -110,7 +110,9 @@ three modes (an unknown value counts as the default):
   - "Save to the «Metadata Removal» folder (in the images root)" (default): a dedicated
     folder next to txt2img-images, extras-images, ...; the originals stay intact.
     Cleaning the same image again into the same place keeps the identical copy already
-    there instead of adding a duplicate (Batch from Directory saves under the image's path
+    there instead of adding a duplicate (identical: the same bytes; another version of the image
+    library can compress the same pixels another way, e.g. Forge Neo and AUTOMATIC1111 on one
+    images folder, and then adds a numbered copy, once; Batch from Directory saves under the image's path
     relative to the folder it scans when the subfolder structure is kept, the other tools
     at the top of the folder: one image cleaned both ways gets a copy in each place), and
     two operations running at the same time never take the same name. The Image Browser
@@ -147,7 +149,8 @@ three modes (an unknown value counts as the default):
     not written here, e.g. an AVIF, is reported as an error and left as it is), and an
     image with other names (hard
     links) is reported (by Batch from Directory with its subfolder, all of them in the
-    console): those names still lead to the old file. The Image Browser's
+    console): those names still lead to the old file. An image moved, renamed or deleted while it is
+    being cleaned is reported as an error, with nothing written at its old path. The Image Browser's
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones
     (the text of its removed database rows is overwritten in the file, and the file is then
     compacted so that no older copy of that text stays in it; a busy database is logged). The
@@ -196,6 +199,7 @@ the pixels, see below):
           gAMA, cHRM and sRGB chunks. The pixel values stay, but a photo with a wide-gamut
           profile (e.g. Display P3, Adobe RGB) can look different in colour in colour-managed
           programs (web browsers, photo editors); in overwrite mode the profile is lost.
+          Auto-clean also keeps an input image's profile out of the AVIF and HEIF files it saves.
           The cICP, mDCV and cLLI chunks of an HDR PNG go too: in a program that reads them
           it then shows as an ordinary SDR image, with very different brightness and colours.
   - The print resolution (dpi) of a rewritten image : a PNG's pHYs chunk, a JPEG's density
@@ -431,6 +435,8 @@ _TIFF_SIGN_ERROR = ("grayscale TIFF whose values would change sign (unsigned 32-
                     "as it is")
 _TIFF_WHITE_ERROR = ("multi-page TIFF with float pages whose zero is white next to other pages: they cannot "
                      "be rewritten together here without turning some into a negative, so it is left as it is")
+_GONE_ERROR = ("the image was moved, renamed or deleted while it was being cleaned: nothing was written "
+               "(moved or renamed, it still holds its metadata)")
 _APNG_DEEP_ERROR = ("16-bit animated PNG: its frames cannot be rewritten here without losing their "
                     "bit depth, so it is left as it is")
 
@@ -1263,7 +1269,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     TIFF that mixes float
     pages whose zero is white with pages it cannot be written with. The file keeps
     its real format, also when its name says otherwise (e.g. a PNG named .jpg; for a format
-    not written here see `kind` below). A file rewritten in place keeps its dates. ext: the
+    not written here see `kind` below). A file rewritten in place keeps its dates; one moved or
+    deleted meanwhile raises OSError and is not written back. ext: the
     extension dst_path stands for, when it is a temporary name (default: its own).
     Returns False when the file is left as it is: cleaned in place, a JPEG or WebP that holds
     nothing but the image (as written here) is not encoded again, which would only lose detail
@@ -1524,6 +1531,10 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
         if os.path.getsize(tmp) <= 0:
             raise OSError("the cleaned file is unexpectedly empty (0 bytes)")
         if in_place:
+            # The source was closed before the encoding, so it can be moved or deleted meanwhile
+            # (e.g. with the Image Browser's own buttons): not written back at its old path.
+            if not os.path.isfile(dst_path):
+                raise OSError(_GONE_ERROR)
             _keep_file_dates(tmp, st)
         _replace(tmp, dst_path)  # atomic replacement
     finally:
@@ -1584,7 +1595,7 @@ def _residual_metadata(path: str):
     over _pixel_cap (refused by every cleaning) is not decoded: only what the image library reads
     when it opens the file is looked at (a PNG's text after its pixels, EXIF and a stealth
     infotext need the image decoded). A GIF with a frame over it is not even opened: only its
-    blocks are read (_gif_extra_blocks); nor is an ICO or WebP file _check_gif_frames refuses."""
+    blocks are read (_gif_extra_blocks); nor is an ICO, ICNS or WebP file _check_gif_frames refuses."""
     try:
         _check_gif_frames(path)
     except ValueError:
@@ -1821,6 +1832,27 @@ def _ico_sizes(fh):
     return sizes
 
 
+def _icns_sizes(fh):
+    """The same for an open Mac icon file (ICNS), whose size is otherwise the one its list tells:
+    the size of every PNG and JPEG 2000 image in it (its older kinds of image have a fixed size)."""
+    from PIL import IcnsImagePlugin, Jpeg2KImagePlugin, PngImagePlugin
+    fh.seek(0)
+    try:
+        blocks = list(IcnsImagePlugin.IcnsFile(fh).dct.values())
+    except Exception:
+        return []
+    sizes = []
+    for at, _length in blocks:
+        try:
+            fh.seek(at)
+            png = fh.read(8) == b"\x89PNG\r\n\x1a\n"
+            fh.seek(at)
+            sizes.append((PngImagePlugin.PngImageFile if png else Jpeg2KImagePlugin.Jpeg2KImageFile)(fh).size)
+        except Exception:
+            pass
+    return sizes
+
+
 def _check_gif_frames(path: str, budget: bool = False) -> None:
     """ValueError (as _check_bomb) for a GIF file with a frame over _pixel_cap, or one that grows
     the canvas over it, read from its frame descriptors before the image library opens the file:
@@ -1829,12 +1861,16 @@ def _check_gif_frames(path: str, budget: bool = False) -> None:
     _pixel_cap). budget: also the total of _clean_frames (_BUDGET_ERROR), within _MAX_FRAMES
     frames (more are refused there). The same for the other formats whose pixels are decoded, or
     given their memory, while the file is opened: an ICO file with an image over _pixel_cap and a
-    WebP with such a canvas (not a JPEG XL). Other files, and one that cannot be read, pass."""
+    WebP with such a canvas (not a JPEG XL); and for an ICNS file with such an image, decoded whole
+    whatever size the file tells for it. Other files, and one that cannot be read, pass."""
     try:
         with open(path, "rb") as fh:
             head = fh.read(30)
             if head[:4] == b"\x00\x00\x01\x00":
                 for size in _ico_sizes(fh):
+                    _check_bomb(size)
+            elif head[:4] == b"icns":
+                for size in _icns_sizes(fh):
                     _check_bomb(size)
             elif head[:4] == b"RIFF" and head[8:16] == b"WEBPVP8X" and len(head) == 30:
                 _check_bomb([int.from_bytes(head[i:i + 3], "little") + 1 for i in (24, 27)])
@@ -2741,11 +2777,13 @@ def _on_before_image_saved(params):
         # saved by "Save a copy of the init image") into the JPG copy of large images; the JXL
         # writer (pillow-jxl-plugin), given exif=None, writes im.getexif(): the EXIF of the file a
         # gallery's Save copy was opened from. The HEIF writer (pillow_heif) and AUTOMATIC1111's
-        # AVIF writer (pillow_avif) copy the image's own XMP (e.g. of such an input image).
+        # AVIF writer (pillow_avif) copy the image's own XMP (e.g. of such an input image), and they
+        # and Pillow's AVIF writer its colour profile (the other formats are rewritten without it).
         own.pop("comment", None)
         own.pop("exif", None)
         own.pop("xmp", None)
         own.pop("XML:com.adobe.xmp", None)
+        own.pop("icc_profile", None)
         try:
             params.image.getexif().clear()  # what Pillow already read (e.g. opening a JPEG)
         except Exception:
@@ -4149,7 +4187,7 @@ def ib_delete_metadata(img_file_name):
         # Named: it can arrive after another image was selected.
         name = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
         what = f" <code>{html.escape(name)}</code>" if name else ""
-        why = _long_path_error(e)
+        why = _long_path_error(e) or (_GONE_ERROR if str(e) == _GONE_ERROR else "")
         if why:
             return gr.update(), _msg(f"{what.strip()} was NOT cleaned: {why}.", "err")
         return gr.update(), _msg(f"Error while cleaning{what} (see console).", "err")

@@ -33,7 +33,7 @@ import warnings
 import zlib
 from unittest import mock
 
-from PIL import Image, ImageChops, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin
+from PIL import Image, ImageChops, ImageFile, ImageOps, ImageStat, JpegImagePlugin, PngImagePlugin, features
 
 import forge_stubs
 
@@ -2837,7 +2837,9 @@ class CoreCleaning(Base):
     def test_image_the_library_decodes_while_opening_is_refused_before(self):
         # The image library decodes an icon while it opens the file: a 33 KB ICO named .jpg that says
         # 16x16 and holds a 16500x16500 PNG filled up to 1 GB before the refusal, with the library's
-        # own limit raised by another extension. An animated WebP has its canvas reserved there too.
+        # own limit raised by another extension. An animated WebP has its canvas reserved there too,
+        # and a Mac icon (ICNS), whose size is the one its list tells, has its image decoded whole
+        # after the check of that size.
         # The limit is lowered here: such a file must be refused without being opened at all.
         def data(img, fmt, **kwargs):
             out = io.BytesIO()
@@ -2852,6 +2854,10 @@ class CoreCleaning(Base):
                 body += image
             return head + body
 
+        def icns(*blocks):  # (type, which stands for a size: ic07 is 128x128, icp4 16x16; data)
+            body = b"".join(kind + struct.pack(">I", 8 + len(block)) + block for kind, block in blocks)
+            return b"icns" + struct.pack(">I", 8 + len(body)) + body
+
         big, small = data(gradient(size=(40, 30)), "PNG"), data(gradient(size=(16, 16)), "PNG")
         text_first = big[:8] + png_chunk(b"tEXt", b"note\0" + b"x" * 40) + big[8:]  # before IHDR
         frames = [gradient(size=(40, 30)), gradient(size=(40, 30)).transpose(Image.FLIP_LEFT_RIGHT)]
@@ -2859,7 +2865,13 @@ class CoreCleaning(Base):
                    "second.jpg": ico((16, small), (32, big)), "broken-first.jpg": ico((16, b"?" * 60), (32, big)),
                    # an icon's bitmap is stored twice as high: the picture, then its mask
                    "bitmap.jpg": ico((16, data(gradient(size=(40, 60)), "DIB"))),
-                   "canvas.webp": data(frames[0], "WEBP", save_all=True, append_images=frames[1:])}
+                   "canvas.webp": data(frames[0], "WEBP", save_all=True, append_images=frames[1:]),
+                   "mac.png": icns((b"ic07", big)), "mac.jpg": icns((b"ic07", big)),
+                   "mac-second.png": icns((b"icp4", small), (b"TOC ", b"?" * 16), (b"ic07", big))}
+        jpeg2000 = features.check("jpg_2000")
+        if jpeg2000:
+            refused["mac-jp2.png"] = icns((b"ic07", data(gradient(size=(40, 30)), "JPEG2000")))
+            refused["mac-j2k.png"] = icns((b"ic07", data(gradient(size=(40, 30)), "JPEG2000", no_jp2=True)))
         folder = os.path.dirname(self.path("icons", "x"))
         for name, content in refused.items():
             with open(os.path.join(folder, name), "wb") as fh:
@@ -2883,9 +2895,17 @@ class CoreCleaning(Base):
         # Within the limit they are cleaned as before, with the same pixels.
         bitmap = Image.new("RGB", (30, 60))
         bitmap.paste(gradient(size=(30, 30)), (0, 30))  # its lower half: the picture; the mask is all 0
-        for name, content, size in (("small.png", ico((16, small)), (16, 16)),
-                                    ("bitmap.png", ico((30, data(bitmap, "DIB"))), (30, 30)),
-                                    ("unused.png", ico((16, b"?"), (30, data(bitmap, "DIB"))), (30, 30))):
+        planes = b"".join(band.tobytes() for band in gradient(size=(16, 16)).split())
+        within = [("small.png", ico((16, small)), (16, 16)),
+                  ("bitmap.png", ico((30, data(bitmap, "DIB"))), (30, 30)),
+                  ("unused.png", ico((16, b"?"), (30, data(bitmap, "DIB"))), (30, 30)),
+                  ("mac-small.png", icns((b"icp4", small)), (16, 16)),
+                  # an old icon: packed colour planes (runs of up to 128 plain bytes) and a mask
+                  ("mac-old.png", icns((b"is32", b"".join(b"\x7f" + planes[i:i + 128] for i in range(0, 768, 128))),
+                                       (b"s8mk", b"\xff" * 256)), (16, 16))]
+        if jpeg2000:
+            within.append(("mac-small-jp2.png", icns((b"icp4", data(gradient(size=(16, 16)), "JPEG2000"))), (16, 16)))
+        for name, content, size in within:
             src, dst = os.path.join(folder, name), self.path("out", name)
             with open(src, "wb") as fh:
                 fh.write(content)
@@ -2896,7 +2916,8 @@ class CoreCleaning(Base):
                     self.assertEqual(im.convert("RGB").tobytes(), gradient(size=size).tobytes())
         # A file that only starts like one is left to the image library's own error.
         for name, content in (("cut.png", ico((16, big))[:15]), ("nowhere.png", ico((16, b""))),
-                              ("cut.webp", refused["canvas.webp"][:20])):
+                              ("cut.webp", refused["canvas.webp"][:20]), ("mac-cut.png", refused["mac.png"][:60]),
+                              ("mac-list.png", refused["mac.png"][:12]), ("mac-odd.png", icns((b"ic07", b"?" * 40)))):
             src = os.path.join(folder, name)
             with open(src, "wb") as fh:
                 fh.write(content)
@@ -4112,6 +4133,40 @@ class AutoClean(Base):
                     self.assertIn(SECRET_B, raw(path))
                 self.end_job()
                 self.assertEqual(forge_stubs.WARNINGS, [])
+
+    def test_avif_or_heif_output_drops_the_colour_profile_of_the_input_image(self):
+        # img2img that hands its input image back (ADetailer's "Skip img2img" with nothing detected)
+        # with samples saved as AVIF or HEIF: those writers copy im.info["icc_profile"] into the file,
+        # which the extension cannot rewrite, and it was reported "saved without metadata".
+        profile = b"profile of the input image " * 20
+        writers = {}
+        Image.init()
+        if "AVIF" in Image.SAVE:  # Forge Neo: also the real writer
+            writers[".avif"] = lambda image, path: image.save(path)
+        for n, (ext, enabled, real) in enumerate((ext, enabled, real) for ext in (".avif", ".heif")
+                                                 for enabled in (True, False) for real in (False, True)):
+            if real and ext not in writers:
+                continue
+            with self.subTest(ext=ext, enabled=enabled, real=real):
+                self.start_job(ts=self.TS[:-1] + str(n))
+                self.make_p(enabled)
+                image = gradient()
+                image.info["icc_profile"] = profile
+                path = self.out("img2img-images", f"0000{n}-1{ext}")
+                params = forge_stubs.ImageSaveParams(image, None, path, {"parameters": SECRET})
+                for fn in forge_stubs.REGISTERED.get("on_before_image_saved", []):
+                    fn(params)
+                if real:
+                    writers[ext](params.image, path)
+                else:  # a file Pillow reads back, holding what the writer copied
+                    params.image.save(path, format="PNG", icc_profile=params.image.info.get("icc_profile"))
+                with contextlib.redirect_stdout(io.StringIO()) as console:
+                    for fn in forge_stubs.REGISTERED.get("on_image_saved", []):
+                        fn(params)
+                with Image.open(path) as im:
+                    self.assertEqual(im.info.get("icc_profile"), None if enabled else profile)
+                self.assertEqual("was saved without metadata" in console.getvalue(), enabled)
+                self.end_job()
 
     # ---- images handed back in memory (gallery previews of unsaved images, API base64)
     def returned_images(self):
@@ -6224,6 +6279,32 @@ class BatchFromDirectory(Base):
         self.mr.clean_directory(folder, True)
         self.assertEqual(files_in(out), ["a.png", "b.jpg", "c.png", "sub/c.png"])
 
+    def test_a_copy_compressed_another_way_gets_one_numbered_copy_as_the_docs_say(self):
+        # Forge Neo and AUTOMATIC1111 share the images folder in Stability Matrix, and their image
+        # libraries compress the same pixels into different bytes: the second one adds a numbered
+        # copy, once. The docs said without conditions that no duplicate is added.
+        folder = self.path("album", "a.png")
+        noise().save(folder, pnginfo=png_info(parameters=SECRET))
+        folder, out = os.path.dirname(folder), os.path.join(self.root, "Metadata Removal")
+        os.makedirs(out)
+        noise().save(os.path.join(out, "a.png"), compress_level=0)  # the other web UI's clean copy
+        other = raw(os.path.join(out, "a.png"))
+        for _ in range(2):
+            self.mr.clean_directory(folder, True)
+            self.assertEqual(files_in(out), ["a.png", "a_1.png"])
+        self.assertEqual(raw(os.path.join(out, "a.png")), other)
+        self.assertNoSecret(os.path.join(out, "a_1.png"))
+        found = 0
+        for name, text in (("README.md", repo_text("README.md")),
+                           ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md"))),
+                           ("module docstring", self.mr.__doc__)):
+            for block in text_blocks(text):
+                block = " ".join(block.replace("\n>", "\n").replace("*", "").split())
+                if re.search(r"leaning the same image again (does not add|into the same place)", block):
+                    found += 1
+                    self.assertRegex(block, r"same bytes.*compress.*Forge Neo and AUTOMATIC1111.*numbered copy", name)
+        self.assertEqual(found, 3)
+
     def test_different_file_with_the_same_name_is_never_replaced(self):
         out = os.path.join(self.root, "Metadata Removal")
         os.makedirs(out)
@@ -7586,6 +7667,57 @@ class UploadsAndButtons(Base):
             self.assertEqual(box, {"__type__": "update"}, mode)
             self.assertIn("Error while cleaning <code>a&amp;b.png</code>", status, mode)
             self.assertTrue(raw(src) == before, mode)
+
+    def test_image_moved_or_deleted_while_it_is_cleaned_is_not_written_back(self):
+        # Overwrite mode: the file is closed before the (slow) encoding, so the Image Browser's own
+        # Delete and Move buttons work meanwhile. A deleted image came back, and a moved one kept its
+        # prompt under "Done. Metadata removed", with a clean copy at its old path.
+        src, moved = self.path("lib", "a.png"), self.path("favourites", "a.png")
+        save = self.mr._save_static
+
+        def clean(tool, act):
+            def slow_save(*args, **kwargs):
+                save(*args, **kwargs)
+                act()
+            with mock.patch.object(self.mr, "_save_static", slow_save), \
+                    contextlib.redirect_stdout(io.StringIO()) as console, contextlib.redirect_stderr(io.StringIO()):
+                return tool(), console.getvalue()
+
+        def button():
+            return self.mr.ib_delete_metadata(src)
+
+        def batch():
+            return self.mr.clean_directory(os.path.dirname(src), False)
+
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        for act in (lambda: os.remove(src), lambda: os.replace(src, moved)):
+            for tool in (button, batch):
+                gradient().save(src, pnginfo=png_info(parameters=SECRET))
+                before = raw(src)
+                if os.path.exists(moved):
+                    os.remove(moved)
+                with self.subTest(tool=tool.__name__):
+                    result, console = clean(tool, act)
+                    self.assertEqual(os.listdir(os.path.dirname(src)), [])  # nor a temporary file
+                    if os.path.exists(moved):
+                        self.assertEqual(raw(moved), before)
+                    status = result[1] if tool is button else result
+                    self.assertIn("moved, renamed or deleted while it was being cleaned", status)
+                    self.assertNotIn("Metadata removed", status)
+                    if tool is button:
+                        self.assertEqual(result[0], {"__type__": "update"})
+                        self.assertIn("<code>a.png</code> was NOT cleaned", status)
+                    else:
+                        self.assertIn("cleaned: 0 — errors: 1", status)
+        # Automatic cleaning writes in place too; a clean copy elsewhere is still made.
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        with self.assertRaisesRegex(OSError, "while it was being cleaned"):
+            clean(lambda: self.mr.strip_file(src, src), lambda: os.remove(src))
+        self.assertEqual(os.listdir(os.path.dirname(src)), [])
+        self.opts.mr_output_mode = self.mr.MODE_FOLDER
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        self.assertIn("Done.", clean(button, lambda: os.replace(src, moved))[0][1])
+        self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "a.png"))
 
     def test_messages_show_file_names_escaped(self):
         # The messages are HTML: a file or folder name is shown escaped (on Linux and macOS a name

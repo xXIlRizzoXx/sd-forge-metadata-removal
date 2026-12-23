@@ -29,6 +29,9 @@ versioning follows [SemVer](https://semver.org/).
   own comment either (a JPEG or GIF comment, which may hold a prompt and which PNG Info reads
   as one), and that copy saved as HEIF (Forge Neo) or AVIF (AUTOMATIC1111) no longer keeps
   the input image's own XMP, which those writers copied into the file.
+- **Automatic cleaning** of **AVIF** and **HEIF** outputs: the file no longer keeps the colour
+  profile (ICC) of an img2img input image that comes back as it is (e.g. ADetailer's *Skip
+  img2img* with nothing detected). PNG, JPEG and WEBP outputs were already saved without it.
 - **Automatic cleaning** of **AVIF/JXL** outputs: they are saved without the prompt, also
   the gallery's *Save* copy in JXL of an image whose gallery file still holds the prompt in
   its EXIF (the JXL writer copies the EXIF of the image it is given, and rebuilds a JPEG
@@ -237,8 +240,8 @@ versioning follows [SemVer](https://semver.org/).
   global limit raised or turned off by another extension, the image library first filled a
   buffer as big as the frame (about 2 to 8 GB) when it opened the file or moved to that
   frame, also just to check the file for metadata. The same goes for a small **ICO** file (also
-  named e.g. `.jpg`) that holds an image over that limit, which was decoded whole before the
-  refusal, and for a **WebP** that declares such a canvas.
+  named e.g. `.jpg`) or Mac icon (**ICNS**) that holds an image over that limit, which was
+  decoded whole before the refusal, and for a **WebP** that declares such a canvas.
 - On **Linux/macOS**, cleaned images (also the originals rewritten by automatic cleaning or
   the overwrite mode) keep normal file permissions: they became readable only by their owner,
   so e.g. a web server or another user could no longer open them.
@@ -271,7 +274,10 @@ versioning follows [SemVer](https://semver.org/).
   *Batch from Directory* on the same folder, the Image Browser button, *Single Image*, *Batch
   Process*, the PNG Info button) keeps the identical clean copy already there instead of
   adding a `_1`, `_2`, … duplicate on every run or click. A different file with the same name
-  still gets a numeric suffix and is never replaced.
+  still gets a numeric suffix and is never replaced. Identical means the same bytes: another
+  version of the image library can compress the same pixels in another way, so a second web UI
+  that saves into the same images folder (e.g. Forge Neo and AUTOMATIC1111 in Stability Matrix)
+  can add a numbered copy with the same pixels, once.
 - The Image Browser **Delete metadata** button in the default dedicated-folder mode, on an
   image already in the dedicated folder (e.g. shown in the Image Browser's *Others* tab) that
   holds no metadata a cleaning would remove, says so and makes no new copy: it made one more
@@ -376,6 +382,10 @@ versioning follows [SemVer](https://semver.org/).
   modification date and, on Windows, its *Hidden* flag: every cleaned image got the time of
   the cleaning as its date (a gallery sorted by date put them all on top) and hidden images
   became visible.
+- **Overwrite mode** (*Batch from Directory*, the Image Browser button): an image moved, renamed
+  or deleted while it is being cleaned (e.g. a large PNG, with the Image Browser's own *Delete* or
+  *Move* button) is reported as not cleaned, and nothing is written at its old path: a deleted
+  image came back, and a moved one kept its prompt under a message saying it had been cleaned.
 - **Overwrite mode** on a **file symlink** rewrites the image it points to and keeps the link:
   the link was replaced by a clean copy while the real image kept its prompt, under a report
   saying the originals were overwritten. A link to a file in a format the extension does not
