@@ -10624,6 +10624,150 @@ class FilePermissions(Base):
         self.assertNoSecret(src)
         self.assertEqual(os.listdir(os.path.dirname(src)), ["a.png"])
 
+    def access_list(self, path):
+        """The access list of a file on Windows, as Windows gives it (not read with the extension)."""
+        import ctypes
+        buf, size = ctypes.create_string_buffer(1 << 17), ctypes.c_ulong()
+        if not ctypes.WinDLL("advapi32").GetFileSecurityW(path, 4, buf, len(buf), ctypes.byref(size)):
+            self.skipTest("this drive has no permissions")
+        return buf.raw[:size.value]
+
+    def own_access(self, path, mask):
+        """Give a file permissions of its own (not its folder's): these rights, one entry."""
+        import ctypes
+        sd = (struct.pack("<BBHIIII", 1, 0, 0x9004, 0, 0, 0, 20) + struct.pack("<BBHHH", 2, 0, 28, 1, 0)
+              + struct.pack("<BBHI", 0, 0, 20, mask) + b"\1\1\0\0\0\0\0\1\0\0\0\0")  # S-1-1-0: everyone
+        usual = self.access_list(path)
+        if not ctypes.WinDLL("advapi32").SetFileSecurityW(path, 4, sd) or self.access_list(path) == usual:
+            self.skipTest("this drive has no permissions")
+        return self.access_list(path)
+
+    @unittest.skipUnless(os.name == "nt", "Windows access lists")
+    def test_a_rewritten_image_keeps_its_own_permissions_on_windows(self):
+        # os.replace put a new file, with the permissions of the folder, in place of an image
+        # readable only by its owner: whoever can read the folder could then open it.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        import ctypes
+        import msvcrt
+        CreateFileW = ctypes.WinDLL("kernel32").CreateFileW
+        CreateFileW.restype = ctypes.c_void_p
+        watched, real_mkstemp = [], self.mr._mkstemp
+
+        def mkstemp(*args):  # another user who opens every temporary file as soon as it is there
+            fd, tmp = real_mkstemp(*args)
+            handle = CreateFileW(tmp, 1 << 31, 7, None, 3, 0, None)  # to read; shared for everything
+            watched.append(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY))
+            return fd, tmp
+
+        def nothing_seen():
+            self.assertTrue(watched)
+            for fd in watched:
+                self.assertEqual(os.read(fd, 9), b"")
+                os.close(fd)
+            watched.clear()
+
+        def ffmpeg(cmd, **_kwargs):
+            with open(cmd[-1], "wb") as fh:
+                fh.write(b"new")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        self.addCleanup(setattr, self.mr, "_mkstemp", real_mkstemp)
+        self.mr._mkstemp = mkstemp
+        for name, mask in (("full", 0x1F01FF), ("read", 0x1200A9 | 0x10000)):  # not even writable
+            with self.subTest(name):
+                src = self.path("pics", name, "a.png")
+                gradient().save(src, pnginfo=png_info(parameters=SECRET))
+                own = self.own_access(src, mask)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report = self.mr.clean_directory(os.path.dirname(src), False)
+                self.assertIn("cleaned: 1 — errors: 0", report)
+                self.assertNoSecret(src)
+                self.assertEqual(self.access_list(src), own)
+                nothing_seen()  # nor could others read the clean file while it is written
+                self.assertEqual(os.listdir(os.path.dirname(src)), ["a.png"])
+                # The entries of an image moved here from another folder stay marked as inherited.
+                moved = own[:2] + (0x8404).to_bytes(2, "little") + own[4:]  # 0x400: made by inheritance
+                self.assertTrue(self.mr._set_permissions(src, moved))
+                self.assertEqual(self.access_list(src), moved)
+                # The other files written here, the same way.
+                for other, write in (("a.txt", lambda p: self.mr._write_text(p, "new")),
+                                     ("a.mp4", self.mr._strip_video)):
+                    path = self.path("pics", name, other)
+                    with open(path, "wb") as fh:
+                        fh.write(b"old")
+                    own = self.own_access(path, mask)
+                    with mock.patch.object(self.mr.subprocess, "run", ffmpeg):
+                        write(path)
+                    self.assertEqual((raw(path), self.access_list(path)), (b"new", own))
+                    nothing_seen()
+
+    @unittest.skipUnless(os.name == "nt", "Windows access lists")
+    def test_a_private_image_in_the_deepest_folder_keeps_its_permissions_on_windows(self):
+        # Its path has 259 characters, the most that opens with long paths off: the temporary file,
+        # made again with other permissions, has the shortest name (e.g. "a.tmp") there too.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        for start in ("", "\U0001F600" * 8):  # an emoji counts as two
+            with self.subTest(start):
+                folder = os.path.join(self.tmp, "deep", start)
+                folder += "e" * (253 - len(folder.encode("utf-16-le")) // 2)
+                os.makedirs("\\\\?\\" + folder)
+                src = os.path.join(folder, "a.png")
+                gradient().save("\\\\?\\" + src, pnginfo=png_info(parameters=SECRET))
+                own = self.own_access(src, 0x1F01FF)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report = self.mr.clean_directory(folder, False)
+                self.assertIn("cleaned: 1 \u2014 errors: 0", report)
+                self.assertNoSecret(src)
+                self.assertEqual(self.access_list(src), own)
+                self.assertEqual(os.listdir(folder), ["a.png"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows access lists")
+    def test_an_image_whose_permissions_cannot_be_kept_is_left_as_it_is_on_windows(self):
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        src = self.path("pics", "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        own, before, real = self.own_access(src, 0x1200A9), raw(src), self.mr._new_file  # read only
+        for name, patch in (("refused", {"_new_file": lambda *a: False}),
+                            ("not writable", {"_new_file": lambda path, _permissions: real(path, own)}),
+                            ("refused at the end", {"_set_permissions": lambda *a: False}),
+                            ("not readable", {"_get_permissions": lambda p: None if p.endswith("a.png") else b""})):
+            with self.subTest(name), mock.patch.multiple(self.mr, **patch), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                report = self.mr.clean_directory(os.path.dirname(src), False)
+            self.assertIn("cleaned: 0 — errors: 1", report, name)
+            self.assertIn("does not let the clean file have the permissions of the original", report)
+            self.assertEqual((raw(src), self.access_list(src)), (before, own))
+            self.assertEqual(os.listdir(os.path.dirname(src)), ["a.png"])
+        # A replacement that fails (here a program that holds the image open) leaves no temporary
+        # file, though the permissions it was given do not let it be deleted.
+        real_remove, given = os.remove, []
+
+        def fail(tmp, dst):
+            given.append(self.access_list(tmp))
+            raise PermissionError(13, "in use")
+
+        def remove(path):
+            self.assertNotEqual(self.access_list(path), own)
+            real_remove(path)
+        with mock.patch.object(os, "replace", fail), mock.patch.object(os, "remove", remove), \
+                contextlib.redirect_stdout(io.StringIO()):
+            report = self.mr.clean_directory(os.path.dirname(src), False)
+        self.assertIn("in use", report)
+        self.assertEqual((given, raw(src), self.access_list(src)), ([own], before, own))
+        self.assertEqual(os.listdir(os.path.dirname(src)), ["a.png"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows access lists")
+    def test_usual_permissions_are_never_written_on_windows(self):
+        # An image with the permissions of its folder, or on a drive without permissions (exFAT):
+        # nothing to keep, so nothing that a drive could refuse.
+        refuse = mock.Mock(return_value=False)
+        for name, patch in (("usual", {}), ("no permissions", {"_get_permissions": lambda p: None})):
+            src = self.path("pics", "a.png")
+            gradient().save(src, pnginfo=png_info(parameters=SECRET))
+            with self.subTest(name), mock.patch.multiple(self.mr, _set_permissions=refuse, _new_file=refuse, **patch):
+                self.mr.strip_file(src, src)
+            self.assertNoSecret(src)
+        refuse.assert_not_called()
+
     @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
     def test_real_permissions_on_posix(self):
         old = os.umask(0o022)
@@ -11914,15 +12058,15 @@ class PublicTexts(Base):
             self.assertIn("delete", near, name)
             self.assertIn("already there", near, name)
 
-    def test_docs_say_an_overwritten_image_gets_the_permissions_of_its_folder_on_windows(self):
-        # On Windows the clean file that replaces the original has the permissions of its folder:
-        # an image readable only by its owner became readable by all who can read the folder, while
-        # the overwrite mode's description spoke only of the date and the Hidden flag.
+    def test_docs_say_an_overwritten_image_keeps_its_permissions(self):
+        # Also on Windows, where the clean file got the permissions of the folder; an image whose
+        # permissions cannot be kept is an error, and the description of the mode says so.
         for name, text in (("README.md", repo_text("README.md")), ("module docstring", self.mr.__doc__),
                            ("CHANGELOG.md (unreleased)", unreleased(repo_text("CHANGELOG.md")))):
             blocks = [" ".join(b.split()) for b in text_blocks(text) if "verwrite" in b]
-            self.assertTrue(any(re.search(r"on Windows an image with permissions of its own.{0,40} gets those of its folder", b, re.I)
-                                for b in blocks), name)
+            self.assertTrue(any("permissions" in b and re.search(
+                r"given to the clean file.{0,60} reported as an error and left as it is", b) for b in blocks), name)
+            self.assertNotRegex(" ".join(text.split()), r"gets those of its folder|permissions on Linux/macOS")
 
     def test_docs_say_the_print_resolution_is_not_kept(self):
         # A rewritten image gets no print resolution (PNG pHYs, JPEG density, TIFF resolution tags;

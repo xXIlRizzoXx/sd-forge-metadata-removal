@@ -146,13 +146,13 @@ three modes (an unknown value counts as the default):
     image in the Image Browser tab where it was clicked; after Batch from Directory, or in
     another of its tabs (e.g. "All") where the same image was already selected, it must be
     selected again first (until then they can still send the old copy, prompt included).
-    The image keeps its modification date (and on Windows its
-    Hidden flag; on Windows an image with permissions of its own, e.g. readable only by you,
-    gets those of its folder), a file symlink has the image it points to rewritten (a file in a format
-    not written here, e.g. an AVIF, is reported as an error and left as it is), and an
-    image with other names (hard
-    links) is reported (by Batch from Directory with its subfolder, all of them in the
-    console): those names still lead to the old file. An image moved, renamed or deleted while it is
+    The image keeps its modification date (and on Windows its Hidden flag) and its permissions
+    (on Windows, one whose permissions cannot be given to the clean file, e.g. on some network
+    drives, is reported as an error and left as it is), a file symlink has the image it points
+    to rewritten (a file in a format not written here, e.g. an AVIF, is reported as an error and
+    left as it is), and an image with other names (hard links) is reported (by Batch from
+    Directory with its subfolder, all of them in the console): those names still lead to the
+    old file. An image moved, renamed or deleted while it is
     being cleaned is reported as an error, with nothing written at its old path, and so is one
     changed or replaced meanwhile, whose new version is left as it is. The Image Browser's
     own index of the parameters (its EXIF keyword search and sorting) forgets the old ones
@@ -299,8 +299,7 @@ its depth):
     PNG where that would lose its transparency or frames, e.g. half-transparent pixels under
     a GIF name; one with several pictures of different sizes, e.g. a HEIC with two photos on
     Forge Neo (AUTOMATIC1111 opens no HEIC), is listed as an error and left as it is, unless
-    its name is a TIFF one), and on Linux/macOS the
-    permissions of a file that is rewritten.
+    its name is a TIFF one), and the permissions of a file that is rewritten.
 
 Dependencies: only Pillow, already included in Forge. No extra install (videos
 use the ffmpeg the web UI itself needs to write them).
@@ -1292,15 +1291,115 @@ def _mkstemp(folder: str, suffix: str):
     raise FileExistsError(f"no free temporary file name in {folder}")
 
 
+# Windows permissions (an access list, handled as the bytes of a security descriptor). This one
+# gives full control to the owner of the file and nothing to anyone else.
+_OWNER_ONLY = (struct.pack("<BBHIIII", 1, 0, 0x9004, 0, 0, 0, 20) + struct.pack("<BBHHH", 2, 0, 28, 1, 0)
+               + struct.pack("<BBHI", 0, 0, 20, 0x1F01FF) + b"\1\1\0\0\0\0\0\3\4\0\0\0")
+_PERMISSIONS_ERROR = "Windows does not let the clean file have the permissions of the original, which is left as it is"
+
+
+def _get_permissions(path: str):
+    """The permissions of a file on Windows, or None when they cannot be read."""
+    try:
+        import ctypes
+        buf, size = ctypes.create_string_buffer(1 << 17), ctypes.c_ulong()
+        # 4: DACL_SECURITY_INFORMATION, who can do what (not the owner, nor the auditing).
+        if ctypes.WinDLL("advapi32").GetFileSecurityW(path, 4, buf, len(buf), ctypes.byref(size)):
+            return buf.raw[:size.value]
+    except Exception:
+        pass
+    return None
+
+
+def _set_permissions(path: str, permissions: bytes) -> bool:
+    """Give a file the permissions read by _get_permissions; False when Windows refuses."""
+    try:
+        import ctypes
+        flags = int.from_bytes(permissions[2:4], "little")
+        if flags & 0x400:  # inherited entries stay marked as such only when this is asked for
+            permissions = permissions[:2] + (flags | 0x100).to_bytes(2, "little") + permissions[4:]
+        return bool(ctypes.WinDLL("advapi32").SetFileSecurityW(path, 4, permissions))
+    except Exception:
+        return False
+
+
+def _other_permissions(tmp: str, dst: str):
+    """Windows: the permissions of the file dst that tmp is about to replace when they are not
+    those tmp has, else None (also on Linux/macOS and on a drive without permissions, e.g. exFAT).
+    Raises OSError when they cannot be read: the file would silently get those of its folder."""
+    if _POSIX or not os.path.isfile(dst):
+        return None
+    new = _get_permissions(tmp)
+    if new is None:  # not even those of a file made here
+        return None
+    old = _get_permissions(dst)
+    if old is None:
+        raise OSError(_PERMISSIONS_ERROR)
+    # 0x1000: inheritance is off; the other flags of the list say nothing about who has access.
+    return None if old[4:] == new[4:] and not (old[3] ^ new[3]) & 0x10 else old
+
+
+def _new_file(path: str, permissions: bytes) -> bool:
+    """Windows: make an empty file that has these permissions, and only them, from the start."""
+    try:
+        import ctypes
+
+        class Attributes(ctypes.Structure):
+            _fields_ = [("size", ctypes.c_ulong), ("permissions", ctypes.c_char_p), ("inherit", ctypes.c_int)]
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        # 0x10: nothing is added from the folder. 1<<30: open to write; 1: only if there is none.
+        permissions = permissions[:3] + bytes([permissions[3] | 0x10]) + permissions[4:]
+        attributes = Attributes(ctypes.sizeof(Attributes), permissions, 0)
+        handle = kernel32.CreateFileW(path, 1 << 30, 0, ctypes.byref(attributes), 1, 0x80, None)
+        if handle in (None, ctypes.c_void_p(-1).value):
+            return False
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        return True
+    except Exception:
+        return False
+
+
+def _protect_tmp(tmp: str, dst: str) -> None:
+    """Windows: when the file dst that tmp (still empty) will replace has permissions of its own,
+    make tmp again, so that only its owner has access to it while it is written: whoever opened the
+    first one, which had those of the folder, would go on reading it if they were only changed.
+    _replace then gives it those of dst, which may not let it be written or deleted; it has them
+    at once where its owner cannot write it (a network drive with other owners)."""
+    other = _other_permissions(tmp, dst)
+    if other is None:
+        return
+    for permissions in (_OWNER_ONLY, other):
+        os.remove(tmp)
+        if not _new_file(tmp, permissions):
+            break
+        try:
+            open(tmp, "r+b").close()
+            return
+        except OSError:
+            pass
+    raise OSError(_PERMISSIONS_ERROR)
+
+
 def _replace(tmp: str, dst: str) -> None:
-    """os.replace(tmp, dst); on Linux/macOS a file that is replaced keeps its permissions (on
-    Windows the new one has those of its folder)."""
+    """os.replace(tmp, dst), where a file that is replaced keeps its permissions. On Windows, if
+    they cannot be kept it is not replaced (OSError): others could then open a private image."""
     if _POSIX and os.path.isfile(dst):
         try:
             shutil.copymode(dst, tmp)
         except OSError:
             pass  # e.g. a filesystem without permission bits: the file is still cleaned
-    os.replace(tmp, dst)
+    other = _other_permissions(tmp, dst)
+    if other is None:
+        os.replace(tmp, dst)
+        return
+    if not _set_permissions(tmp, other):
+        raise OSError(_PERMISSIONS_ERROR)
+    try:
+        os.replace(tmp, dst)
+    except OSError:
+        _set_permissions(tmp, _OWNER_ONLY)  # those of dst may not let the caller delete tmp
+        raise
 
 
 def _keep_file_dates(tmp: str, st) -> None:
@@ -1555,6 +1654,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     fd, tmp = _mkstemp(dst_dir, (ext or ".png") + ".tmp")  # the format is always given to save()
     os.close(fd)
     try:
+        _protect_tmp(tmp, dst_path)
         if is_anim and out_format == "TIFF":
             # Every page; no single-page fallback: an error keeps the original untouched.
             frames[0].save(tmp, format=out_format, save_all=True, append_images=frames[1:],
@@ -2478,6 +2578,7 @@ def _strip_video(path: str) -> None:
     fd, tmp = _mkstemp(os.path.dirname(path) or ".", ext + ".tmp" if muxer else ext)
     os.close(fd)
     try:
+        _protect_tmp(tmp, path)
         done = subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", path,
              "-map", "0", "-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy"]
@@ -2808,8 +2909,10 @@ def _show_notice(result, msg: str) -> None:
 def _write_text(path: str, text: str) -> None:
     """Write a small text file atomically (temporary file in the same folder, then replace)."""
     fd, tmp = _mkstemp(os.path.dirname(path) or ".", ".tmp")
+    os.close(fd)
     try:
-        with os.fdopen(fd, "w", encoding="utf8") as fh:
+        _protect_tmp(tmp, path)
+        with open(tmp, "w", encoding="utf8") as fh:
             fh.write(text)
         _replace(tmp, path)
     finally:

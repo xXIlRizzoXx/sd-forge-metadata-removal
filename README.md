@@ -201,9 +201,10 @@ modes**:
   HDR gain map, the video of a Motion Photo: see *What is removed*) is then lost for good. The
   file keeps
   its modification date (and on Windows its *Hidden* flag; the creation date cannot be kept).
-  On Windows an image with permissions of its own (e.g. readable only by you) gets those of its
-  folder: to keep them, use one of the other two modes, which leave the original as it is (the
-  copy gets those of the folder it is saved in).
+  It keeps its permissions too: on Windows an image readable only by you stays so, also while it
+  is being cleaned, and one whose permissions cannot be given to the clean file (e.g. on some
+  network drives) is reported as an error and left as it is: use one of the other two modes for
+  it. Their clean copies get the permissions of the folder they are saved in.
   Through a file symlink, the image it points to is rewritten and the link stays (a link to a
   file in a format the extension does not write, e.g. an AVIF, is reported as an error and
   that file is left as it is); an image that also has other names (hard links) is reported,
@@ -447,8 +448,8 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   name each picture becomes a page).
   A HEIC or JXL image is opened only where the web UI has their plugin (Forge Neo): on
   AUTOMATIC1111 one saved as `.jpg` is listed as an error and left as it is.
-- On **Linux/macOS**, the **file permissions** of a file that is rewritten; new files get
-  the usual ones, as when the web UI saves an image.
+- The **file permissions** of a file that is rewritten (on Windows, who can open or change it);
+  new files get the usual ones, as when the web UI saves an image.
 
 ## Installation
 

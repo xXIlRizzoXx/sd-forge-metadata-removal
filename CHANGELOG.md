@@ -663,9 +663,11 @@ versioning follows [SemVer](https://semver.org/).
   which then shows in SDR on an HDR screen, or the second view of a 3D photo) and the video of
   a **Motion Photo**; in overwrite mode they are lost for good, as the description of that
   mode now says too.
-- Documentation: the README and the description at the top of the source file now say that in
-  overwrite mode on Windows an image with permissions of its own (e.g. readable only by you)
-  gets those of its folder.
+- On **Windows**, an image with **permissions** of its own (e.g. readable only by you) that is
+  rewritten (overwrite mode, automatic cleaning) keeps them: it got those of its folder, so
+  others with access to the folder could then open it. The temporary file it is written to is
+  open only to its owner. An image whose permissions cannot be given to the clean file (e.g. on
+  some network drives) is reported as an error and left as it is.
 - Documentation: the README and the description at the top of the source file now give the
   limits of animations and multi-page TIFF files: more than 2000 frames or pages, or over
   about 268 million pixels summed over all their frames or pages (e.g. a 1024x1024 GIF of
@@ -728,7 +730,7 @@ versioning follows [SemVer](https://semver.org/).
   an error (e.g. out of video memory) does not leave the videos of its earlier batches with
   the prompt. A video that cannot be cleaned is reported (the notice now counts
   *files*, not images: `1 file(s) could NOT be cleaned`). The rewritten video keeps its
-  file permissions on Linux/macOS, and a temporary file left behind when the web UI is closed
+  file permissions, and a temporary file left behind when the web UI is closed
   during the copy is named `.metadata-removal-….mp4.tmp` (or `.mkv.tmp`), so the Image Browser
   does not list it. The `.txt` the web UI's *save_txt* option writes next to a video is not
   removed: it still holds the whole infotext, as the text below the checkbox (on Forge Neo)
