@@ -26,7 +26,8 @@ What it adds:
      generation whose image is written over is deleted when it holds the same text (one
      with other generation parameters is only reported), also when "save_txt" was turned
      off since; while an older image or video has the same name in another format (e.g.
-     123.png or 123.mp4, when the new image is 123.jpg) it is never deleted, only reported
+     123.png, 123.tga or 123.mp4, when the new image is 123.jpg; every image format
+     Pillow knows counts) it is never deleted, only reported
      (in the console alone when that file holds the same text); any other .txt file with
      the same name (e.g. a training caption) is never deleted (with the setting
      off the sidecar is written as the web UI would, replacing a file with that
@@ -2895,10 +2896,11 @@ def _earlier_txt(params, txt: str, text) -> None:
     stem = os.path.splitext(txt)[0]
     if not _params_txt(txt):
         return  # e.g. a training caption
-    before = getattr(params, "_mr_beside", {}).get(stem)  # None: a name not foreseen before the save
+    before = getattr(params, "_mr_beside", {}).get(stem, {})
     now = {f: _file_sig(f) for f in _other_formats(stem, os.path.splitext(params.filename)[1])}
-    # Not what this save wrote too (the JPG copy of a large image).
-    beside = [f for f, sig in now.items() if sig and (before is None or before.get(f) == sig)]
+    # Not what this save wrote too (the JPG copy of a large image). A file not looked at before the
+    # save counts as an older one.
+    beside = [f for f, sig in now.items() if sig and before.get(f, sig) == sig]
     owner = next((f for f in beside if text and _holds_text(f, text[:-1])), None)
     if owner:
         _log(f"auto-clean: {os.path.basename(txt)} was left as it is: {os.path.basename(owner)}, an "
@@ -2935,9 +2937,15 @@ def _delete_txt(p, txt: str) -> None:
         failed.remove(txt)
 
 
+# Extensions Pillow registers that are not of images: documents and scientific or IPTC data.
+_NOT_IMAGE_EXTS = {".pdf", ".ps", ".bufr", ".grib", ".h5", ".hdf", ".iim"}
+
+
 def _other_formats(stem: str, ext: str) -> list:
-    """The names an image or a video called stem can have in the formats other than ext."""
-    return [stem + e for e in sorted(SUPPORTED_EXTS | _LISTED_EXTS) if e != ext.lower()]
+    """The names an image or a video called stem can have in the formats other than ext: the ones
+    known here and every image format Pillow knows (TGA, JPEG 2000, PPM, ICO, ...)."""
+    known = SUPPORTED_EXTS | _LISTED_EXTS | set(Image.registered_extensions())
+    return [stem + e for e in sorted(known - _NOT_IMAGE_EXTS) if e != ext.lower()]
 
 
 def _holds_text(path: str, text: str) -> bool:
@@ -3033,9 +3041,13 @@ def _on_before_image_saved(params):
             n += 1
         free = f"{base}-{n}{ext}"
     params._mr_prev = (target, _file_sig(target), free)
-    # The files with that name in another format, see _earlier_txt.
-    params._mr_beside = {stem: {f: _file_sig(f) for f in _other_formats(stem, ext)}
-                         for stem, ext in (os.path.splitext(f) for f in (target, free) if f)}
+    # The files with that name in another format, see _earlier_txt. They are about 80
+    # names to look for: without a .txt (nearly every save) only the one this save can write too,
+    # the JPG copy.
+    params._mr_beside = {}
+    for stem, ext in (os.path.splitext(f) for f in (target, free) if f):
+        names = _other_formats(stem, ext) if os.path.exists(stem + ".txt") else [stem + ".jpg"]
+        params._mr_beside[stem] = {f: _file_sig(f) for f in names}
 
 
 def _file_sig(path):

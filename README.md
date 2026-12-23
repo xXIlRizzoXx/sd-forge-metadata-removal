@@ -509,11 +509,11 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
   generation with the same file name (*Append an ascending number to the filename* off) and
   holds the same text, even if *save_txt* was turned off since. One with other generation
   parameters is not deleted, but reported below the image gallery and in the console. As long as
-  an older image or video has the same name in another format (e.g. `123.png` or `123.mp4`, when
-  the new image is `123.jpg`), the `.txt` is not deleted, whatever its text: it can be the one of
-  that file. Only the console says so when that file holds the same text in its metadata;
-  otherwise the `.txt` is reported in both places. Any other `.txt` with the same name, such
-  as a caption in a training dataset, is never deleted. If off, the `.txt` is still written
+  an older image or video has the same name in another format (e.g. `123.png`, `123.tga` or
+  `123.mp4`, when the new image is `123.jpg`; every image format Pillow knows counts), the `.txt`
+  is not deleted, whatever its text: it can be the one of that file. Only the console says so when
+  that file holds the same text in its metadata; otherwise the `.txt` is reported in both places. Any other
+  `.txt` with the same name, such as a caption in a training dataset, is never deleted. If off, the `.txt` is still written
   as the web UI writes it, which replaces a file with that name (e.g. a caption `image1.txt`
   next to `image1.png`); for a copy made with the gallery's *Save* or *Zip* button it is
   written next to the copy, but the Zip and the list of files to download do not include it

@@ -4734,10 +4734,12 @@ class AutoClean(Base):
         # AVIF, JXL and HEIF): its .txt is a user file too. Any file with that name will do here:
         # Pillow 9.5 cannot write those formats. Without the text in its EXIF (e.g. already clean)
         # the .txt stays all the same, but it is reported: it is the only place with the prompt.
+        # The same with the other image formats Pillow knows: next to them it was deleted silently.
         self.opts.save_txt = True
         info, other = (f"{SECRET} {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
         for host in ("forge", "a1111"):
-            for ext, held in ((".avif", True), (".jxl", True), (".heif", True), (".avif", False)):
+            for ext, held in ((".avif", True), (".jxl", True), (".heif", True), (".avif", False),
+                              (".tga", False), (".jp2", True), (".ppm", False), (".ico", False), (".psd", False)):
                 for text in (info, other):
                     with self.subTest(host, ext=ext, held=held, same=text == info):
                         folder = f"{host}{ext}{held}{text == info}"
@@ -4762,7 +4764,7 @@ class AutoClean(Base):
         self.opts.save_txt = True
         info, other = (f"{SECRET} {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
         for host in ("forge", "a1111"):
-            for case in ("image removed by hand", "JPG copy of a large image"):
+            for case in ("image removed by hand", "JPG copy of a large image", "not images"):
                 for text in (info, other):
                     with self.subTest(host, case=case, same=text == info):
                         folder = f"{host}-{case}-{text == info}"
@@ -4778,12 +4780,76 @@ class AutoClean(Base):
                             os.utime(jpg, (1_700_000_000, 1_700_000_000))
                         else:
                             os.remove(png)
+                        if case == "not images":  # Pillow knows these extensions too
+                            for ext in (".pdf", ".ps", ".h5", ".hdf", ".grib", ".bufr", ".iim"):
+                                self.write_text(self.out(folder, "123" + ext), "other data")
                         self.assertEqual(self.read_text(txt), info + "\n")
                         p, script = self.make_p(True)
                         saver(gradient(), png, p, info=text)
                         self.assertNoSecret(png)
                         self.assertEqual(os.path.exists(txt), text != info)
                         self.assertEqual(p._mr_failed, [] if text == info else [txt])
+
+    def test_sidecar_txt_under_the_number_suffix_name_is_deleted_next_to_the_jpg_copy(self):
+        # Forge Neo's "Number Suffix": the new image is 123-1.png, its JPG copy 123-1.jpg, and
+        # 123-1.txt was left by an image removed since. That copy is no older image: the .txt with
+        # the same text is deleted without a warning, the one of 123.png stays.
+        info = f"{SECRET}\nSteps: 20, Sampler: Euler, Seed: 123"
+        options = {"save_txt": True, "export_for_4chan": True, "target_side_length": 16,
+                   "save_images_replace_action": "Number Suffix"}
+        with mock.patch.multiple(self.opts, create=True, **options):
+            path = self.out("txt2img", "123.png")
+            for _ in range(2):
+                p, script = self.make_p(False)
+                ForgeSave(self.mr)(gradient(), path, p, info=info)
+                self.done(p, script)
+            for ext in (".png", ".jpg"):
+                os.remove(self.out("txt2img", "123-1" + ext))
+            self.assertEqual(self.read_text(self.out("txt2img", "123-1.txt")), info + "\n")
+            p, script = self.make_p(True)
+            processed = types.SimpleNamespace(images=[], comments="")
+            console = io.StringIO()
+            with contextlib.redirect_stdout(console):
+                ForgeSave(self.mr)(gradient(), path, p, info=info)
+                script.postprocess(p, processed, True)
+        self.assertEqual(sorted(os.listdir(self.out("txt2img"))),
+                         ["123-1.jpg", "123-1.png", "123.jpg", "123.png", "123.txt"])
+        for ext in (".png", ".jpg"):
+            self.assertNoSecret(self.out("txt2img", "123-1" + ext))
+        self.assertEqual((p._mr_failed, processed.comments), ([], ""))
+        self.assertNotIn(".txt", console.getvalue())
+
+    def test_sidecar_txt_another_extension_writes_during_the_save(self):
+        # No .txt before the save: the about 80 names of the other formats are not looked for. One
+        # written meanwhile by another extension is deleted next to the JPG copy of the same save,
+        # and stays next to an older image.
+        info = f"{SECRET}\nSteps: 20, Sampler: Euler, Seed: 123"
+        self.opts.target_side_length = 16
+        for older in (None, ".tga", ".jpg"):
+            with self.subTest(older=older):
+                path = self.out(f"during-{older}", "123.png")
+                txt = path[:-4] + ".txt"
+                if older:
+                    gradient().convert("RGB").save(path[:-4] + older)
+                self.opts.export_for_4chan = older != ".jpg"
+                p, script = self.make_p(True)
+                other = lambda params: self.write_text(txt, info + "\n")
+                callbacks = [other] + forge_stubs.REGISTERED["on_image_saved"]
+                sigs = []
+                real = self.mr._on_before_image_saved
+
+                def before(params):
+                    with mock.patch.object(self.mr, "_file_sig", wraps=self.mr._file_sig) as sig:
+                        real(params)
+                    sigs.append(sig.call_count)
+
+                with mock.patch.dict(forge_stubs.REGISTERED, on_image_saved=callbacks,
+                                     on_before_image_saved=[before]):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        ForgeSave(self.mr)(gradient(), path, p, info=info)
+                self.assertEqual(os.path.exists(txt), older is not None)
+                self.assertEqual(p._mr_failed, [txt] if older else [])
+                self.assertLess(sigs[0], 5)
 
     def test_sidecar_txt_is_never_deleted_while_another_image_has_its_name(self):
         # Told by what is on disk, not by dates or by the order of the saves: jpg, png, jpg again;
@@ -4803,6 +4869,7 @@ class AutoClean(Base):
             "webp": ((".webp",), {}, True, ".png"),
             "gif": ((".gif",), {}, True, ".png"),
             "bmp": ((".bmp",), {}, False, ".jpg"),
+            "tga": ((".tga",), {}, False, ".jpg"),
             "clean png": ((".png",), {}, False, ".jpg"),
             "video": ((".png",), {}, True, ".jpg"),
             "clean video": ((".png",), {}, False, ".jpg")}

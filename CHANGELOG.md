@@ -56,8 +56,9 @@ versioning follows [SemVer](https://semver.org/).
   off) is deleted when it holds the same text as the new image's; with other generation
   parameters it stays, and a warning below the image gallery says so (both also when *save_txt*
   was turned off since). It also stays while an older image or video has the same name in another
-  format, e.g. `123.png` or `123.mp4` when the new image is `123.jpg`: the console says so and,
-  when that file does not hold the same text in its metadata, the warning too. With the setting
+  format, e.g. `123.png`, `123.tga` or `123.mp4` when the new image is `123.jpg` (every image
+  format Pillow knows counts): the console says so and, when that file does not hold the same
+  text in its metadata, the warning too. With the setting
   that deletes it turned off, the `.txt` is written as the web UI writes it, which replaces a
   file with that name (e.g. a caption `image1.txt` next to `image1.png`); next to a copy made
   with the gallery's *Save* or *Zip* button too, but the Zip and the list of files to
