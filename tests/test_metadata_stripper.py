@@ -6155,6 +6155,81 @@ class BatchFromDirectory(Base):
         self.assertIn("too long for Windows", self.mr.ib_delete_metadata(long)[1])
         self.assertNotIn("too long", self.mr.ib_delete_metadata(self.path("lib", "gone.png"))[1])
 
+    @unittest.skipUnless(os.name == "nt", "the 259-character limit is Windows' own")
+    def test_clean_file_whose_path_is_too_long_for_windows_says_so(self):
+        # With long paths off (the default) an image that opens can still have a clean file whose path
+        # does not fit (its suffix, or its folder inside the dedicated one): the error was Windows' own
+        # "cannot find the path", about a .tmp file. The limit is simulated: this PC may have it off.
+        real_replace, real_makedirs = os.replace, os.makedirs
+
+        def replace(tmp, dst):
+            if len(os.path.abspath(dst)) > 259:
+                raise FileNotFoundError(2, "cannot find the path", tmp, 3, dst)
+            real_replace(tmp, dst)
+
+        def makedirs(path, *args, **kwargs):
+            if len(os.path.abspath(path)) >= 248 and not os.path.isdir(path):
+                raise FileNotFoundError(2, "name too long", path, 206)
+            real_makedirs(path, *args, **kwargs)
+
+        def limited():
+            stack = contextlib.ExitStack()
+            stack.enter_context(mock.patch.object(os, "replace", replace))
+            stack.enter_context(mock.patch.object(os, "makedirs", makedirs))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            return stack
+
+        def image(folder_length, length):
+            shutil.rmtree(self.root)
+            folder = os.path.join(self.root, "d" * 20)
+            folder = os.path.join(folder, "e" * (folder_length - len(folder) - 1))
+            os.makedirs(folder, exist_ok=True)
+            src = os.path.join(folder, "a" * (length - folder_length - 5) + ".png")
+            gradient().save(src, pnginfo=png_info(parameters=SECRET))
+            self.assertEqual(len(src), length)
+            return src
+
+        too_long = "the path of its clean file is too long for Windows"
+        folder_mode, copy_mode, overwrite = self.mr.MODE_FOLDER, self.mr.MODE_COPY, self.mr.MODE_OVERWRITE
+        for mode, folder_length, length, error in (
+                (copy_mode, 240, 259, True), (copy_mode, 240, 254, True), (copy_mode, 240, 253, False),
+                (folder_mode, 225, 250, True), (folder_mode, 240, 246, True), (folder_mode, 200, 238, False),
+                (overwrite, 240, 259, False)):
+            with self.subTest(mode=mode, folder=folder_length, path=length):
+                self.opts.mr_output_mode = mode
+                src = image(folder_length, length)
+                before = raw(src)
+                with limited():
+                    report = self.mr.clean_directory(self.root, True)
+                self.assertIn(f"cleaned: {0 if error else 1} — errors: {1 if error else 0}", report)
+                self.assertEqual(too_long in report, error, report)
+                self.assertNotIn(".tmp", report)
+                if error or mode != overwrite:
+                    self.assertEqual(raw(src), before)
+                if mode == copy_mode and error:  # the Image Browser button says it too
+                    with limited():
+                        status = self.mr.ib_delete_metadata(src)[1]
+                    self.assertIn(f"<code>{os.path.basename(src)}</code> was NOT cleaned: {too_long}", status)
+                left = [f for _d, _s, files in os.walk(self.root) for f in files]
+                self.assertEqual(len(left), 1 if error or mode == overwrite else 2, left)
+        # Another error keeps its own text, also with a short path or for a long one that is taken.
+        src = image(200, 210)
+        self.opts.mr_output_mode = copy_mode
+        for err in (FileNotFoundError(2, "drive gone", src, 3, src[:-4] + "_clean.png"),
+                    FileExistsError(f"{'x' * 300} is taken"), PermissionError(13, "denied", "y" * 300, 5)):
+            with mock.patch.object(self.mr, "strip_file", mock.Mock(side_effect=err)):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    report = self.mr.clean_directory(self.root, True)
+                    status = self.mr.ib_delete_metadata(src)[1]
+            self.assertIn("errors: 1", report)
+            self.assertNotIn("too long for Windows", report)
+            self.assertIn("Error while cleaning", status)
+        # The promise of the changelog has that condition.
+        entry = " ".join(repo_text("CHANGELOG.md").split("- The **temporary file** left behind")[1]
+                         .split("\n- ")[0].split())
+        self.assertRegex(entry, r"can be cleaned too, as long as the path of its clean file also stays under "
+                                r"260 characters")
+
     def test_input_folder_that_cannot_be_read_gives_the_same_error_with_subfolders(self):
         folder = self.make_folder()
         with self.blocked(folder):
@@ -7827,12 +7902,20 @@ class UploadsAndButtons(Base):
                 self.assertIn("the text of a .txt with the same name", flat(fn.__doc__))
         # Only the button gives the "Send to" buttons the clean image: after Batch from Directory
         # they send the copy made when the image was selected, prompt included.
+        # So does another of its tabs (e.g. "All") where the same image was already selected: each has
+        # its own copy, and the button changes the one of the tab where it was clicked.
         for name, text in (("README.md", flat(readme).replace("*", "")),
                            ("module docstring", flat(self.mr.__doc__).replace('"', ""))):
             with self.subTest(text=name):
                 self.assertNotIn("Send to buttons then send the clean image", text)
                 self.assertRegex(text, r"After Delete metadata,? the Image Browser's Send to buttons send the clean "
-                                       r"image; after Batch from Directory,? [^.]*selected again")
+                                       r"image in the Image Browser tab where it was clicked; after Batch from "
+                                       r"Directory, or in another of its tabs \(e\.g\. All\) [^.]*selected again")
+        entry = flat(repo_text("CHANGELOG.md").split("- The Image Browser's **Send to** buttons")[1]
+                     .split("\n- ")[0]).replace("*", "")
+        self.assertIn("in the Image Browser tab where it was clicked", entry)
+        self.assertRegex(entry, r"After Batch from Directory, or in another of its tabs \(e\.g\. All\) [^.]*"
+                                r"selected again")
 
     def test_image_browser_click_while_another_image_is_being_cleaned(self):
         # Image A being cleaned (a large PNG: seconds), image B selected and the button clicked

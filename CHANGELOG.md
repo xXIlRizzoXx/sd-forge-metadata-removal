@@ -244,7 +244,11 @@ versioning follows [SemVer](https://semver.org/).
   is now named `.metadata-removal-….tmp`: it was an anonymous `tmpXXXXXXXX.png` that the Image
   Browser listed and that every later *Batch from Directory* run reported as an error. On
   Windows, in a folder so deep that the path would reach 260 characters, it gets a short name
-  (e.g. `.1a2b.tmp`): with long paths off, an image that can be opened there can be cleaned too.
+  (e.g. `.1a2b.tmp`): with long paths off, an image that can be opened there can be cleaned too, as
+  long as the path of its clean file also stays under 260 characters (the suffix of a copy, or its
+  folder inside the dedicated one, can make it longer): if not, *Batch from Directory* and the
+  Image Browser button now say so (they gave the bare system error, or only "see console"), and
+  the original is left as it is.
 - Two operations running **at the same time** (e.g. an Image Browser click during a *Batch
   from Directory* run, or a *PNG Info* click and an upload) no longer pick the same free name
   in the dedicated folder: one clean copy replaced the other, and a message could name a file
@@ -420,10 +424,11 @@ versioning follows [SemVer](https://semver.org/).
   overwritten)." until the image was selected again. It now says "Nothing found in the image."
   until then (the Image Browser then shows "parameters" and "None" for the clean image).
 - The Image Browser's **Send to** buttons (*Send to extras*, *Send to img2img*, …) send the clean
-  image after **Delete metadata** in overwrite mode: until the image was selected again they
-  sent the copy made when it was selected, and *Extras* wrote its prompt into the new file.
-  After *Batch from Directory* an image already selected there must still be selected again
-  first. The Image Browser also reads the image's information again after the button: with a
+  image after **Delete metadata** in overwrite mode, in the Image Browser tab where it was
+  clicked: until the image was selected again they sent the copy made when it was selected, and
+  *Extras* wrote its prompt into the new file. After *Batch from Directory*, or in another of its
+  tabs (e.g. *All*) where the same image was already selected, the image must still be selected
+  again first. The Image Browser also reads the image's information again after the button: with a
   `.txt` of the same name next to the image, *Generation Info* can show the text of that file.
 - The Image Browser **Delete metadata** button on an image in a format it does not clean (e.g.
   AVIF, SVG, a video) now says the image was NOT cleaned: it answered "Select a supported image

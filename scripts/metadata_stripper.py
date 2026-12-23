@@ -71,8 +71,9 @@ What it adds:
          its dated subfolders). Images in a format it cannot clean
          (AVIF, JXL, HEIF), videos (only auto-clean cleans one: a Wan video, on Forge Neo)
          and folders it cannot read are listed in the summary, an image it cannot open (e.g.
-         a path too long for Windows) among the errors; every file the summary names (e.g. an
-         image that failed or still holds metadata) is named with its subfolder (all of them in the console). The
+         a path too long for Windows) or whose clean copy would have such a path among the
+         errors; every file the summary names (e.g. an image that failed or still holds
+         metadata) is named with its subfolder (all of them in the console). The
          summary and every other final message name the folder; one folder at a time (a
          click while a folder is still being cleaned starts nothing and says so, also as a
          pop-up; a summary appears only in the browser tab that started its run).
@@ -135,8 +136,9 @@ three modes (an unknown value counts as the default):
     <name>.txt next to an image that still holds the prompt (the web UI's "save_txt" file)
     is reported, never deleted (through a file symlink, also the one next to the image it
     points to). After "Delete metadata" the Image Browser's "Send to" buttons send the clean
-    image; after Batch from Directory an image already selected there must be selected again
-    first (until then they can still send the old copy, prompt included).
+    image in the Image Browser tab where it was clicked; after Batch from Directory, or in
+    another of its tabs (e.g. "All") where the same image was already selected, it must be
+    selected again first (until then they can still send the old copy, prompt included).
     The image keeps its modification date (and on Windows its
     Hidden flag; on Windows an image with permissions of its own, e.g. readable only by you,
     gets those of its folder), a file symlink has the image it points to rewritten (a file in a format
@@ -2985,6 +2987,19 @@ def _has_data(path: str) -> bool:
         return False
 
 
+def _long_path_error(e) -> str:
+    """What to say of an error met while a clean file was written, when it is that its path (the
+    copy's suffix or folder make it longer than the image's) does not fit in Windows' limit; "" for
+    any other error. Windows' own text only says it cannot find a path, about a .tmp file. Only
+    after an error: with long paths on such a file is written."""
+    if os.name == "nt" and isinstance(e, FileNotFoundError):
+        path = e.filename2 or e.filename  # os.replace: the clean file; os.makedirs: its folder
+        if e.winerror == 206 or (isinstance(path, str) and len(os.path.abspath(path)) > 259):
+            return ("the path of its clean file is too long for Windows (its limit is 260 characters "
+                    "with long paths off, its default)")
+    return ""
+
+
 def _clean_into(src: str, out_dir: str, base: str, used):
     """Clean src into out_dir under `base` (a name, or a relative path when the folder
     structure is kept); returns (path, reused).
@@ -3384,8 +3399,9 @@ def _clean_directory(input_dir, recursive, progress):
                 shown = os.path.relpath(os.path.abspath(src), input_abs)
             except ValueError:
                 shown = src
-            errors.append((shown, str(e)))
-            _log(f"Batch from Directory: ERROR on {src}: {e}")
+            why = _long_path_error(e) or str(e)
+            errors.append((shown, why))
+            _log(f"Batch from Directory: ERROR on {src}: {why}")
     linked = [entry for group in linked.values() for entry in group]
     for _shown, path in linked:
         _log(f"Batch from Directory: other names (hard links) of {path} still lead to the old file")
@@ -4009,12 +4025,15 @@ def ib_delete_metadata(img_file_name):
         return box, _msg("<b>Done.</b> " + note + _residual_block(residual)
                          + _sidecar_block(sidecar, os.path.dirname(path))
                          + _hardlink_block(linked), "warn" if residual or sidecar or linked else "info")
-    except Exception:
+    except Exception as e:  # noqa: BLE001
         _log(f"ERROR cleaning from Image Browser: {img_file_name}")
         traceback.print_exc()
         # Named: it can arrive after another image was selected.
         name = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
         what = f" <code>{html.escape(name)}</code>" if name else ""
+        why = _long_path_error(e)
+        if why:
+            return gr.update(), _msg(f"{what.strip()} was NOT cleaned: {why}.", "err")
         return gr.update(), _msg(f"Error while cleaning{what} (see console).", "err")
 
 

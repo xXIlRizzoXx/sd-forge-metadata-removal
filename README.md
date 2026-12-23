@@ -85,7 +85,7 @@ The extension works in **four places**:
      cannot clean (AVIF, JXL, HEIF), videos (only automatic cleaning cleans one, and only a
      Wan video on Forge Neo) and folders it cannot read are listed in the summary; an image it
      cannot open (e.g. on Windows with long paths off, its default, one whose path has 260
-     characters or more) is listed among the errors;
+     characters or more), or whose clean copy would have such a path, is listed among the errors;
      every file the summary names (e.g. an image that could not be cleaned or that still holds
      metadata) is named with its subfolder, and the console lists all of them. The summary,
      and every other final message of a run (e.g. "No supported images found"), names the
@@ -206,8 +206,9 @@ modes**:
   with the same name that holds the prompt (written by the web UI's *save_txt* option) is
   left as it is: the summary and the Image Browser button warn about it (through a file
   symlink, also about the one next to the image it points to). After *Delete metadata* the
-  Image Browser's *Send to* buttons send the clean image; after *Batch from Directory* an image
-  that was already selected in the Image Browser must be selected again first: until then they
+  Image Browser's *Send to* buttons send the clean image in the Image Browser tab where it was
+  clicked; after *Batch from Directory*, or in another of its tabs (e.g. *All*) where the same
+  image was already selected, the image must be selected again first: until then they
   can still send the copy made when it was selected, prompt included. The Image Browser's
   own index (its *EXIF keyword search* and the sorting by parameters) forgets the old
   parameters of the rewritten images, and the text of the rows removed from its database is
