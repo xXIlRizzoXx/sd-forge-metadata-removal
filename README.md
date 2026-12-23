@@ -112,8 +112,9 @@ The extension works in **four places**:
    whatever it is, as when a clean image is selected: that text comes from the `.txt`,
    which is left as it is, not from the image.
    The message below the button names the image it refers to and goes when you select
-   another one; an image in a format it cannot clean (e.g. AVIF) is left as it is, and the
-   message says so. One image is cleaned at a time: a click while another image is still
+   another one; an image in a format it cannot clean (e.g. AVIF), or refused for another
+   reason (e.g. a 16-bit colour TIFF), is left as it is, and the message says why. One image
+   is cleaned at a time: a click while another image is still
    being cleaned (e.g. a large PNG) starts nothing and says that the selected image was NOT
    cleaned, also as a pop-up; a click again on the image being cleaned says that it is still
    being cleaned. The message of the image being cleaned appears only in the browser tab where
@@ -217,9 +218,10 @@ modes**:
   left as it is: the summary and the Image Browser button warn about it (through a file
   symlink, also about the one next to the image it points to). When *Delete metadata* or
   *Batch from Directory* ends, the images selected in the tabs of the Image Browser are loaded
-  again, so its *Send to* buttons send the clean image. This happens only in the browser tab where
-  the cleaning was started: in another one an image that was already selected must be selected again
-  first (until then, as while the cleaning is still running, they can still send the copy made
+  again, so its *Send to* buttons send the clean image; the *Additional Generation Info* box of
+  those that were overwritten, if shown, says "Nothing found in the image." in every tab. This
+  happens only in the browser tab where the cleaning was started: in another one an image that
+  was already selected must be selected again first (until then, as while the cleaning is still running, they can still send the copy made
   when it was selected, prompt included). On AUTOMATIC1111 a large image (e.g. 9 MB) may not reach
   the page again: they then send no image, until it is selected again. There, the
   *Generation Info* of a selected image that was overwritten can also stay empty, even with a

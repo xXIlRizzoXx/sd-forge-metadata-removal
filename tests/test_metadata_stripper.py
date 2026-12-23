@@ -3118,7 +3118,7 @@ class CoreCleaning(Base):
                     self.assertEqual(self.mr._read_geninfo(src), "", name)
                     self.assertFalse(self.mr._holds_text(src, SECRET), name)
                     status = self.mr.ib_delete_metadata(src)[1]
-                    self.assertIn("Error while cleaning", status, name)
+                    self.assertRegex(status, r"was NOT cleaned: Image too large .* memory use\.</", name)
                     self.assertIn("Image too large", self.mr.clean_single(src)[0], name)
                     self.assertIn("Image too large", self.mr.clean_batch([src])[0], name)
                 for src in nameless:
@@ -6525,7 +6525,8 @@ class BatchFromDirectory(Base):
                 report = self.mr.clean_directory(os.path.dirname(link), False)
                 self.assertIn("cleaned: 0 — errors: 1", report)
                 self.assertIn(name, report)
-                self.assertNotIn("Done.", self.mr.ib_delete_metadata(link)[1])
+                self.assertRegex(self.mr.ib_delete_metadata(link)[1],
+                                 "<code>s.png</code> was NOT cleaned: .* is in a format that cannot be cleaned here")
                 self.assertTrue(raw(target) == before, f"{name} was rewritten")
                 self.assertTrue(os.path.islink(link))
 
@@ -8964,6 +8965,29 @@ class UploadsAndButtons(Base):
         self.assertTrue(raw(src) == newer)
         self.assertNoSecret(os.path.join(self.mr._extension_dir(), "a.png"))
 
+    def test_image_browser_button_says_why_an_image_is_refused(self):
+        # Batch from Directory named the reason, the button said only "Error while cleaning a.png (see
+        # console)", as for an unexpected error.
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        src = self.path("lib", "a.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        reasons = {name: text for name, text in vars(self.mr).items()
+                   if re.fullmatch(r"_[A-Z0-9_]+_ERROR", name) and isinstance(text, str)}
+        self.assertEqual(set(reasons.values()), set(self.mr._REFUSALS))  # a new reason goes there too
+        self.assertGreater(len(reasons), 15)
+        for name, text in reasons.items():
+            with self.subTest(name), mock.patch.object(self.mr, "strip_file", side_effect=OSError(text)), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                status = self.mr.ib_delete_metadata(src)[1]
+            self.assertIn(f"<code>a.png</code> was NOT cleaned: {html.escape(text.rstrip('.'))}.</", status)
+        # Reasons with a text of their own for each image: a real file for each.
+        frames = [gradient(size=(8, 8)), Image.new("RGB", (8, 8), "red"), Image.new("RGB", (8, 8), "blue")]
+        frames[0].save(src, save_all=True, append_images=frames[1:])
+        with mock.patch.object(self.mr, "_MAX_FRAMES", 2), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            status = self.mr.ib_delete_metadata(src)[1]
+        self.assertIn("<code>a.png</code> was NOT cleaned: Image has too many frames or pages (3 &gt; 2).</", status)
+
     def test_error_without_a_text_of_its_own_says_what_went_wrong(self):
         # Python's MemoryError has no text: an image too big for the free memory was listed as
         # "big.png — " and Single Image showed only "Error: ".
@@ -9851,10 +9875,11 @@ class UploadsAndButtons(Base):
             self.assertEqual(chain[3]["fn"](clean(mode)), update)
         self.assertEqual(chain[3]["fn"](clean(self.mr.MODE_OVERWRITE, broken)), update)
 
-    def image_browser_page(self, in_page=lambda component: True):
+    def image_browser_page(self, in_page=lambda component: True, add=False):
         """The tab of the extension and two tabs of the Image Browser ("t", "all") on a page with
         the web UI's footer. Returns the two tabs' (File Name, hidden image, Generation Info), the
-        button of "t" and that of Batch from Directory. in_page: whether a component is in the page."""
+        button of "t" and that of Batch from Directory. in_page: whether a component is in the page. add:
+        each tab has its «Additional Generation Info» box, given as a fourth component."""
         gr, tabs = forge_stubs.gradio, []
         self.mr.on_ui_tabs()
         parts = forge_stubs.COMPONENTS
@@ -9862,11 +9887,14 @@ class UploadsAndButtons(Base):
         batch = next(c for c in after if c.args == ("Clean metadata",))
         for base in ("t", "all"):
             self.mr._on_after_component(gr.Button("Delete", elem_id=base + "_image_browser_del_img_btn"))
+            boxes = [gr.HTML("<h3>Additional Generation Info</h3>"), gr.HTML()] if add else []
+            for component in boxes:
+                self.mr._on_after_component(component)
             info, name = gr.Textbox(label="Generation Info"), gr.Textbox(label="File Name")
             hidden = gr.Image(elem_id=base + "_image_browser_hidden_image")
             for component in (info, name, hidden):
                 self.mr._on_after_component(component)
-            tabs.append((name, hidden, info))
+            tabs.append((name, hidden, info, *boxes[1:]))
         for i, component in enumerate(parts):
             component._id = i
         context = types.ModuleType("gradio.context")
@@ -9940,6 +9968,40 @@ class UploadsAndButtons(Base):
         self.assertEqual(forget["fn"](*cleaned(src, inside), src, inside), [update, None, update, ""])
         self.assertEqual(first["fn"](src), [None, update])
         self.assertEqual(first["fn"](inside)[1], inside)
+
+    def test_additional_info_of_overwritten_images_goes_in_every_tab(self):
+        # The Image Browser's «Additional Generation Info» box kept the old prompt in the other tabs
+        # after Delete metadata, and in every tab after Batch from Directory.
+        update = {"__type__": "update"}
+        self.opts.image_browser_info_add = False  # as always created by the Image Browser, but hidden
+        tabs, button, _batch = self.image_browser_page(add=True)
+        relay = button.events[0].calls[-1]["outputs"][0].events[0].calls[0]["outputs"][0]
+        self.assertEqual(relay.events[0].calls[0]["outputs"], [t[1] for t in tabs] + [t[2] for t in tabs])
+        self.setUp()
+        self.opts.image_browser_info_add = True
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        tabs, button, batch = self.image_browser_page(add=True)
+        relay = button.events[0].calls[-1]["outputs"][0].events[0].calls[0]["outputs"][0]
+        forget = relay.events[0].calls[0]
+        self.assertEqual(forget["outputs"], [t[i] for i in (1, 2, 3) for t in tabs])
+        src, other = self.path("lib", "a.png"), self.path("lib2", "other.png")
+        broken = self.path("lib", "broken.png")
+        with open(broken, "wb") as fh:
+            fh.write(b"not an image")
+        for path in (src, other):
+            gradient().save(path, pnginfo=png_info(parameters=SECRET))
+        nothing = "<div><p>Nothing found in the image.<p></div>"
+        page = [set(), set(), set()]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            batch.events[0].calls[1]["fn"](os.path.dirname(src), False, page[0])
+            self.assertEqual(forget["fn"](*page, src, src), [None, None, "", "", nothing, nothing])
+            for selected in (other, broken, ""):  # not overwritten, or not clean
+                gradient().save(src, pnginfo=png_info(parameters=SECRET))
+                button.events[0].calls[1]["fn"](src, page[1])
+                self.assertEqual(forget["fn"](*page, src, selected), [None, update, "", update, nothing, update])
+        # A tab without the box: only the others get the text.
+        page[0].add(self.mr._canon(src))
+        self.assertEqual(self.mr._ib_forget_copies(page, src, src, adds=[False, True]), [None, None, "", "", nothing])
 
     def overwrite_page(self):
         """image_browser_page with "overwrite" on. Returns batch(folder, recursive=False, page=None), which
@@ -10109,6 +10171,8 @@ class UploadsAndButtons(Base):
                 self.assertRegex(text, r"When Delete metadata or Batch from Directory ends, the images selected in "
                                        r"the tabs of the Image Browser are loaded again, so its Send to buttons "
                                        r"send the clean image")
+                self.assertRegex(text, r"Additional Generation Info( box)? of (those that were overwritten|the "
+                                       r"rewritten ones), if shown, says \"?Nothing found in the image")
                 self.assertRegex(text, r"in another (one|browser tab) an image (that was )?already selected must "
                                        r"be selected again first")
         entry = flat(repo_text("CHANGELOG.md").split("- The Image Browser's **Send to** buttons")[1]
@@ -10521,6 +10585,38 @@ class UploadsAndButtons(Base):
                 chains = [button.events[0].calls for _, button in self.upload_tabs(version)]
                 self.assertEqual([forge_stubs.api_name(chain[1]) for chain in chains], names)
                 self.assertTrue(all("api_name" not in call for chain in chains for call in chain))
+
+    def test_batch_from_directory_endpoint_takes_the_two_values_of_1_0_0(self):
+        # Forge Neo: the page's set of overwritten images was a third input of the event, and a
+        # call to /clean_directory with the two values listed in /info ended in "event: error"
+        # (Gradio 4 wants a value for every input of the event, a gr.State included).
+        for version in ("3.41.2", "4.40.0"):
+            with self.subTest(gradio=version):
+                self.mr = forge_stubs.load_extension(self.root, gradio_version=version)
+                self.mr.on_ui_tabs()
+                named = [call for call in forge_stubs.LISTENERS
+                         if forge_stubs.api_name(call) not in (None, False)
+                         and forge_stubs.api_name(call).startswith("clean_directory")]
+                batch = [c for c in forge_stubs.COMPONENTS if c.args == ("Clean metadata",)][2]
+                step = batch.events[0].calls[1]
+                self.assertEqual(len(step["inputs"]), 3)  # the button: with the set of its page
+                if version.startswith("3"):  # no named endpoint there
+                    self.assertEqual(named, [])
+                    continue
+                call, = named
+                self.assertEqual(forge_stubs.api_name(call), "clean_directory")
+                self.assertEqual([c.label for c in call["inputs"]], ["Input directory", "Include subfolders"])
+                self.assertEqual((call["inputs"], call["outputs"]), (step["inputs"][:2], step["outputs"]))
+                src = self.path("in", "a.png")
+                gradient().save(src, pnginfo=png_info(parameters=SECRET))
+                self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+                self.mr._IB["wired"] = True
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertIn("cleaned: 1 ", call["fn"](os.path.dirname(src), False))
+                self.assertNoSecret(src)
+        entry = " ".join(repo_text("CHANGELOG.md").split("### Changed")[1].split("### Added")[0].split())
+        self.assertIn("`/ib_delete_metadata` no longer exists", entry)
+        self.assertIn("`/clean_directory` (*Batch from Directory*) stays, with the same two values", entry)
 
     def test_tab_error_of_a_clean_is_escaped_and_logged(self):
         # Single Image and Batch Process: an unexpected error of the clean becomes the message of
@@ -11269,8 +11365,12 @@ class FilePermissions(Base):
                             ("refused at the end", {"_set_permissions": lambda *a: False}),
                             ("not readable", {"_get_permissions": lambda p: None if p.endswith("a.png") else b""})):
             with self.subTest(name), mock.patch.multiple(self.mr, **patch), \
-                    contextlib.redirect_stdout(io.StringIO()):
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 report = self.mr.clean_directory(os.path.dirname(src), False)
+                box, status = self.mr.ib_delete_metadata(src)
+            # The Image Browser button said only "Error while cleaning a.png (see console)".
+            self.assertEqual(box, {"__type__": "update"})
+            self.assertIn(f"<code>a.png</code> was NOT cleaned: {self.mr._PERMISSIONS_ERROR}.", status)
             self.assertIn("cleaned: 0 — errors: 1", report, name)
             self.assertIn("does not let the clean file have the permissions of the original", report)
             self.assertEqual((raw(src), self.access_list(src)), (before, own))

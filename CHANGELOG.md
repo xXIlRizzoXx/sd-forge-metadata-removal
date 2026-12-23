@@ -495,11 +495,17 @@ versioning follows [SemVer](https://semver.org/).
   the selected file was not rewritten (dedicated-folder or copy mode, an error, an unsupported
   image): a JPEG, WEBP or GIF original that still held its prompt looked clean, and the box is
   what the Image Browser's *Send to* buttons paste.
-- The Image Browser **Delete metadata** button in overwrite mode now also refreshes the
-  *Additional Generation Info* box (shown with the Image Browser's *Show Additional Generation
-  Info* setting): it kept showing the whole old prompt after "Done. Metadata removed … (original
-  overwritten)." until the image was selected again. It now says "Nothing found in the image."
+- The Image Browser **Delete metadata** button and **Batch from Directory** in overwrite mode now
+  also refresh the *Additional Generation Info* box (shown with the Image Browser's *Show Additional
+  Generation Info* setting) of the selected images they overwrote, in every tab of the Image Browser:
+  it kept showing the whole old prompt after "Done. Metadata removed … (original overwritten)."
+  until the image was selected again. It now says "Nothing found in the image."
   until then (the Image Browser then shows "parameters" and "None" for the clean image).
+- The Image Browser **Delete metadata** button now says why an image was refused and left as it
+  is, as *Batch from Directory* does (e.g. an image over the size limits; also for the images now
+  refused, such as a 16-bit colour TIFF, one changed while it was being cleaned or, on Windows, one
+  whose permissions cannot be given to the clean file): it said only "Error while cleaning (see
+  console)".
 - The Image Browser's **Send to** buttons (*Send to extras*, *Send to img2img*, …) send the clean
   image after **Delete metadata** and **Batch from Directory** in overwrite mode, in every tab of
   the Image Browser (e.g. also in *All*): until the image was selected again they sent the copy made
@@ -708,6 +714,10 @@ versioning follows [SemVer](https://semver.org/).
   wait.*, and the result goes to the next step of the button, which shows it. The images are
   still cleaned and saved as before. On AUTOMATIC1111 (where the tab now loads, see Fixed)
   these steps are unnamed endpoints and likewise return only that message.
+- The **Image Browser** button on Forge Neo: the API endpoint `/ib_delete_metadata` no longer
+  exists, because the button now cleans in a step that belongs to the page. `/clean_directory`
+  (*Batch from Directory*) stays, with the same two values, and
+  still returns the summary.
 - **Batch from Directory** is disabled when the web UI is launched with
   `--hide-ui-dir-config`, like the web UI's own batch-from-directory features: it could copy
   or rewrite the images of any folder the server can reach. Under this flag the **Image

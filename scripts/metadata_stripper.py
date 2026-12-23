@@ -89,7 +89,8 @@ What it adds:
   3) A "Delete metadata" button inside the Image Browser extension
      (AlUlkesh/stable-diffusion-webui-images-browser), next to "Delete":
      it cleans the currently selected image (one in a format it cannot clean, e.g. AVIF,
-     is left as it is and the message says so). The message names the image and goes
+     or refused for another reason, e.g. a 16-bit colour TIFF, is left as it is and the
+     message says why). The message names the image and goes
      when another image is selected. One image at a time: a click while another image is
      still being cleaned starts nothing and says the selected image was NOT cleaned (also
      as a pop-up; a click again on that image says it is still being cleaned; the message of
@@ -145,9 +146,10 @@ three modes (an unknown value counts as the default):
     <name>.txt next to an image that still holds the prompt (the web UI's "save_txt" file)
     is reported, never deleted (through a file symlink, also the one next to the image it
     points to). When "Delete metadata" or Batch from Directory ends, the images selected in the
-    tabs of the Image Browser are loaded again, so its "Send to" buttons send the clean image;
-    in another browser tab an image already selected must be selected again first (until then
-    they can still send the old copy, prompt included). On AUTOMATIC1111 a large image may not
+    tabs of the Image Browser are loaded again, so its "Send to" buttons send the clean image,
+    and the "Additional Generation Info" of the rewritten ones, if shown, says "Nothing found in
+    the image."; in another browser tab an image already selected must be selected again first
+    (until then they can still send the old copy, prompt included). On AUTOMATIC1111 a large image may not
     reach the page again (they then send no image, until it is selected again), and the
     "Generation Info" of a rewritten image can stay empty, even with a .txt next to it: select
     another image, then this one again. The images that were not rewritten stay as they are.
@@ -400,6 +402,7 @@ _MAX_ANIM_TOTAL_PIXELS = 256 * 1024 * 1024  # ~268 Mpx total (~1 GB in RGBA)
 _MAX_IMAGE_PIXELS = 256 * 1024 * 1024       # ~268 Mpx: above the web UIs' grid limits (100/200 MP)
 _BUDGET_ERROR = ("Image exceeds the total-pixel safety budget: about 268 megapixels summed over "
                  "all its frames or pages.")
+_FRAMES_ERROR = "Image has too many frames or pages"
 
 
 def _pixel_cap() -> int:
@@ -543,6 +546,7 @@ _PSD_ERROR = ("Photoshop file (PSD), whatever its name says: rewritten here it w
 _FRAME_SIZES_ERROR = ("file with several pictures of different sizes (e.g. a HEIC file with more than one photo): "
                       "they cannot be written as the frames of one animation without cropping some, so it is left "
                       "as it is")
+_FORMAT_ERROR = "is in a format that cannot be cleaned here"  # after the name of the file
 
 
 def _tiff_depth_lost(im: Image.Image) -> bool:
@@ -633,7 +637,7 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng:
     """
     n = getattr(im, "n_frames", 1)
     if n > _MAX_FRAMES:
-        raise ValueError(f"Image has too many frames or pages ({n} > {_MAX_FRAMES}).")
+        raise ValueError(f"{_FRAMES_ERROR} ({n} > {_MAX_FRAMES}).")
     frames, durations = [], []
     budget = _MAX_ANIM_TOTAL_PIXELS
     # Every frame of these formats is as big as the canvas (a GIF's can only grow): refused before
@@ -961,7 +965,7 @@ def _decoded_frames(data: bytes):
     with _open_image(io.BytesIO(data)) as im:
         n = getattr(im, "n_frames", 1)
         if n > _MAX_FRAMES:
-            raise ValueError(f"Image has too many frames or pages ({n} > {_MAX_FRAMES}).")
+            raise ValueError(f"{_FRAMES_ERROR} ({n} > {_MAX_FRAMES}).")
         budget = _MAX_ANIM_TOTAL_PIXELS
         for i in range(n):
             im.seek(i)
@@ -1541,7 +1545,7 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
         if im.format not in _FORMAT_EXT and ext not in SUPPORTED_EXTS:
             # Only through a file symlink (overwrite mode) to e.g. an AVIF, HEIC or TGA file: it
             # is not rewritten in another format under its own name.
-            raise OSError(f"{os.path.basename(dst_path)} is in a format that cannot be cleaned here "
+            raise OSError(f"{os.path.basename(dst_path)} {_FORMAT_ERROR} "
                           f"({im.format or 'unknown'}): left as it is")
         for tile in getattr(im, "tile", None) or ():  # (decoder, box, offset, args), until loaded
             if tile[0] == "bmp_rle" and not _bmp_rle_reader_ok() and _bmp_rle_misread(src_path, tile[2], tile[3][1]):
@@ -3622,7 +3626,8 @@ def clean_directory(input_dir, recursive, rewritten=None, progress=gr.Progress()
 
     Where the cleaned files go (the dedicated folder, a clean copy in the same folder, or the
     original overwritten) depends on the Settings. One folder at a time (see _DIR_LOCK).
-    rewritten: the page's set of the images overwritten (see _ib_rewrote), filled here.
+    rewritten: the page's set of the images overwritten (see _ib_rewrote), filled here (None: a call
+    from no page, e.g. through the API).
     """
     if not _DIR_LOCK.acquire(blocking=False):
         return _dir_busy()
@@ -4304,12 +4309,24 @@ def on_ui_tabs():
                     fn=_ui_fn(clean_directory),
                     inputs=[dir_in, dir_recursive, dir_rewritten],
                     outputs=[dir_status],
+                    api_name=False,  # its endpoint is the one below
                 ).then(
                     fn=_ib_signal,
                     inputs=[dir_rewritten],
                     outputs=[dir_done],
                     show_progress="hidden",
                 )
+                if _GRADIO_MAJOR >= 4:
+                    # The API endpoint /clean_directory, for programs: a call must give a value for every
+                    # input of the event, a gr.State included, so it has an event of its own with only the
+                    # two inputs of the function, on a button that is never shown. (Gradio 3 names no
+                    # endpoint by itself.)
+                    gr.Button("", visible=False).click(
+                        fn=clean_directory,
+                        inputs=[dir_in, dir_recursive],
+                        outputs=[dir_status],
+                        api_name="clean_directory",
+                    )
 
     return [(ui_tab, TAB_TITLE, "metadata_removal_tab")]
 
@@ -4351,6 +4368,13 @@ def _in_output_folders(path):
             except (OSError, ValueError):
                 pass
     return False
+
+
+# Why this extension refuses an image, in words of its own: the Image Browser button shows them.
+_REFUSALS = (_BUDGET_ERROR, _FRAMES_ERROR, _FORMAT_ERROR, _FRAME_SIZES_ERROR, _PSD_ERROR, _BMP_RLE_ERROR,
+             _TIFF_DEEP_ERROR, _TIFF_CHANNEL_ERROR, _TIFF_PHOTO_ERROR, _TIFF_SIGN_ERROR, _TIFF_WHITE_ERROR,
+             _APNG_DEEP_ERROR, _APNG_ALPHA_ERROR, _APNG_DURATION_ERROR,
+             _GONE_ERROR, _CHANGED_ERROR, _PERMISSIONS_ERROR)
 
 
 def ib_delete_metadata(img_file_name, rewritten=None):
@@ -4469,10 +4493,10 @@ def ib_delete_metadata(img_file_name, rewritten=None):
         name = os.path.basename(img_file_name) if isinstance(img_file_name, str) else ""
         what = f" <code>{html.escape(name)}</code>" if name else ""
         # Other errors: "see console", which has their traceback.
-        why = (_why(e) if _long_path_error(e) or isinstance(e, MemoryError)
-               or str(e) in (_GONE_ERROR, _CHANGED_ERROR, _PSD_ERROR) else "")
+        why = (_why(e) if _long_path_error(e) or isinstance(e, (MemoryError, _TooLarge))
+               or any(reason in str(e) for reason in _REFUSALS) else "")
         if why:
-            return gr.update(), _msg(f"{what.strip()} was NOT cleaned: {html.escape(why)}.", "err")
+            return gr.update(), _msg(f"{what.strip()} was NOT cleaned: {html.escape(why.rstrip('.'))}.", "err")
         return gr.update(), _msg(f"Error while cleaning{what} (see console).", "err")
 
 
@@ -4549,6 +4573,10 @@ def _ib_show_info(current, result):
     return gr.update()
 
 
+# «Additional Generation Info» of a clean image, until it is selected again.
+_IB_NOTHING_FOUND = "<div><p>Nothing found in the image.<p></div>"
+
+
 def _ib_show_info_add(current, result):
     """_ib_show_info, plus the Image Browser's «Additional Generation Info» HTML box (filled from
     the file when an image is selected, see its option image_browser_info_add): after an
@@ -4561,7 +4589,7 @@ def _ib_show_info_add(current, result):
     if not isinstance(box, str):
         return box, gr.update()
     if not box:
-        return box, "<div><p>Nothing found in the image.<p></div>"
+        return box, _IB_NOTHING_FOUND
     return box, f"<div><p><b>parameters</b></p><p>{html.escape(box).replace(chr(10), '<br>')}</p></div>"
 
 
@@ -4596,18 +4624,20 @@ def _ib_reloadable(name):
                      and not _in_output_folders(name)))
 
 
-def _ib_forget_copies(rewritten, *names):
+def _ib_forget_copies(rewritten, *names, adds=()):
     """After an overwrite, first step for the images selected in the tabs of the Image Browser (see
     _wire_reload): where the file was overwritten and holds nothing to clean any more, the copy made
-    when it was selected and its «Generation Info» leave the page at once, all in one short message.
+    when it was selected and its «Generation Info» leave the page at once, all in one short message, and
+    its «Additional Generation Info» box, if shown, says that nothing was found (see _ib_show_info_add).
     rewritten: the sets of this page's cleaning buttons (see _ib_rewrote), emptied here. An image that
-    no cleaning of this page overwrote keeps both (on Gradio 3 an emptied box can stay empty, see
+    no cleaning of this page overwrote keeps them (on Gradio 3 an emptied box can stay empty, see
     _ib_reload: «Send to img2img» would send an empty prompt). On Gradio 3 the clean
     image can take seconds to arrive, and a large one may never do: meanwhile the «Send to» buttons
     send no image instead of the old one with its prompt. (It is loaded again below, also when its
     value is the same as before: on Forge Neo an image generated since the web UI was started is
-    served from its own path.) Returns the hidden images, then the «Generation Info» boxes."""
-    images, infos, done = [], [], set()
+    served from its own path.) adds: for each name, whether its tab shows the «Additional Generation
+    Info» box. Returns the hidden images, the «Generation Info» boxes, then those boxes."""
+    cleaned, done = [], set()
     for keys in rewritten:
         while keys:  # one by one: a cleaning still running can add to it meanwhile
             done.add(keys.pop())
@@ -4617,9 +4647,10 @@ def _ib_forget_copies(rewritten, *names):
                      and _removable_metadata(name) == [])
         except Exception:  # noqa: BLE001 - loaded again all the same
             clean = False
-        images.append(None if clean else gr.update())
-        infos.append("" if clean else gr.update())
-    return images + infos
+        cleaned.append(clean)
+    return ([None if clean else gr.update() for clean in cleaned]
+            + ["" if clean else gr.update() for clean in cleaned]
+            + [_IB_NOTHING_FOUND if clean else gr.update() for clean, add in zip(cleaned, adds) if add])
 
 
 def _ib_reload(*values):
@@ -4652,8 +4683,9 @@ def _ib_reload(*values):
 
 
 # State to hook the Image Browser components as they are created. "tabs": the «File Name», the
-# hidden image and the «Generation Info» of each of its tabs; "signals": the hidden boxes that
-# change after an overwrite, each with the state that holds the images overwritten (see
+# hidden image, the «Generation Info» and the «Additional Generation Info» (None when the Image
+# Browser's option image_browser_info_add does not show it) of each of its tabs; "signals": the
+# hidden boxes that change after an overwrite, each with the state that holds the images overwritten (see
 # _ib_rewrote); "wired": whether the signals reach a tab of the Image Browser.
 _IB = {"last_base": None, "pending": {}, "tabs": [], "signals": [], "wired": False}
 _DEL_SUFFIX = "_image_browser_del_img_btn"
@@ -4673,19 +4705,21 @@ def _wire_reload():
     def there(component):
         return page.get(component._id) is component
 
-    tabs = [t for t in _IB["tabs"] if all(there(c) for c in t)]
+    tabs = [t for t in _IB["tabs"] if all(there(c) for c in t if c is not None)]
     if not tabs:
         return
     signals = [s for s in _IB["signals"] if all(there(c) for c in s)]
     relay = gr.Textbox(visible=False)  # changes with any signal
     for signal, _ in signals:
         signal.change(fn=lambda value: value, inputs=[signal], outputs=[relay], show_progress="hidden")
-    names, images, infos = (list(column) for column in zip(*tabs))
+    names, images, infos, boxes = (list(column) for column in zip(*tabs))
+    adds = [box is not None for box in boxes]
     sents = [gr.State(None) for _ in tabs]
     # All the sets, not only the one of the signal: of two signals close together the page can drop one.
     sets = [rewritten for _, rewritten in signals]
-    step = relay.change(fn=lambda *values: _ib_forget_copies(values[:len(sets)], *values[len(sets):]),
-                        inputs=sets + names, outputs=images + infos, show_progress="hidden")
+    step = relay.change(fn=lambda *values: _ib_forget_copies(values[:len(sets)], *values[len(sets):], adds=adds),
+                        inputs=sets + names, outputs=images + infos + [box for box in boxes if box is not None],
+                        show_progress="hidden")
     for sent, name, image in zip(sents, names, images):
         # One tab after the other: Gradio 3 sends the image inside the message, and large messages
         # sent together get lost.
@@ -4775,10 +4809,10 @@ def _on_after_component(component, **kwargs):
         if eid.endswith(_HIDDEN_SUFFIX):
             wired = _IB["pending"].get(eid[: -len(_HIDDEN_SUFFIX)], {}).pop("wired", None)
             if wired:
-                last_step, name, info, rewritten = wired
+                last_step, name, info, info_add, rewritten = wired
                 done = gr.Textbox(visible=False)  # changes after an overwrite: see _wire_reload
                 last_step.then(fn=_ib_signal, inputs=[rewritten], outputs=[done], show_progress="hidden")
-                _IB["tabs"].append((name, component, info))
+                _IB["tabs"].append((name, component, info, info_add))
                 _IB["signals"].append((done, rewritten))
             return
 
@@ -4825,7 +4859,10 @@ def _on_after_component(component, **kwargs):
                     inputs=[component, result],
                     outputs=[entry["info"]] + ([entry["info_add"]] if entry["info_add"] is not None else []),
                 )
-                entry["wired"] = (last_step, component, entry["info"], rewritten)  # for the hidden image, created later
+                # For the hidden image, created later. (The Image Browser always creates the HTML box,
+                # in a panel shown only with its option.)
+                shown = getattr(shared.opts, "image_browser_info_add", False)
+                entry["wired"] = (last_step, component, entry["info"], entry["info_add"] if shown else None, rewritten)
                 # Another image selected: the message about the previous one goes.
                 component.change(fn=lambda: "", outputs=[entry["status"]], show_progress="hidden")
             _IB["last_base"] = None  # close the matching window for this tab
