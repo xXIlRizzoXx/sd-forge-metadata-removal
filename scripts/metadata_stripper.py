@@ -92,7 +92,8 @@ What it adds:
      as a pop-up; a click again on that image says it is still being cleaned; the message of
      the image being cleaned appears only in the browser tab that started its cleaning, and
      the console logs "Image Browser: done" when it ends). With --hide-ui-dir-config it
-     cleans only images in the web UI's output folders.
+     cleans only images in the web UI's output folders (when the images root is a whole
+     drive, only the one named «Metadata Removal» there and those set in Settings).
 
   4) A "Remove metadata" button in the PNG Info tab, below the source image: it saves
      an 8-bit PNG of the first frame of the uploaded image as the web UI decoded it (the
@@ -228,7 +229,9 @@ its depth):
   - The pixels: for PNG (also 16-bit colour), lossless WebP and TIFF the rewrite
     is lossless (a 16-bit colour TIFF, which Pillow reads with 8 bits per sample, a 16-bit
     animated PNG, whose frames are rebuilt with 8, a TIFF with an extra channel that Pillow
-    does not read, e.g. a mask saved by a photo editor, a grey TIFF whose values would change
+    does not read, e.g. a mask saved by a photo editor, a TIFF whose first image is a thumbnail
+    of a photo kept in a SubIFD, where Pillow does not look, e.g. a raw photo file renamed .tif,
+    a grey TIFF whose values would change
     sign, i.e. unsigned 32-bit ones from 2147483648 up or negative 8-bit ones, which Pillow
     cannot write, and a multi-page TIFF that mixes float pages
     whose zero is white with pages of other kinds, except 1 to 8-bit grey, are reported as an
@@ -285,7 +288,8 @@ its depth):
     cannot be written as an animation (e.g. on AUTOMATIC1111 an APNG frame, or identical
     frames in a row, of 65.5 s or more, or an animation written as an APNG whose transparency changes where its colours
     do not, e.g. a fade: the image library there would lose that change) is reported as an
-    error and left as it is; only a GIF becomes one clean frame. Animations and multi-page
+    error and left as it is; only a GIF becomes one clean frame (not when the disk or the
+    RAM is full: it is then an error too, and left as it is). Animations and multi-page
     TIFF files with more than 2000 frames or pages, or over about 268 megapixels summed over
     all their frames or pages (e.g. 1024x1024 beyond 256 frames), are refused and left as
     they are.
@@ -437,6 +441,9 @@ _TIFF_DEEP_ERROR = ("16-bit colour TIFF (more than 8 bits per sample): it cannot
                     "without losing its bit depth, so it is left as it is")
 _TIFF_CHANNEL_ERROR = ("TIFF with an extra channel (e.g. a saved mask) that the image library of this web UI does "
                        "not read: it cannot be rewritten here without losing it, so it is left as it is")
+_TIFF_PHOTO_ERROR = ("TIFF that shows a thumbnail and holds the full photo where the image library of this web UI does "
+                     "not read it (e.g. a renamed raw photo file): only the thumbnail could be written, so it is "
+                     "left as it is")
 _TIFF_SIGN_ERROR = ("grayscale TIFF whose values would change sign (unsigned 32-bit ones from 2147483648 up, or "
                     "negative 8-bit ones): the image library of this web UI cannot write them, so it is left "
                     "as it is")
@@ -476,6 +483,17 @@ def _tiff_channel_lost(im: Image.Image) -> bool:
     editor), and the page would be rewritten without it. Which ones depends on its version."""
     try:
         return (im.tag_v2.get(277) or 1) > len(im.getbands())  # SamplesPerPixel of the current page
+    except Exception:
+        return False
+
+
+def _tiff_photo_lost(im: Image.Image) -> bool:
+    """True for a TIFF page that is a reduced version of another image and has images of its own
+    in a SubIFD: a thumbnail with the photo behind it, as raw photo files (TIFF/EP, NEF, DNG) are
+    built. Pillow neither reads nor counts those, so only the thumbnail would be written. In a
+    pyramid the page is the full image (bit 0 of NewSubfileType off): nothing is lost there."""
+    try:
+        return bool((im.tag_v2.get(254) or 0) & 1 and im.tag_v2.get(330))  # NewSubfileType, SubIFDs
     except Exception:
         return False
 
@@ -549,6 +567,8 @@ def _clean_frames(im: Image.Image, keep_mode: bool = False, grey_key=None, apng:
         if budget < 0:
             raise ValueError(_BUDGET_ERROR)
         if keep_mode:
+            if _tiff_photo_lost(im):
+                raise ValueError(_TIFF_PHOTO_ERROR)
             if _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)
             if _tiff_channel_lost(im):
@@ -1299,7 +1319,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
     canvas is cropped to it, as a browser shows it;
     for PNG the rewrite is lossless. A multi-page TIFF keeps every page; a 16-bit colour TIFF
     raises ValueError (Pillow reads it with 8 bits per sample), and so do one with a channel that
-    Pillow does not read (see _tiff_channel_lost), a grey one whose values would change sign (see
+    Pillow does not read (see _tiff_channel_lost), one that holds a thumbnail with the photo
+    behind it (see _tiff_photo_lost), a grey one whose values would change sign (see
     _tiff_sign_lost), an RLE-compressed BMP that Pillow 9.5 misreads (see _bmp_rle_misread) and a
     TIFF that mixes float
     pages whose zero is white with pages it cannot be written with, and a PSD under another name
@@ -1432,6 +1453,8 @@ def strip_file(src_path: str, dst_path: str, ext: str = None) -> bool:
                 size = frames[0].size
                 frames = [f if f.size == size else f.crop((0, 0) + size) for f in frames]
         else:
+            if src_format == "TIFF" and _tiff_photo_lost(im):
+                raise ValueError(_TIFF_PHOTO_ERROR)
             if src_format == "TIFF" and _tiff_depth_lost(im):
                 raise ValueError(_TIFF_DEEP_ERROR)
             if src_format == "TIFF" and _tiff_channel_lost(im):
@@ -2509,10 +2532,24 @@ def _remember_job(enabled: bool, p=None) -> None:
             del known[key]
 
 
+def _job_running() -> bool:
+    """True while the web UI runs a job. Its state alone does not tell: wrap_gradio_call, on both
+    hosts, empties job and job_count at the end of every button it wraps, also while a generation
+    runs (e.g. Agent Scheduler's Save, "Load from" in the Extensions tab). It leaves alone the id
+    of the running task, which the UI, the API and Agent Scheduler set and clear."""
+    state = getattr(shared, "state", None)
+    if getattr(state, "job", None) or getattr(state, "job_count", 0):
+        return True
+    try:
+        from modules import progress
+        return getattr(progress, "current_task", None) is not None
+    except Exception:
+        return False
+
+
 def _running_job_p():
     """The p of the job with auto-clean on that is running, when called from its own thread."""
-    state = getattr(shared, "state", None)
-    if not (getattr(state, "job", None) or getattr(state, "job_count", 0)):
+    if not _job_running():
         return None
     ts, start = _current_job()
     if ts is None or _MR_JOBS.get(ts) != (start, threading.get_ident()) or ts not in _MR_JOB_P:
@@ -2547,8 +2584,7 @@ def _auto_clean_wanted(p, info=None) -> bool:
         return ts in _MR_JOBS or (isinstance(info, str) and any(info in t for t in _MR_UPSCALES.values()))
     # No usable p: only while that very job runs, and only from its own thread (never an
     # unrelated save made at the same time, e.g. by another extension's button).
-    state = getattr(shared, "state", None)
-    if not (getattr(state, "job", None) or getattr(state, "job_count", 0)):
+    if not _job_running():
         return False
     ts, start = _current_job()
     return ts is not None and _MR_JOBS.get(ts) == (start, threading.get_ident())
@@ -4045,7 +4081,8 @@ def on_ui_tabs():
             "hidden in the pixels themselves (a stealth infotext), which is only reported. "
             "PNG, lossless WEBP and TIFF are rewritten losslessly (a 16-bit colour TIFF and a "
             "16-bit animated PNG are left as they are and listed as an error, and so are a TIFF "
-            "with an extra channel that cannot be kept, e.g. a saved mask, a scientific "
+            "with an extra channel that cannot be kept, e.g. a saved mask, one that shows a "
+            "thumbnail and hides the full photo behind it, e.g. a renamed raw file, a scientific "
             "grayscale TIFF whose values cannot be kept and, on "
             "AUTOMATIC1111, an animated PNG that cannot be written back as an animation, e.g. a "
             "fade of its transparency (its see-through parts change where its colours do not) or a "
@@ -4160,8 +4197,17 @@ def _in_output_folders(path):
     """True if the file path lies in the images root or in the folder of an output setting of the
     web UI (also typed through a junction, a symlink or in another letter case: see _canon).
     --hide-ui-dir-config locks all of them on both hosts (their components are hidden, and
-    modules/options.py refuses to set such a setting), so none can be pointed elsewhere."""
-    folders = [_images_root()] + [getattr(shared.opts, key, "") for key in _OUTDIR_KEYS]
+    modules/options.py refuses to set such a setting), so none can be pointed elsewhere.
+    An images root that is a whole drive (the txt2img folder is at the top of a drive)
+    counts only when it is itself set as an output folder: else only «Metadata Removal» in it
+    does, under that name (the flag does not lock the setting that changes it)."""
+    root = _images_root()
+    try:
+        if _is_drive_root(root):
+            root = os.path.join(root, TAB_TITLE)
+    except (OSError, ValueError):
+        root = ""
+    folders = [root] + [getattr(shared.opts, key, "") for key in _OUTDIR_KEYS]
     try:
         canon = _canon(path)
     except (OSError, ValueError):

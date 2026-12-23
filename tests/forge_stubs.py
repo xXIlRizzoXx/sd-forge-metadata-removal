@@ -196,6 +196,8 @@ scripts = types.ModuleType("modules.scripts")
 script_callbacks = types.ModuleType("modules.script_callbacks")
 script_loading = types.ModuleType("modules.script_loading")
 images = types.ModuleType("modules.images")
+progress = types.ModuleType("modules.progress")
+progress.current_task = None  # the id of the generation that is running (UI, API, Agent Scheduler)
 images.FilenameGenerator = FilenameGenerator
 script_loading.loaded_scripts = {}  # script path -> module of every script the web UI loaded
 shared.opts, shared.OptionInfo, shared.state, shared.cmd_opts = OPTS, OptionInfo, STATE, CMD_OPTS
@@ -207,7 +209,7 @@ for _cb in ("on_image_saved", "on_before_image_saved", "on_ui_tabs", "on_ui_sett
             (lambda name: lambda fn: REGISTERED.setdefault(name, []).append(fn))(_cb))
 modules.shared, modules.scripts, modules.script_callbacks = shared, scripts, script_callbacks
 modules.script_loading = script_loading
-modules.images = images
+modules.images, modules.progress = images, progress
 
 
 def load_extension(images_root: str, gradio_version: str = "4.40.0"):
@@ -221,12 +223,14 @@ def load_extension(images_root: str, gradio_version: str = "4.40.0"):
         "modules.script_callbacks": script_callbacks,
         "modules.script_loading": script_loading,
         "modules.images": images,
+        "modules.progress": progress,
     })
     for key in list(vars(OPTS)):
         if key != "_infos":
             delattr(OPTS, key)
     OPTS._infos.clear()
     STATE.job, STATE.job_timestamp, STATE.job_count, STATE.time_start = "", "0", 0, None
+    progress.current_task = None
     shared.cmd_opts = CMD_OPTS
     CMD_OPTS.hide_ui_dir_config = CMD_OPTS.no_gradio_queue = False
     gradio.__version__ = gradio_version

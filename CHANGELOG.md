@@ -23,7 +23,10 @@ versioning follows [SemVer](https://semver.org/).
   each line of *Prompts from file*; on Forge Neo the grid only when grids are saved
   automatically, the default). These copies are clean also when AUTOMATIC1111's *Interrogate
   CLIP* button is clicked while the generation runs, which changes the number that links them
-  to it.
+  to it. The PiD results, SD Upscale's *Save to Extras folder* image and the copy of the init
+  image are clean also when a button that makes the web UI forget the running job is clicked
+  meanwhile (e.g. *Save* in Agent Scheduler's history, or the one that loads the list of
+  available extensions).
 - **Automatic cleaning**: the **JPG copy of large images** (*Save copies of large images
   as JPG*, on by default) no longer keeps the prompt in its EXIF: the web UI is now told
   to write no infotext at all when the checkbox is on. The JPG copy of a large img2img input
@@ -155,6 +158,10 @@ versioning follows [SemVer](https://semver.org/).
   and listed as an error: it was rewritten without that channel and reported as cleaned, so in
   overwrite mode the channel was lost. On AUTOMATIC1111 the first such channel of an RGB image
   is read, and kept.
+- A **TIFF whose first image is a thumbnail of the full photo**, stored where the web UI's image
+  library does not read it (as in a raw photo file, e.g. NEF or DNG, renamed `.tif`), is left as
+  it is and listed as an error: only the thumbnail was written, reported as cleaned, so in
+  overwrite mode the photo was lost. The text at the top of the tab names it too.
 - A **grayscale TIFF whose values would change sign** (scientific data: unsigned 32-bit values
   from 2147483648 up or, on Forge Neo, negative 8-bit values) is left as it is and listed as an
   error: its brightest values came out negative (the negative ones positive), reported as
@@ -692,7 +699,9 @@ versioning follows [SemVer](https://semver.org/).
   or rewrite the images of any folder the server can reach. Under this flag the **Image
   Browser** button likewise cleans only images in the web UI's output folders (the images
   root and the output folders set in Settings): it took any path the browser sent as the
-  selected image.
+  selected image. An images root that is a whole drive (the *txt2img* folder at the top of
+  a drive and *Output directory* empty) does not count as one: only the folder named
+  `Metadata Removal` there does.
 - **Copy mode** no longer replaces an image under the copy's name that holds metadata of its
   own, or whose name differs only in letter case, although the 1.0.0 README said a file under
   the copy's name is always replaced: the clean copy of `photo.jpg` replaced the user's own

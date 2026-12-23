@@ -120,7 +120,9 @@ The extension works in **four places**:
    its cleaning was started (not in another tab, nor after the page was reloaded): click again
    when it appears there, or when the console logs `Image Browser: done`.
    When the web UI is launched with `--hide-ui-dir-config`, it cleans only images in the web
-   UI's output folders (the images root and the output folders set in *Settings*).
+   UI's output folders (the images root and the output folders set in *Settings*). When
+   *Output directory* is empty and the images root is a whole drive (the *txt2img* folder is at
+   the top of it), only the folder named `Metadata Removal` there counts instead of the root.
 
 4. **"Remove metadata" button in the PNG Info tab**
    Below the *Source* image: cleans the uploaded image and offers it as a **clean
@@ -360,6 +362,8 @@ image loses its bit depth (see point 4). Everything below holds for the other to
   are. So are a TIFF with an extra channel that the web UI's image library does not read (e.g. a
   mask or an alpha channel added in a photo editor and saved as an "unspecified" one; on
   AUTOMATIC1111 the first one of an RGB image is read, and kept), which would be lost, a
+  TIFF whose first image is only a thumbnail of the full photo, stored where that library does
+  not read it (as in a raw photo file, e.g. NEF or DNG, renamed `.tif`), a
   grayscale TIFF whose values would change sign (scientific data: unsigned 32-bit values from
   2147483648 up, or negative 8-bit values), which that library cannot write, and a
   multi-page TIFF that mixes floating-point pages whose zero is white with pages of
@@ -570,8 +574,8 @@ publication) and includes several protections:
   to a folder above the scanned one, is not followed. When the web UI is launched with
   `--hide-ui-dir-config`, *Batch from Directory* is disabled, like the web UI's own
   batch-from-directory features, and the Image Browser button cleans only images in the web
-  UI's output folders (the Image Browser's own *Others* tab can still show images of any
-  folder: this flag does not limit it).
+  UI's output folders, never on a whole drive unless it is set as one (the Image Browser's own
+  *Others* tab can still show images of any folder: this flag does not limit it).
 - **No accidental overwrites**: in the dedicated folder, names that already exist
   automatically get a numeric suffix, without deleting pre-existing files, also when
   several operations run at the same time; in the same-folder copy mode an image under the

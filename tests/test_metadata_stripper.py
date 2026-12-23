@@ -25,6 +25,7 @@ import sqlite3
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import tracemalloc
@@ -231,6 +232,37 @@ def tiff_channels(*pages, description=SECRET):
         data += struct.pack("<H", len(entries) // 12) + entries
         link = len(data)
         data += bytes(4)
+    return bytes(data)
+
+
+def tiff_thumbnail(*pages, description=SECRET):
+    """A little-endian, uncompressed 8-bit grey TIFF, one strip per image. pages: (value of
+    NewSubfileType: 1 = a reduced version of another image, 0 = a full one, size, size of the image
+    kept in a SubIFD of the page or None), e.g. a thumbnail with the photo behind it, as raw photo
+    files (TIFF/EP, NEF, DNG) are built."""
+    data = bytearray(b"II*\x00" + bytes(4))
+
+    def add(reduced, size, sub, link):
+        """Append one image, put its offset at link; returns where the offset of the next one goes."""
+        w, h = size
+        strip, desc = len(data), description.encode() + b"\x00"
+        data.extend(bytes(i * 37 % 256 for i in range(w * h)))
+        desc_at = len(data)
+        data.extend(desc + bytes((len(data) + len(desc)) % 2))
+        tags = [(254, 4, 1, reduced), (256, 4, 1, w), (257, 4, 1, h), (258, 3, 1, 8), (259, 3, 1, 1),
+                (262, 3, 1, 1), (270, 2, len(desc), desc_at), (273, 4, 1, strip), (277, 3, 1, 1),
+                (278, 4, 1, h), (279, 4, 1, w * h)] + ([(330, 4, 1, 0)] if sub else [])
+        struct.pack_into("<I", data, link, len(data))
+        data.extend(struct.pack("<H", len(tags)) + b"".join(struct.pack("<HHII", *tag) for tag in tags))
+        following = len(data)
+        data.extend(bytes(4))
+        if sub:
+            add(1 - reduced, sub, None, following - 4)
+        return following
+
+    link = 4
+    for page in pages:
+        link = add(*page, link)
     return bytes(data)
 
 
@@ -1432,6 +1464,9 @@ class CoreCleaning(Base):
                     with Image.open(src) as out:
                         self.assertEqual(out.n_frames, 2)
                     os.remove(src)
+        # The description at the top of the source file promised one clean frame in every case.
+        self.assertRegex(" ".join(self.mr.__doc__.split()),
+                         r"only a GIF becomes one clean frame \([^)]*disk or the RAM is full[^)]*error")
 
     def test_apng_whose_transparency_changes_alone_is_never_flattened_in_silence(self):
         # Pillow 9.5 (AUTOMATIC1111) compares APNG frames by their colours only: a frame that
@@ -1708,6 +1743,45 @@ class CoreCleaning(Base):
                 self.mr.strip_file(src, src)
                 self.assertNoSecret(src)
                 self.assertEqual(pages(src, "RGBA"), before)
+
+    def test_tiff_thumbnail_never_takes_the_place_of_the_photo_behind_it(self):
+        # In a TIFF built as raw photo files are (TIFF/EP, a renamed NEF or DNG) the first image is
+        # a thumbnail and the photo lies in a SubIFD, which Pillow neither reads nor counts: only the
+        # thumbnail was written back, reported as cleaned, so in overwrite mode the photo was gone.
+        small, full = (16, 12), (64, 48)
+        cases = {"photo.tif": [(1, small, full)], "second.tif": [(0, full, None), (1, small, full)],
+                 "photo.jpg": [(1, small, full)]}  # the last one: a TIFF by content
+        for name, content in cases.items():
+            src, data = self.path("raw", name), tiff_thumbnail(*content)
+            with open(src, "wb") as fh:
+                fh.write(data)
+            self.assertEqual([size for _mode, size, _pixels in pages(src)], [page[1] for page in content])
+            for dst in (self.path("raw_out", name), src):  # a copy, then in place
+                with self.subTest(name=name, dst=dst):
+                    with self.assertRaisesRegex(ValueError, "thumbnail"):
+                        self.mr.strip_file(src, dst)
+                    self.assertTrue(raw(src) == data)
+                    self.assertEqual(os.path.exists(dst), dst == src)
+        folder = os.path.dirname(self.path("raw", "photo.tif"))
+        self.assertEqual(sorted(os.listdir(folder)), sorted(cases))  # no temporary file left
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        report = self.mr.clean_directory(folder, False)
+        self.assertIn(f"cleaned: 0 — errors: {len(cases)}", report)
+        self.assertIn("thumbnail", report)
+        self.assertTrue(raw(os.path.join(folder, "photo.tif")) == tiff_thumbnail(*cases["photo.tif"]))
+        # Nothing is lost in these: a pyramid (the full image first, smaller versions of it in the
+        # SubIFD), a thumbnail that is a page beside the photo, a reduced image on its own.
+        for name, content in {"pyramid.tif": [(0, full, small)], "beside.tif": [(0, full, None), (1, small, None)],
+                              "pyramids.tif": [(0, full, small), (0, full, small)],
+                              "alone.tif": [(1, small, None)]}.items():
+            with self.subTest(name=name):
+                src = self.path("whole", name)
+                with open(src, "wb") as fh:
+                    fh.write(tiff_thumbnail(*content))
+                before = pages(src)
+                self.mr.strip_file(src, src)
+                self.assertNoSecret(src)
+                self.assertEqual(pages(src), before)
 
     def test_tiff_whose_zero_is_white_does_not_become_a_negative(self):
         # A 16-bit or float grey TIFF may store white as zero (PhotometricInterpretation 0). Pillow
@@ -3582,6 +3656,47 @@ class AutoClean(Base):
         worker.start()
         worker.join()
         self.assertIn(SECRET_B, raw(path))
+
+    def test_a_host_button_that_resets_the_job_state_does_not_stop_auto_clean(self):
+        # wrap_gradio_call of both hosts ends every button it wraps with job = "" and job_count = 0,
+        # also while a generation runs (Agent Scheduler's Save and Zip, "Load from" in the Extensions
+        # tab): from then on the images saved without the job's p (SD Upscale's "Save to Extras",
+        # PiD, the copy of the init image) kept the prompt, without a warning.
+        task = forge_stubs.progress
+        self.start_job()
+        task.current_task = "task(1)"
+        p, script = self.make_p(True)
+        self.end_job()  # what such a button does: the generation is still running
+        for name, other in (("00000.png", None), ("00001-123-pid.png", types.SimpleNamespace())):
+            path = self.out("extras-images", name)
+            ForgeSave(self.mr)(gradient(), path, other)
+            with self.subTest(name):
+                self.assertNoSecret(path)
+        failed = self.out("extras-images", "00002.png")
+        with mock.patch.object(self.mr, "strip_file", side_effect=OSError("file locked")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ForgeSave(self.mr)(gradient(), failed, None)
+        self.assertEqual(p._mr_failed, [failed])  # listed below the gallery with the job's others
+        # A save from another thread is still not the job's.
+        path = self.out("library", "photo.png")
+        worker = threading.Thread(target=ForgeSave(self.mr), args=(gradient(), path, None))
+        worker.start()
+        worker.join()
+        self.assertIn(SECRET_B, raw(path))
+        # Nor is one made once the generation is over, or on a host without modules.progress.
+        task.current_task = None
+        path = self.out("extras-images", "00003.png")
+        ForgeSave(self.mr)(gradient(), path, None)
+        self.assertIn(SECRET_B, raw(path))
+        with mock.patch.dict(sys.modules, {"modules.progress": None}), \
+                mock.patch.object(forge_stubs.modules, "progress", None):
+            path = self.out("extras-images", "00004.png")
+            ForgeSave(self.mr)(gradient(), path, None)
+            self.assertIn(SECRET_B, raw(path))
+            self.start_job()
+            path = self.out("extras-images", "00005.png")
+            ForgeSave(self.mr)(gradient(), path, None)
+            self.assertNoSecret(path)
 
     def upscale_then_save(self, first_on, upscale_on):
         """txt2img, then the hires-fix Upscale button on one image, then the gallery's Save of
@@ -8262,6 +8377,44 @@ class UploadsAndButtons(Base):
         self.assertIn("was NOT cleaned", self.mr.ib_delete_metadata(src)[1])
         self.assertEqual(raw(src), before)
 
+    def test_image_browser_button_does_not_take_a_whole_drive_for_an_output_folder(self):
+        # With "Output directory" empty (the default) the images root is the folder above the txt2img
+        # one: for an output folder at the top of a drive (/outputs on Linux) that is the whole
+        # drive, and under --hide-ui-dir-config the button cleaned any image on it.
+        src = self.path("private", "holiday.png")
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        before = raw(src)
+        forge_stubs.CMD_OPTS.hide_ui_dir_config = True
+        drive = os.path.splitdrive(os.path.realpath(src))[0] + os.sep
+        # A folder that does not exist: nothing is ever written there (so the dedicated-folder mode,
+        # which would create its folder at the top of the drive, is not tried).
+        renders = os.path.join(drive, "mr-test-renders-that-do-not-exist")
+        self.opts.outdir_samples, self.opts.outdir_txt2img_samples = "", renders
+        self.assertEqual(self.mr._images_root(), drive)
+        for mode in (self.mr.MODE_OVERWRITE, self.mr.MODE_COPY):
+            self.opts.mr_output_mode = mode
+            for path in (src, self.path("private", "nope.png")):  # no hint whether a file exists
+                with self.subTest(mode=mode, path=os.path.basename(path)):
+                    status = self.mr.ib_delete_metadata(path)[1]
+                    self.assertIn("was NOT cleaned", status)
+                    self.assertIn("--hide-ui-dir-config", status)
+        self.assertEqual(raw(src), before)
+        self.assertEqual(os.listdir(os.path.dirname(src)), ["holiday.png"])
+        # The output folder itself and the dedicated folder are still accepted.
+        self.assertTrue(self.mr._in_output_folders(os.path.join(renders, "2026-01-01", "a.png")))
+        self.assertTrue(self.mr._in_output_folders(os.path.join(drive, "Metadata Removal", "a.png")))
+        # The flag does not lock the name of the dedicated folder: it opens no other folder.
+        top = os.path.relpath(os.path.realpath(src), drive).split(os.sep)[0]
+        self.opts.mr_folder_name = top
+        self.assertEqual(self.mr._extension_dir(), os.path.join(drive, top))
+        self.assertFalse(self.mr._in_output_folders(src))
+        # A drive that cannot be looked at is not trusted, one set as "Output directory" is.
+        with mock.patch.object(self.mr, "_is_drive_root", side_effect=OSError("not ready")):
+            self.assertFalse(self.mr._in_output_folders(src))
+            self.assertTrue(self.mr._in_output_folders(os.path.join(renders, "a.png")))
+        self.opts.outdir_samples = drive
+        self.assertTrue(self.mr._in_output_folders(src))
+
     def test_image_browser_error_message_names_the_image(self):
         # "Error while cleaning (see console)." named no image: arriving after another image was
         # selected, it read as that image's failure, while the one clicked kept its prompt.
@@ -11520,6 +11673,7 @@ class PublicTexts(Base):
         text = " ".join(intro.args[0].split())
         for part in ("a 16-bit colour TIFF and a 16-bit animated PNG are left as they are and listed as an error",
                      "a TIFF with an extra channel that cannot be kept",
+                     "one that shows a thumbnail and hides the full photo behind it",
                      "a scientific grayscale TIFF whose values cannot be kept",
                      "The colour profile (ICC) is removed too"):
             self.assertIn(part, text)
