@@ -148,8 +148,9 @@ three modes (an unknown value counts as the default):
     tabs of the Image Browser are loaded again, so its "Send to" buttons send the clean image;
     in another browser tab an image already selected must be selected again first (until then
     they can still send the old copy, prompt included). On AUTOMATIC1111 a large image may not
-    reach the page again (they then send no image), and the "Generation Info" of a clean image
-    can stay empty, even with a .txt next to it: both until the image is selected again.
+    reach the page again (they then send no image, until it is selected again), and the
+    "Generation Info" of a rewritten image can stay empty, even with a .txt next to it: select
+    another image, then this one again. The images that were not rewritten stay as they are.
     The image keeps its modification date (and on Windows its Hidden flag) and its permissions
     (on Windows, one whose permissions cannot be given to the clean file, e.g. on some network
     drives, is reported as an error and left as it is), a file symlink has the image it points
@@ -3616,17 +3617,18 @@ def _dir_start():
     return _dir_busy()
 
 
-def clean_directory(input_dir, recursive, progress=gr.Progress()):
+def clean_directory(input_dir, recursive, rewritten=None, progress=gr.Progress()):
     """Batch from Directory: clean every image in a folder on disk.
 
     Where the cleaned files go (the dedicated folder, a clean copy in the same folder, or the
     original overwritten) depends on the Settings. One folder at a time (see _DIR_LOCK).
+    rewritten: the page's set of the images overwritten (see _ib_rewrote), filled here.
     """
     if not _DIR_LOCK.acquire(blocking=False):
         return _dir_busy()
     _DIR_ENDED[0], failed = False, True
     try:
-        result = _clean_directory(input_dir, recursive, progress)
+        result = _clean_directory(input_dir, recursive, progress, rewritten)
         failed = False
         return result
     finally:
@@ -3636,7 +3638,7 @@ def clean_directory(input_dir, recursive, progress=gr.Progress()):
         _DIR_LOCK.release()
 
 
-def _clean_directory(input_dir, recursive, progress):
+def _clean_directory(input_dir, recursive, progress, page_rewritten=None):
     # A web UI launched with --hide-ui-dir-config forbids working on the server's folders from
     # the UI (its own batch-from-directory features refuse too). Checked first, so that not even
     # the existence of a folder can be probed.
@@ -3777,6 +3779,8 @@ def _clean_directory(input_dir, recursive, progress):
                     old = _dir_id(dst) if mode == MODE_OVERWRITE else None  # the file before its rewrite
                     shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
                     rewrote = strip_file(src, dst) is not False  # False: left as it is (clean already)
+                    if rewrote and mode == MODE_OVERWRITE:
+                        _ib_rewrote(page_rewritten, dst)
                     if not _has_data(dst):
                         raise OSError(_NOT_WRITTEN)
                     used.add(real)
@@ -4287,7 +4291,8 @@ def on_ui_tabs():
                 dir_btn = gr.Button("Clean metadata", variant="primary")
                 dir_status = gr.HTML()
                 dir_done = gr.Textbox(visible=False)  # changes after an overwrite: see _wire_reload
-                _IB["signals"].append(dir_done)
+                dir_rewritten = gr.State(set())  # the images overwritten: see _ib_rewrote
+                _IB["signals"].append((dir_done, dir_rewritten))
                 dir_btn.click(
                     # Immediate feedback + visible box: this gives Gradio's progress bar
                     # somewhere to draw (on an empty HTML it isn't visible and it looks
@@ -4297,10 +4302,11 @@ def on_ui_tabs():
                     outputs=[dir_status],
                 ).then(
                     fn=_ui_fn(clean_directory),
-                    inputs=[dir_in, dir_recursive],
+                    inputs=[dir_in, dir_recursive, dir_rewritten],
                     outputs=[dir_status],
                 ).then(
-                    fn=_dir_signal,
+                    fn=_ib_signal,
+                    inputs=[dir_rewritten],
                     outputs=[dir_done],
                     show_progress="hidden",
                 )
@@ -4347,7 +4353,7 @@ def _in_output_folders(path):
     return False
 
 
-def ib_delete_metadata(img_file_name):
+def ib_delete_metadata(img_file_name, rewritten=None):
     """Clean the image selected in the Image Browser according to the Settings.
 
     Returns TWO values: the parameters text for the «Generation Info» box (emptied only when
@@ -4356,7 +4362,8 @@ def ib_delete_metadata(img_file_name):
     copy was made or nothing was cleaned: the Image Browser read it from the file, e.g. from the
     EXIF of a JPEG, which this function cannot read back) and a confirmation HTML message
     to show below the button — so the action is visible even when the original stays
-    intact (e.g. dedicated-folder mode)."""
+    intact (e.g. dedicated-folder mode). rewritten: the page's set of the images overwritten
+    (see _ib_rewrote), filled here."""
     try:
         path = img_file_name
         if not path:
@@ -4430,6 +4437,10 @@ def ib_delete_metadata(img_file_name):
                                          "err")
             shared_file = mode == MODE_OVERWRITE and _has_other_names(dst)
             rewrote = strip_file(path, dst) is not False  # False: left as it is (clean already)
+            if mode == MODE_OVERWRITE:
+                # Also when it was clean already: this click empties its «Generation Info», and the
+                # copy in the page can be older than a cleaning made elsewhere.
+                _ib_rewrote(rewritten, dst)
             if not _has_data(dst):
                 raise OSError(_NOT_WRITTEN)
             linked = [os.path.basename(path)] if shared_file and rewrote else []
@@ -4511,14 +4522,15 @@ def _ib_start(img_file_name):
     return _ib_busy(img_file_name, toast=True)
 
 
-def _ib_clean(img_file_name):
+def _ib_clean(img_file_name, rewritten=None):
     """Image Browser button, cleaning step: the message, and the new «Generation Info» together
-    with the file it belongs to (kept for the last step). One image at a time (see _IB_LOCK)."""
+    with the file it belongs to (kept for the last step). One image at a time (see _IB_LOCK).
+    rewritten: as in ib_delete_metadata."""
     if not _IB_LOCK.acquire(blocking=False):
         return None, _ib_busy(img_file_name)
     try:
         _IB_RUNNING[0] = img_file_name if isinstance(img_file_name, str) else ""
-        box, msg = ib_delete_metadata(img_file_name)
+        box, msg = ib_delete_metadata(img_file_name, rewritten)
     finally:
         _IB_RUNNING[0] = ""
         _IB_LOCK.release()
@@ -4553,16 +4565,27 @@ def _ib_show_info_add(current, result):
     return box, f"<div><p><b>parameters</b></p><p>{html.escape(box).replace(chr(10), '<br>')}</p></div>"
 
 
-def _dir_signal():
-    """Batch from Directory, last step: a new value for the hidden box that has the images selected
-    in the Image Browser loaded again (see _wire_reload), when the originals are overwritten."""
-    return str(time.time()) if _output_settings()[0] == MODE_OVERWRITE else gr.update()
+def _ib_rewrote(rewritten, path):
+    """Note in rewritten that the image at path was overwritten, for _ib_forget_copies: its resolved
+    path and its file id, so that the same image is recognized under another way to write its path.
+
+    rewritten is the set of a gr.State of the button that cleans: each page of the browser has its
+    own, so a cleaning started in one page never answers for another one. The cleaning fills it in
+    place, one image at a time: what was overwritten counts also when the cleaning then stops with an
+    error. Without tabs of the Image Browser in the page nobody would empty it: nothing is noted."""
+    if rewritten is None or not _IB["wired"]:
+        return
+    try:
+        rewritten.update(key for key in (_canon(path), _dir_id(path)) if key)
+    except (OSError, ValueError):
+        pass
 
 
-def _ib_signal(result):
-    """Image Browser button, last step: as _dir_signal, when the click overwrote an image."""
-    done = isinstance(result, (list, tuple)) and len(result) == 2 and isinstance(result[1], str)
-    return str(time.time()) if done else gr.update()
+def _ib_signal(rewritten):
+    """Batch from Directory and Image Browser button, last step: a new value for the hidden box that
+    has the images selected in the Image Browser loaded again (see _wire_reload), when the cleaning
+    overwrote an image (see _ib_rewrote)."""
+    return str(time.time()) if rewritten else gr.update()
 
 
 def _ib_reloadable(name):
@@ -4573,18 +4596,25 @@ def _ib_reloadable(name):
                      and not _in_output_folders(name)))
 
 
-def _ib_forget_copies(*names):
+def _ib_forget_copies(rewritten, *names):
     """After an overwrite, first step for the images selected in the tabs of the Image Browser (see
-    _wire_reload): where the file holds nothing to clean any more, the copy made when it was selected
-    and its «Generation Info» leave the page at once, all in one short message. On Gradio 3 the clean
+    _wire_reload): where the file was overwritten and holds nothing to clean any more, the copy made
+    when it was selected and its «Generation Info» leave the page at once, all in one short message.
+    rewritten: the sets of this page's cleaning buttons (see _ib_rewrote), emptied here. An image that
+    no cleaning of this page overwrote keeps both (on Gradio 3 an emptied box can stay empty, see
+    _ib_reload: «Send to img2img» would send an empty prompt). On Gradio 3 the clean
     image can take seconds to arrive, and a large one may never do: meanwhile the «Send to» buttons
     send no image instead of the old one with its prompt. (It is loaded again below, also when its
     value is the same as before: on Forge Neo an image generated since the web UI was started is
     served from its own path.) Returns the hidden images, then the «Generation Info» boxes."""
-    images, infos = [], []
+    images, infos, done = [], [], set()
+    for keys in rewritten:
+        while keys:  # one by one: a cleaning still running can add to it meanwhile
+            done.add(keys.pop())
     for name in names:
         try:
-            clean = _ib_reloadable(name) and _removable_metadata(name) == []
+            clean = (_ib_reloadable(name) and (_canon(name) in done or _dir_id(name) in done)
+                     and _removable_metadata(name) == [])
         except Exception:  # noqa: BLE001 - loaded again all the same
             clean = False
         images.append(None if clean else gr.update())
@@ -4599,8 +4629,9 @@ def _ib_reload(*values):
     «File Name» of each. The last step only corrects a tab where another image was selected, or the
     same one cleaned, after the first. The Image Browser then reads the info again, as when an image
     is selected: without parameters in the image, the text of a .txt with the same name (if any)
-    goes into «Generation Info» (on Gradio 3 that second reading can get lost: the box stays empty
-    until the image is selected again). An image that was not cleaned (_ib_forget_copies left its copy) gives
+    goes into «Generation Info» (on Gradio 3 that second reading can get lost: the box stays empty until
+    another image is selected and then this one again; the same one alone gives the same value, and
+    nothing is read). An image that was not cleaned (_ib_forget_copies left its copy) gives
     the same value: nothing happens in the page. Returns what was sent for each tab, then the hidden
     images."""
     half = len(values) // 2
@@ -4622,8 +4653,9 @@ def _ib_reload(*values):
 
 # State to hook the Image Browser components as they are created. "tabs": the «File Name», the
 # hidden image and the «Generation Info» of each of its tabs; "signals": the hidden boxes that
-# change after an overwrite.
-_IB = {"last_base": None, "pending": {}, "tabs": [], "signals": []}
+# change after an overwrite, each with the state that holds the images overwritten (see
+# _ib_rewrote); "wired": whether the signals reach a tab of the Image Browser.
+_IB = {"last_base": None, "pending": {}, "tabs": [], "signals": [], "wired": False}
 _DEL_SUFFIX = "_image_browser_del_img_btn"
 _HIDDEN_SUFFIX = "_image_browser_hidden_image"
 
@@ -4644,20 +4676,23 @@ def _wire_reload():
     tabs = [t for t in _IB["tabs"] if all(there(c) for c in t)]
     if not tabs:
         return
-    signals = [s for s in _IB["signals"] if there(s)]
+    signals = [s for s in _IB["signals"] if all(there(c) for c in s)]
     relay = gr.Textbox(visible=False)  # changes with any signal
-    for signal in signals:
+    for signal, _ in signals:
         signal.change(fn=lambda value: value, inputs=[signal], outputs=[relay], show_progress="hidden")
     names, images, infos = (list(column) for column in zip(*tabs))
     sents = [gr.State(None) for _ in tabs]
-    step = relay.change(fn=_ib_forget_copies, inputs=names, outputs=images + infos, show_progress="hidden")
+    # All the sets, not only the one of the signal: of two signals close together the page can drop one.
+    sets = [rewritten for _, rewritten in signals]
+    step = relay.change(fn=lambda *values: _ib_forget_copies(values[:len(sets)], *values[len(sets):]),
+                        inputs=sets + names, outputs=images + infos, show_progress="hidden")
     for sent, name, image in zip(sents, names, images):
         # One tab after the other: Gradio 3 sends the image inside the message, and large messages
         # sent together get lost.
         step = step.then(fn=lambda now: _ib_reload(None, now), inputs=[name], outputs=[sent, image],
                          show_progress="hidden")
     step.then(fn=_ib_reload, inputs=sents + names, outputs=sents + images, show_progress="hidden")
-    _IB["tabs"], _IB["signals"] = [], []  # wired once
+    _IB["tabs"], _IB["signals"], _IB["wired"] = [], [], True  # wired once
 
 
 def _on_after_component(component, **kwargs):
@@ -4740,11 +4775,11 @@ def _on_after_component(component, **kwargs):
         if eid.endswith(_HIDDEN_SUFFIX):
             wired = _IB["pending"].get(eid[: -len(_HIDDEN_SUFFIX)], {}).pop("wired", None)
             if wired:
-                last_step, name, info, result = wired
+                last_step, name, info, rewritten = wired
                 done = gr.Textbox(visible=False)  # changes after an overwrite: see _wire_reload
-                last_step.then(fn=_ib_signal, inputs=[result], outputs=[done], show_progress="hidden")
+                last_step.then(fn=_ib_signal, inputs=[rewritten], outputs=[done], show_progress="hidden")
                 _IB["tabs"].append((name, component, info))
-                _IB["signals"].append(done)
+                _IB["signals"].append((done, rewritten))
             return
 
         if eid == "footer":
@@ -4772,6 +4807,7 @@ def _on_after_component(component, **kwargs):
             # "File Name" is the last of the three: now we wire the button.
             if entry["button"] is not None and entry["info"] is not None:
                 result = gr.State(None)  # [cleaned file, its new «Generation Info»] of the last click
+                rewritten = gr.State(set())  # the images overwritten: see _ib_rewrote
                 last_step = entry["button"].click(
                     # Immediate "in progress" feedback: the box becomes visible and Gradio
                     # draws the loading animation on it while it works. (A click while an
@@ -4781,7 +4817,7 @@ def _on_after_component(component, **kwargs):
                     outputs=[entry["status"]],
                 ).then(
                     fn=_ib_clean,
-                    inputs=[component],
+                    inputs=[component, rewritten],
                     outputs=[result, entry["status"]],
                 ).then(
                     # Reads «File Name» again: the user may have selected another image meanwhile.
@@ -4789,7 +4825,7 @@ def _on_after_component(component, **kwargs):
                     inputs=[component, result],
                     outputs=[entry["info"]] + ([entry["info_add"]] if entry["info_add"] is not None else []),
                 )
-                entry["wired"] = (last_step, component, entry["info"], result)  # for the hidden image, created later
+                entry["wired"] = (last_step, component, entry["info"], rewritten)  # for the hidden image, created later
                 # Another image selected: the message about the previous one goes.
                 component.change(fn=lambda: "", outputs=[entry["status"]], show_progress="hidden")
             _IB["last_base"] = None  # close the matching window for this tab

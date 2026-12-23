@@ -9752,7 +9752,7 @@ class UploadsAndButtons(Base):
         chain = button.events[0].calls
         self.assertEqual(chain[0]["outputs"], [status_html])
         state = chain[1]["outputs"][0]
-        self.assertEqual(chain[1]["inputs"], [name])
+        self.assertIs(chain[1]["inputs"][0], name)
         self.assertEqual(chain[1]["outputs"], [state, status_html])
         self.assertEqual(chain[2]["inputs"], [name, state])
         self.assertEqual(chain[2]["outputs"], [info])
@@ -9815,6 +9815,9 @@ class UploadsAndButtons(Base):
         gr = forge_stubs.gradio
         button, _status, info, name = self.image_browser_tab()
         chain = button.events[0].calls
+        rewritten = chain[1]["inputs"][1]
+        self.assertEqual(chain[1]["inputs"][0], name)
+        self.assertEqual(rewritten.value, set())
         self.assertEqual(len(chain), 3)  # without that component: as before
         self.mr._on_after_component(gr.Image(elem_id="other_image_browser_hidden_image"))  # not this tab's
         self.mr._on_after_component(gr.Textbox(label="File Name"))  # an unrelated component
@@ -9822,8 +9825,8 @@ class UploadsAndButtons(Base):
         self.mr._on_after_component(gr.Image(elem_id="t_image_browser_hidden_image"))
         self.assertEqual(len(chain), 4)
         self.assertEqual(chain[2]["outputs"], [info])
-        self.assertEqual(chain[3]["inputs"], [chain[1]["outputs"][0]])
-        self.assertEqual(self.mr._IB["signals"], chain[3]["outputs"])
+        self.assertEqual(chain[3]["inputs"], [rewritten])
+        self.assertEqual(self.mr._IB["signals"], [(chain[3]["outputs"][0], rewritten)])
         update = {"__type__": "update"}
         src, broken = self.path("lib", "a.png"), self.path("lib", "broken.png")
         with open(broken, "wb") as fh:
@@ -9832,12 +9835,18 @@ class UploadsAndButtons(Base):
         def clean(mode, path=src):
             gradient().save(src, pnginfo=png_info(parameters=SECRET))
             self.opts.mr_output_mode = mode
+            page = set()  # as Gradio: the value of the state in this page, the same object at every step
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                return chain[1]["fn"](path)[0]
+                chain[1]["fn"](path, page)
+            return page
 
+        # Without tabs of the Image Browser wired nothing would empty the set: it does not grow.
+        self.assertEqual(clean(self.mr.MODE_OVERWRITE), set())
+        self.mr._IB["wired"] = True
         self.assertIsInstance(chain[3]["fn"](clean(self.mr.MODE_OVERWRITE)), str)
         self.assertNoSecret(src)
-        self.assertEqual(chain[3]["fn"](None), update)  # a click while another clean was running
+        with self.mr._IB_LOCK:  # a click while another clean is running
+            self.assertEqual(chain[3]["fn"](clean(self.mr.MODE_OVERWRITE)), update)
         for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY):  # the selected original keeps its prompt
             self.assertEqual(chain[3]["fn"](clean(mode)), update)
         self.assertEqual(chain[3]["fn"](clean(self.mr.MODE_OVERWRITE, broken)), update)
@@ -9880,7 +9889,12 @@ class UploadsAndButtons(Base):
         event, = relays[0].events
         forget, first, second, last = event.calls
         names, images, infos = (list(column) for column in zip(*tabs))
-        self.assertEqual((forget["inputs"], forget["outputs"]), (names, images + infos))
+        # First the sets of the images overwritten: that of the batch, then one for each button.
+        sets = forget["inputs"][:3]
+        self.assertEqual((forget["inputs"][3:], forget["outputs"]), (names, images + infos))
+        for chain, rewritten in ((batch.events[0].calls, sets[0]), (button.events[0].calls, sets[1])):
+            self.assertIs(chain[1]["inputs"][-1], rewritten)
+            self.assertEqual(chain[-1]["inputs"], [rewritten])
         for step, name, image in zip((first, second), names, images):
             self.assertEqual((step["inputs"], step["outputs"][1:]), ([name], [image]))
         sents = [first["outputs"][0], second["outputs"][0]]
@@ -9888,18 +9902,18 @@ class UploadsAndButtons(Base):
         src, other = self.path("lib", "a.png"), self.path("lib", "other.png")
         for image in (src, other):
             gradient().save(image, pnginfo=png_info(parameters=SECRET))
-        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY):  # the originals are left as they are
-            self.opts.mr_output_mode = mode
-            self.assertEqual(self.mr._dir_signal(), update)
         self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
-        self.assertIsInstance(self.mr._dir_signal(), str)
         before = first["fn"](src)[0]
+        page = [set(), set(), set()]
         with contextlib.redirect_stdout(io.StringIO()):
-            self.mr._ib_clean(src)
+            self.mr._ib_clean(src, page[1])
         self.assertNoSecret(src)
         # The copy of the cleaned image and its box leave the page at once: a large image can take
         # seconds to arrive on Gradio 3, or never do. The other image, not cleaned, keeps its own.
-        self.assertEqual(forget["fn"](src, other), [None, update, "", update])
+        self.assertEqual(forget["fn"](*page, src, other), [None, update, "", update])
+        # Only once: a later cleaning of another image leaves this one as it is.
+        self.assertEqual(page, [set()] * 3)
+        self.assertEqual(forget["fn"](*page, src, other), [update] * 4)
         sent, image = first["fn"](src)
         self.assertEqual(image, src)
         sent_other, image = second["fn"](other)
@@ -9910,16 +9924,152 @@ class UploadsAndButtons(Base):
         self.assertEqual(last["fn"](sent, sent_other, other, other), [sent_other, sent_other, other, update])
         self.assertEqual(last["fn"](before, sent_other, src, other), [sent, sent_other, src, update])
         # Nothing selected, a file that is gone, a format not cleaned.
+        def cleaned(*paths):
+            page = [set(), set(), set()]
+            for path in paths:
+                self.mr._ib_rewrote(page[0], path)
+            return page
+
         for name in ("", None, self.path("lib", "gone.png"), self.path("lib", "v.mp4")):
-            self.assertEqual(forget["fn"](name, src), [update, None, update, ""])
+            self.assertEqual(forget["fn"](*cleaned(src, name or src), name, src), [update, None, update, ""])
             self.assertEqual(first["fn"](name), [None, update])
         # --hide-ui-dir-config: only images in the output folders, as the button.
         inside = os.path.join(self.root, "in.png")
         gradient().save(inside)
         forge_stubs.CMD_OPTS.hide_ui_dir_config = True
-        self.assertEqual(forget["fn"](src, inside), [update, None, update, ""])
+        self.assertEqual(forget["fn"](*cleaned(src, inside), src, inside), [update, None, update, ""])
         self.assertEqual(first["fn"](src), [None, update])
         self.assertEqual(first["fn"](inside)[1], inside)
+
+    def overwrite_page(self):
+        """image_browser_page with "overwrite" on. Returns batch(folder, recursive=False, page=None), which
+        runs the steps of Batch from Directory as Gradio does (page: the sets of the states of a page,
+        kept from step to step) and gives (the summary, the value of its signal), forget(page, *names) and
+        a new page."""
+        self.opts.mr_output_mode = self.mr.MODE_OVERWRITE
+        _tabs, button, batch = self.image_browser_page()
+        steps = batch.events[0].calls
+        relay = steps[-1]["outputs"][0].events[0].calls[0]["outputs"][0]
+        forget = relay.events[0].calls[0]
+
+        def run(folder, page, recursive=False):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                report = steps[1]["fn"](folder, recursive, page[0])
+            return report, steps[-1]["fn"](page[0])
+
+        return run, lambda page, *names: forget["fn"](*page, *names), lambda: [set(), set(), set()]
+
+    def test_batch_elsewhere_leaves_the_image_selected_in_the_image_browser(self):
+        # On AUTOMATIC1111 every Batch from Directory in overwrite mode, also on another folder or on
+        # one that does not exist, emptied the «Generation Info» of a clean image selected in the Image
+        # Browser (e.g. the text of the .txt next to it), which often stayed empty: «Send to img2img»
+        # sent an empty prompt.
+        update = {"__type__": "update"}
+        batch, forget, new_page = self.overwrite_page()
+        clean, photo = self.path("lib", "clean.png"), self.path("lib2", "photo.jpg")
+        gradient().save(clean)
+        gradient().save(photo, quality=95)
+        elsewhere = self.path("other", "x.png")
+        empty = os.path.dirname(self.path("empty", "x"))
+        page = new_page()
+        for folder, shown in ((os.path.join(self.tmp, "nope"), "not found"), ("", "Please enter"),
+                              (empty, "No supported images found")):
+            with self.subTest(folder=folder):
+                report, signal = batch(folder, page)
+                self.assertIn(shown, report)
+                self.assertEqual(signal, update)  # nothing overwritten: nothing is loaded again
+        # Another folder: its images are overwritten, the selected one keeps its copy and its box.
+        gradient().save(elsewhere, pnginfo=png_info(parameters=SECRET))
+        report, signal = batch(os.path.dirname(elsewhere), page)
+        self.assertIn("cleaned: 1 ", report)
+        self.assertIsInstance(signal, str)
+        self.assertEqual(forget(page, clean, elsewhere), [update, None, update, ""])
+        # Its own folder, but the file (a JPEG clean already) is left as it is.
+        before = raw(photo)
+        report, signal = batch(os.path.dirname(photo), page)
+        self.assertIn("cleaned: 1 ", report)
+        self.assertEqual(raw(photo), before)
+        self.assertEqual(signal, update)
+        self.assertEqual(forget(page, photo, clean), [update] * 4)
+        # The other two modes leave the originals as they are.
+        for mode in (self.mr.MODE_FOLDER, self.mr.MODE_COPY):
+            self.opts.mr_output_mode = mode
+            gradient().save(elsewhere, pnginfo=png_info(parameters=SECRET))
+            self.assertEqual(batch(os.path.dirname(elsewhere), page)[1], update, mode)
+
+    def test_overwritten_image_is_recognized_under_another_way_to_write_its_path(self):
+        # The copy with the prompt must leave the page also when the folder typed in Batch from
+        # Directory is written in another way than the path the Image Browser has.
+        batch, forget, new_page = self.overwrite_page()
+        src = self.path("lib", "sub", "Photo.png")
+        folder = os.path.dirname(src)
+        ways = [os.path.join(folder, "..", "sub"), folder + os.sep]
+        if os.name == "nt":
+            ways += [folder.upper(), folder.replace("\\", "/"), "\\\\?\\" + folder]
+        link = os.path.join(self.tmp, "link")
+        try:
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(folder, link)
+            else:
+                os.symlink(folder, link, target_is_directory=True)
+            ways.append(link)
+        except (OSError, AttributeError):
+            pass
+        for way in ways:
+            with self.subTest(way=way):
+                gradient().save(src, pnginfo=png_info(parameters=SECRET))
+                page = new_page()
+                self.assertIn("cleaned: 1 ", batch(way, page)[0])
+                self.assertEqual(forget(page, src, os.path.join(way, "Photo.png")), [None, None, "", ""])
+        # Where the resolved path does not tell (e.g. macOS keeps the letter case as typed), the file does.
+        gradient().save(src, pnginfo=png_info(parameters=SECRET))
+        page = new_page()
+        with mock.patch.object(self.mr, "_canon", lambda path: path):
+            batch(folder, page)
+            self.assertEqual(forget(page, os.path.join(folder, "..", "sub", "Photo.png"), ""),
+                             [None, {"__type__": "update"}, "", {"__type__": "update"}])
+
+    def test_cleanings_in_two_pages_do_not_answer_for_each_other(self):
+        # Two pages of the web UI open: the images overwritten from one are forgotten there, also when
+        # a cleaning started in the other one ends in between.
+        update = {"__type__": "update"}
+        batch, forget, new_page = self.overwrite_page()
+        a, b = self.path("a", "a.png"), self.path("b", "b.png")
+        for path in (a, b):
+            gradient().save(path, pnginfo=png_info(parameters=SECRET))
+        first, second = new_page(), new_page()
+        self.assertIsInstance(batch(os.path.dirname(a), first)[1], str)
+        self.assertIsInstance(batch(os.path.dirname(b), second)[1], str)
+        self.assertEqual(forget(second, a, b), [update, None, update, ""])
+        self.assertEqual(forget(first, a, b), [None, update, "", update])
+        # Two cleanings close together in one page, of which the page sends one signal: both count.
+        for path in (a, b):
+            gradient().save(path, pnginfo=png_info(parameters=SECRET))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.mr._ib_clean(a, first[1])
+        batch(os.path.dirname(b), first)
+        self.assertEqual(forget(first, a, b), [None, None, "", ""])
+        self.assertEqual(first, [set()] * 3)
+
+    def test_batch_stopped_by_an_error_still_has_its_overwritten_images_loaded_again(self):
+        batch, forget, new_page = self.overwrite_page()
+        done, left = self.path("lib", "a.png"), self.path("lib", "b.png")
+        for path in (done, left):
+            gradient().save(path, pnginfo=png_info(parameters=SECRET))
+        update, page, calls = {"__type__": "update"}, new_page(), []
+
+        def progress(*_args, **_kw):  # the run stops at its second image
+            calls.append(1)
+            if len(calls) > 1:
+                raise RuntimeError("boom")
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                self.mr.clean_directory(os.path.dirname(done), False, page[0], progress)
+        self.assertNoSecret(done)
+        self.assertIsInstance(self.mr._ib_signal(page[0]), str)
+        self.assertEqual(forget(page, done, left), [None, update, "", update])
 
     def test_image_browser_tabs_that_are_not_in_the_page_are_left_out(self):
         # A tab hidden in the Settings is not in the page: an event that names its components breaks it.
@@ -9933,7 +10083,8 @@ class UploadsAndButtons(Base):
                 self.assertEqual(signals(button, batch), wired)
                 if wired[0]:
                     relay, = button.events[0].calls[-1]["outputs"][0].events[0].calls[0]["outputs"]
-                    self.assertEqual(relay.events[0].calls[0]["inputs"], [t[0] for t in tabs[:2 - len(gone)]])
+                    names = [c for c in relay.events[0].calls[0]["inputs"] if c.label == "File Name"]
+                    self.assertEqual(names, [t[0] for t in tabs[:2 - len(gone)]])
 
     def test_docs_say_what_the_image_browser_shows_and_sends_after_an_overwrite(self):
         def flat(text):
@@ -9967,9 +10118,13 @@ class UploadsAndButtons(Base):
         for name, text in (("README.md", flat(readme).replace("*", "")), ("CHANGELOG.md", entry),
                            ("module docstring", flat(self.mr.__doc__).replace('"', ""))):
             with self.subTest(limits_on_automatic1111=name):
+                # Only the images overwritten; and a click on the same image reads nothing again.
+                self.assertNotIn("on another folder", text)
+                self.assertRegex(text, r"another image(, | is selected and )then this one again")
+                self.assertRegex(text, r"not (overwritten|rewritten) (stay as they are|keeps its Generation Info)")
                 # Gradio 3 loses large messages, and the second reading of the image's information.
                 self.assertRegex(text, r"large image (\([^)]*\) )?(on AUTOMATIC1111|may not reach)[^.]*no image")
-                self.assertRegex(text, r"Generation Info[^:]*can (also )?stay empty[^:]*:?[^:]*selected again")
+                self.assertRegex(text, r"Generation Info.*?can (also )?stay empty.*?then this one again")
 
     def test_image_browser_click_while_another_image_is_being_cleaned(self):
         # Image A being cleaned (a large PNG: seconds), image B selected and the button clicked
@@ -9987,11 +10142,11 @@ class UploadsAndButtons(Base):
         running, go_on, got = threading.Event(), threading.Event(), {}
         real = self.mr.ib_delete_metadata
 
-        def paused(path):  # the clean of A stops until released
+        def paused(path, *args):  # the clean of A stops until released
             if path == src_a:
                 running.set()
                 self.assertTrue(go_on.wait(20))
-            return real(path)
+            return real(path, *args)
 
         with mock.patch.object(self.mr, "ib_delete_metadata", paused), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -10043,11 +10198,11 @@ class UploadsAndButtons(Base):
         running, go_on, got = threading.Event(), threading.Event(), {}
         real = self.mr.ib_delete_metadata
 
-        def paused(path):  # the clean of A stops until released
+        def paused(path, *args):  # the clean of A stops until released
             if path == src_a:
                 running.set()
                 self.assertTrue(go_on.wait(20))
-            return real(path)
+            return real(path, *args)
 
         with mock.patch.object(self.mr, "ib_delete_metadata", paused), \
                 contextlib.redirect_stdout(io.StringIO()) as console, contextlib.redirect_stderr(io.StringIO()):
@@ -11397,7 +11552,7 @@ class Settings(Base):
                     after = parts[next(i for i, c in enumerate(parts) if c.label == "Input directory"):]
                     at = next(i for i, c in enumerate(after) if c.args == ("Clean metadata",))
                     button, box = after[at:at + 2]  # the button and the message below it
-                    values = {"Input directory": folder, "Include subfolders": recursive}
+                    values = {"Input directory": folder, "Include subfolders": recursive, None: set()}  # None: a state
                     shown = []
                     for call in button.events[0].calls[:2]:  # the third: see the Image Browser's tests
                         self.assertEqual(call.get("outputs"), [box])
@@ -11417,7 +11572,7 @@ class Settings(Base):
         self.assertEqual([fn for fn in handlers if takes_progress(fn)], [])
         folder = os.path.dirname(self.path("in", "a.png"))
         gradient().save(os.path.join(folder, "a.png"), pnginfo=png_info(parameters=SECRET))
-        clean_dir = handlers[-2]  # Batch from Directory, the last button (its last step: _dir_signal)
+        clean_dir = handlers[-2]  # Batch from Directory, the last button (its last step: _ib_signal)
         self.assertIn("cleaned: 1", clean_dir(folder, False))
         self.assertNoSecret(os.path.join(self.root, "Metadata Removal", "a.png"))
         # Gradio 4 (Forge Neo) has no such check: the progress bar stays.
