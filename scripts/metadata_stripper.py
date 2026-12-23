@@ -25,8 +25,9 @@ What it adds:
      is not written (or kept, if the setting says so), and one left by an earlier
      generation whose image is written over is deleted when it holds the same text (one
      with other generation parameters is only reported), also when "save_txt" was turned
-     off since; one that goes with an older image of the same name in another format,
-     which stays as it was, is kept with it; any other .txt file with
+     off since; while an older image or video has the same name in another format (e.g.
+     123.png or 123.mp4, when the new image is 123.jpg) it is never deleted, only reported
+     (in the console alone when that file holds the same text); any other .txt file with
      the same name (e.g. a training caption) is never deleted (with the setting
      off the sidecar is written as the web UI would, replacing a file with that
      name; next to a Save copy too, but the Zip and the list of files to download do not
@@ -2928,13 +2929,10 @@ def _sidecar_txt(params, path: str) -> None:
 
     With the infotext dropped by _on_before_image_saved the webui writes none. Setting on:
     a .txt the webui still wrote for THIS image (e.g. another extension put the infotext
-    back) is deleted, and so is the one of an earlier generation this image was written over
-    (the same name, "Append an ascending number to the filename" off) when it holds the very
-    infotext of this image; one with other generation parameters is only reported (both also
-    with "save_txt" turned off since). It is left alone when it goes with an older image of that
-    name in another format, which this save did not touch (see _older_image_owns). Any other
-    .txt with that name, such as a caption in a training dataset, is never deleted. Setting
-    off: it is written as the webui would have done (replacing a file with that name)."""
+    back) is deleted; one that was already there under the name of this image is left to
+    _earlier_txt. Any other .txt with that name, such as a caption in a training dataset, is
+    never deleted. Setting off: it is written as the webui would have done (replacing a file
+    with that name)."""
     save_txt = bool(getattr(shared.opts, "save_txt", False))
     # With save_txt off the webui wrote no .txt for this image.
     written = [f"{v}\n" for v in (params.pnginfo or {}).values() if v is not None] if save_txt else []
@@ -2943,26 +2941,19 @@ def _sidecar_txt(params, path: str) -> None:
             # Where the webui writes it: next to image.already_saved_as, on both hosts.
             host = getattr(params.image, "already_saved_as", None) or params.filename
             txt = os.path.splitext(host)[0] + ".txt"
+            if not os.path.isfile(txt):
+                return
+            try:
+                with open(txt, encoding="utf8") as fh:
+                    text = fh.read(1 << 20)
+            except (OSError, UnicodeError):
+                text = None
+            if text in written:
+                _delete_txt(params.p, txt)
             # Not with the "number suffix" action of AUTOMATIC1111: there that .txt goes with the
             # older image, left as it is under that name.
-            stale = os.path.splitext(host)[0] == os.path.splitext(path)[0] and not _older_image_owns(params, txt, path)
-            if stale:
-                dropped = (getattr(params, "_mr_info", None) or {}).values()
-                written += [f"{v}\n" for v in dropped if isinstance(v, str) and "Steps: " in v]
-            if written and os.path.isfile(txt):
-                try:
-                    with open(txt, encoding="utf8") as fh:
-                        content = fh.read(max(len(w) for w in written) + 1)
-                    if content in written:
-                        os.remove(txt)
-                        failed = getattr(params.p, "_mr_failed", None)
-                        if failed and txt in failed:  # reported with an earlier image of the job
-                            failed.remove(txt)
-                except (OSError, UnicodeError):
-                    pass  # reported below if it holds generation parameters
-                if stale and _params_txt(path) and txt not in (getattr(params.p, "_mr_failed", None) or ()):
-                    _auto_clean_failed(params.p, txt, "it holds the generation parameters of an image "
-                                                      "with this name; not deleted")
+            elif os.path.splitext(host)[0] == os.path.splitext(path)[0]:
+                _earlier_txt(params, txt, text)
         elif save_txt and not written:
             infos = getattr(params, "_mr_info", None) or {}
             info = infos.get("parameters")
@@ -2977,15 +2968,74 @@ def _sidecar_txt(params, path: str) -> None:
         pass
 
 
-def _older_image_owns(params, txt: str, path: str) -> bool:
-    """True if a .txt the webui did not write now goes with an older image of the same name in
-    another format (123.png, now that 123.jpg was saved), left as it is by this save. Not when an
-    image this save replaced is the one it was written for: the webui writes the .txt after its
-    image, so it is not older than that image."""
-    prev, sig = getattr(params, "_mr_prev", None), _file_sig(txt)
-    if not prev or path != prev[0] or not sig or (prev[1] and sig[0] >= prev[1][0]):
+def _earlier_txt(params, txt: str, text) -> None:
+    """A .txt with generation parameters that was already there under the name of the image just
+    saved (text: what it holds, None if unreadable). It is deleted only when it holds the very
+    infotext of this image and no other image or video has that name; when one has (123.png or
+    123.mp4 next to the new 123.jpg) the .txt can be the only record of it, and nothing on disk
+    says for which of the two it was written. Whatever stays is said: in the console alone when a
+    file this save did not touch still holds the same text, else as a file not cleaned."""
+    stem = os.path.splitext(txt)[0]
+    if not _params_txt(txt):
+        return  # e.g. a training caption
+    before = getattr(params, "_mr_beside", {}).get(stem)  # None: a name not foreseen before the save
+    now = {f: _file_sig(f) for f in _other_formats(stem, os.path.splitext(params.filename)[1])}
+    # Not what this save wrote too (the JPG copy of a large image).
+    beside = [f for f, sig in now.items() if sig and (before is None or before.get(f) == sig)]
+    owner = next((f for f in beside if text and _holds_text(f, text[:-1])), None)
+    if owner:
+        _log(f"auto-clean: {os.path.basename(txt)} was left as it is: {os.path.basename(owner)}, an "
+             "older file with this name, holds the same generation parameters")
+        return
+    if not beside and text in [f"{v}\n" for v in (getattr(params, "_mr_info", None) or {}).values()]:
+        _delete_txt(params.p, txt)
+        return
+    why = _TXT_KEPT
+    if beside:
+        why = (f"it holds generation parameters, maybe those of {os.path.basename(beside[0])}, an older "
+               "file with this name; not deleted")
+    _txt_failed(params.p, txt, why)
+
+
+_TXT_KEPT = "it holds the generation parameters of an image with this name; not deleted"
+
+
+def _txt_failed(p, txt: str, why: str) -> None:
+    """Report a .txt left with generation parameters, once per job."""
+    if txt not in (getattr(p, "_mr_failed", None) or ()):
+        _auto_clean_failed(p, txt, why)
+
+
+def _delete_txt(p, txt: str) -> None:
+    try:
+        os.remove(txt)
+    except OSError:
+        if _params_txt(txt):
+            _txt_failed(p, txt, _TXT_KEPT)
+        return
+    failed = getattr(p, "_mr_failed", None)
+    if failed and txt in failed:  # reported with an earlier image of the job
+        failed.remove(txt)
+
+
+def _other_formats(stem: str, ext: str) -> list:
+    """The names an image or a video called stem can have in the formats other than ext."""
+    return [stem + e for e in sorted(SUPPORTED_EXTS | _LISTED_EXTS) if e != ext.lower()]
+
+
+def _holds_text(path: str, text: str) -> bool:
+    """True if an image or a video holds text in its metadata, in any of the encodings the webuis
+    write it with (PNG and GIF text, the UTF-16 comment of the EXIF, a video's description)."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if data[:3] == b"GIF":  # its comment is stored in pieces
+            with Image.open(path) as im:
+                data = im.info.get("comment") or b""
+    except Exception:
         return False
-    return any(_file_sig(f) == s for f, s in getattr(params, "_mr_beside", {}).items())
+    return any(text.encode(enc, "surrogatepass" if "utf" in enc else "replace") in data
+               for enc in ("utf-8", "latin-1", "utf-16-be", "utf-16-le"))
 
 
 def _auto_clean_failed(p, path: str, why: str) -> None:
@@ -3066,11 +3116,9 @@ def _on_before_image_saved(params):
             n += 1
         free = f"{base}-{n}{ext}"
     params._mr_prev = (target, _file_sig(target), free)
-    # The images with that name in another format, see _older_image_owns.
-    base, ext = os.path.splitext(target or "")
-    beside = {base + e: _file_sig(base + e) for e in SUPPORTED_EXTS | _UNCLEANABLE_EXTS
-              if base and e != ext.lower()}
-    params._mr_beside = {f: sig for f, sig in beside.items() if sig}
+    # The files with that name in another format, see _earlier_txt.
+    params._mr_beside = {stem: {f: _file_sig(f) for f in _other_formats(stem, ext)}
+                         for stem, ext in (os.path.splitext(f) for f in (target, free) if f)}
 
 
 def _file_sig(path):

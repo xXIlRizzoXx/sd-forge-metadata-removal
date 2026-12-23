@@ -4618,16 +4618,18 @@ class AutoClean(Base):
     def test_sidecar_txt_of_an_older_image_in_a_format_not_rewritten_stays(self):
         # The same with an older image in a format this extension does not rewrite (Forge Neo saves
         # AVIF, JXL and HEIF): its .txt is a user file too. Any file with that name will do here:
-        # Pillow 9.5 cannot write those formats.
+        # Pillow 9.5 cannot write those formats. Without the text in its EXIF (e.g. already clean)
+        # the .txt stays all the same, but it is reported: it is the only place with the prompt.
         self.opts.save_txt = True
         info, other = (f"{SECRET} {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
         for host in ("forge", "a1111"):
-            for ext in (".avif", ".jxl", ".heif"):
+            for ext, held in ((".avif", True), (".jxl", True), (".heif", True), (".avif", False)):
                 for text in (info, other):
-                    with self.subTest(host, ext=ext, same=text == info):
-                        folder = f"{host}{ext}{text == info}"
+                    with self.subTest(host, ext=ext, held=held, same=text == info):
+                        folder = f"{host}{ext}{held}{text == info}"
                         old, new, txt = (self.out(folder, "123" + e) for e in (ext, ".png", ".txt"))
-                        self.write_text(old, "older image")
+                        with open(old, "wb") as fh:
+                            fh.write(b"older image" + (exif_bytes(info) if held else b""))
                         self.write_text(txt, info + "\n")
                         before = raw(old), raw(txt)
                         for path in (old, txt):  # an earlier day
@@ -4639,13 +4641,14 @@ class AutoClean(Base):
                         self.assertNoSecret(new)
                         self.assertTrue(os.path.exists(txt), f"the .txt of 123{ext} was deleted")
                         self.assertTrue((raw(old), raw(txt)) == before)
-                        self.assertEqual((p._mr_failed, processed.comments), ([], ""))
+                        self.assertEqual(p._mr_failed, [] if held else [txt])
+                        self.assertEqual("could NOT be cleaned" in processed.comments, not held)
 
     def test_sidecar_txt_next_to_another_format_is_deleted_when_no_older_image_owns_it(self):
         self.opts.save_txt = True
         info, other = (f"{SECRET} {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
         for host in ("forge", "a1111"):
-            for case in ("image removed by hand", "both formats made again", "JPG copy of a large image"):
+            for case in ("image removed by hand", "JPG copy of a large image"):
                 for text in (info, other):
                     with self.subTest(host, case=case, same=text == info):
                         folder = f"{host}-{case}-{text == info}"
@@ -4655,22 +4658,108 @@ class AutoClean(Base):
                         p, script = self.make_p(False)
                         saver(gradient(), png, p, info=info)
                         os.utime(png, (1_600_000_000, 1_600_000_000))
-                        target = png
-                        if case.startswith("both"):  # the .txt is now the one of the .jpg
-                            saver(gradient(), jpg, p, info=info)
-                            target = jpg
-                        for path, when in ((target, 1_700_000_000), (txt, 1_700_000_001)):
+                        for path, when in ((png, 1_700_000_000), (txt, 1_700_000_001)):
                             os.utime(path, (when, when))
                         if case.startswith("JPG"):
                             os.utime(jpg, (1_700_000_000, 1_700_000_000))
-                        elif case.startswith("image"):
+                        else:
                             os.remove(png)
                         self.assertEqual(self.read_text(txt), info + "\n")
                         p, script = self.make_p(True)
-                        saver(gradient(), target, p, info=text)
-                        self.assertNoSecret(target)
+                        saver(gradient(), png, p, info=text)
+                        self.assertNoSecret(png)
                         self.assertEqual(os.path.exists(txt), text != info)
                         self.assertEqual(p._mr_failed, [] if text == info else [txt])
+
+    def test_sidecar_txt_is_never_deleted_while_another_image_has_its_name(self):
+        # Told by what is on disk, not by dates or by the order of the saves: jpg, png, jpg again;
+        # the JPG copy of a large PNG; Forge Neo's "Number Suffix" (123-1.jpg next to 123-1.png).
+        # Same for an older video of Forge Neo, in the same folder with "Output Directory" set.
+        # Text still inside the older file: only the console says it. Not there (a BMP or "Save
+        # text information about generation parameters" off: the .txt is its only record; or an
+        # image already clean): reported, never silent.
+        info, other = (f"{SECRET} \u00e8 \u57ce {n}\nSteps: 20, Sampler: Euler, Seed: 123" for n in "ab")
+        cases = {  # images of the first job (their formats), options, held by the older image
+            "jpg, png, jpg": ((".jpg", ".png"), {}, True),
+            "JPG copy": ((".png",), {"export_for_4chan": True, "target_side_length": 16}, True),
+            "suffix": ((".png", ".png"), {"save_images_replace_action": "Number Suffix"}, True),
+            "bmp": ((".bmp",), {}, False),
+            "clean png": ((".png",), {}, False),
+            "video": ((".png",), {}, True),
+            "clean video": ((".png",), {}, False)}
+        for host in ("forge", "a1111"):
+            for case, (first, options, held) in cases.items():
+                if case == "suffix" and host == "a1111":
+                    options = {"save_images_replace_action": "Add number suffix"}
+                for text in (info, other):
+                    with self.subTest(host, case=case, same=text == info):
+                        folder = f"{host}-{case}-{text == info}"
+                        self.opts.save_txt = True
+                        with mock.patch.multiple(self.opts, create=True, **{"export_for_4chan": False, **options}):
+                            saver = ForgeSave(self.mr, host)
+                            p, script = self.make_p(False)
+                            for ext in first:
+                                saver(gradient(), self.out(folder, "123" + ext), p, info=info)
+                            self.done(p, script)
+                            if case == "clean png":
+                                gradient().save(self.out(folder, "123.png"))
+                            if case == "bmp":
+                                gradient().convert("RGB").save(self.out(folder, "123.bmp"))
+                            if "video" in case:
+                                os.remove(self.out(folder, "123.png"))
+                                with open(self.out(folder, "123.mp4"), "wb") as fh:
+                                    fh.write(b"\0\0\0\x18ftypisom" + (info.encode("utf8") if held else b""))
+                            before = {f: raw(self.out(folder, f)) for f in os.listdir(self.out(folder))
+                                      if not f.endswith(".jpg")}
+                            self.opts.export_for_4chan = False
+                            p, script = self.make_p(True)
+                            processed = types.SimpleNamespace(images=[], comments="")
+                            console = io.StringIO()
+                            with contextlib.redirect_stdout(console):
+                                for _ in first:
+                                    saver(gradient(), self.out(folder, "123.jpg"), p, info=text)
+                                script.postprocess(p, processed, True)
+                        for name, data in before.items():
+                            self.assertTrue(os.path.exists(self.out(folder, name)), f"{name} was deleted")
+                            self.assertTrue(raw(self.out(folder, name)) == data, name)
+                        self.assertIn("123.txt", before)
+                        self.assertEqual(p._mr_failed, [] if held else [self.out(folder, "123.txt")])
+                        self.assertEqual("could NOT be cleaned" in processed.comments, not held)
+                        self.assertIn("123.txt", console.getvalue())
+
+    def test_sidecar_txt_the_host_wrote_and_that_cannot_be_deleted_is_reported(self):
+        # Another extension puts the infotext back, the web UI writes the .txt again, and the .txt
+        # is locked: it stays, also when an older image has its name, and it is reported once.
+        self.opts.save_txt = True
+        info = f"{SECRET}\nSteps: 20, Sampler: Euler, Seed: 123"
+        remove = os.remove
+
+        def locked(path, *args, **kwargs):
+            if str(path).endswith(".txt"):
+                raise PermissionError(13, "in use", path)
+            return remove(path, *args, **kwargs)
+
+        for older in (False, True):
+            with self.subTest(older_image=older):
+                path = self.out(f"locked-{older}", "123.jpg")
+                txt = path[:-4] + ".txt"
+                if older:
+                    gradient().save(path[:-4] + ".png")
+                p, script = self.make_p(True)
+                params = types.SimpleNamespace(image=gradient(), p=p, filename=path, pnginfo={"parameters": info})
+                self.mr._on_before_image_saved(params)
+                params.pnginfo["parameters"] = info
+                gradient().convert("RGB").save(path)
+                with open(txt, "w", encoding="utf8") as fh:
+                    fh.write(f"{info}\n")
+                processed = types.SimpleNamespace(images=[], comments="")
+                with mock.patch.object(self.mr.os, "remove", locked):
+                    self.mr._on_image_saved(params)
+                    self.mr._on_image_saved(params)
+                script.postprocess(p, processed, True)
+                self.assertTrue(os.path.exists(txt))
+                self.assertEqual(p._mr_failed, [txt])
+                self.assertIn("could NOT be cleaned", processed.comments)
 
     def test_sidecar_txt_of_an_older_image_kept_under_its_name_stays(self):
         # "Number suffix" replace action: the older image stays as it is under its name, and its
