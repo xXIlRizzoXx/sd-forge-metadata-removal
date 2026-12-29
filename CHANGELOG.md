@@ -6,6 +6,8 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-29
+
 ### Fixed
 
 - **Automatic cleaning** now also covers the **X/Y/Z plot grid**, PiD results and SD
@@ -825,4 +827,5 @@ EXIF, XMP, comments) **without altering the pixels**.
 
 - Only **Pillow** (already included in Forge). No extra install.
 
+[1.1.0]: https://github.com/xXIlRizzoXx/sd-forge-metadata-removal/releases/tag/v1.1.0
 [1.0.0]: https://github.com/xXIlRizzoXx/sd-forge-metadata-removal/releases/tag/v1.0.0
