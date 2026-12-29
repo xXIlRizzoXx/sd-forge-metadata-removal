@@ -1,5 +1,7 @@
 # Metadata Removal — extension for Stable Diffusion WebUI Forge (Neo)
 
+> ⚠️ **Version 1.0.0 does not clean AVIF, JXL and HEIF images, and the automatic cleaning skips them without a warning: they keep their prompt and parameters. If you need clean files, save as PNG, JPG or WEBP until the next version.**
+
 Removes **all** metadata from images generated with Stable Diffusion: prompt,
 parameters, model, seed, and any other information the **PNG Info** tab could read
 (including EXIF and XMP for JPEG/WEBP).
