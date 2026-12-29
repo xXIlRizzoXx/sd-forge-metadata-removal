@@ -8034,6 +8034,8 @@ class BatchFromDirectory(Base):
                 with contextlib.redirect_stdout(io.StringIO()) as console:
                     self.assertEqual(self.mr._output_settings()[1], suffix if kept else "_clean")
                 self.assertEqual("too long" in console.getvalue(), not kept)
+                if not kept:  # the unit the limit is counted in, or "éé…" looks shorter than the limit
+                    self.assertIn("over 100 " + ("characters" if os.name == "nt" else "bytes"), console.getvalue())
         self.opts.mr_copy_suffix = pasted
         report = self.mr.clean_directory(folder, False)
         self.assertIn("cleaned: 2 — errors: 0", report)
@@ -8042,7 +8044,7 @@ class BatchFromDirectory(Base):
         # A copy name that is still too long (a long image name): a clear reason, not the system's.
         long_copy = os.path.join(folder, "n" * 250 + "_clean.png")
         taken = self.mr._copy_taken(long_copy, "_clean")
-        self.assertIn("longer than a file name can be", taken)
+        self.assertIn("longer than a file name can be (255 " + ("characters)" if os.name == "nt" else "bytes)"), taken)
         self.assertIn("shorten the copy suffix", taken)
         self.assertIsNone(self.mr._copy_taken(os.path.join(folder, "n" * 245 + "_clean.png"), "_clean"))
 

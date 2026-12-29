@@ -472,7 +472,8 @@ versioning follows [SemVer](https://semver.org/).
   than 100 characters (e.g. a prompt pasted into the box by mistake): every copy failed with
   the system's own error (on Windows "[WinError 123] ..."). An image whose copy name would
   still be longer than a file name can be (255 characters) is not copied, with a message
-  that says so.
+  that says so. (On Linux and macOS both limits count bytes, as the messages say there: an
+  accented letter is two, a Chinese character three.)
 - A **dedicated folder name** Windows cannot create (e.g. `AI:clean`, `clean?`, `NUL`), or that
   no system can create (longer than 255 characters, e.g. a prompt pasted into the box by
   mistake, or the name of a file already in the images root, e.g. one you put there), now

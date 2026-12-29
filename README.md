@@ -512,6 +512,8 @@ are rewritten with the `ffmpeg` the web UI itself needs to create them).
   (`: * ? " < > |`) falls back to `_clean`, and so does one longer than 100 characters
   (e.g. a prompt pasted into the box by mistake). An image whose copy name would still be
   longer than a file name can be (255 characters) is not copied, and the message says so.
+  On Linux and macOS these limits, like the one of the folder name above, count bytes: an
+  accented letter is two, a Chinese or Japanese character three.
 - Also delete the sidecar `.txt` parameters file during automatic cleaning: only the one
   the web UI writes for that image (*save_txt*), also when it was left by an earlier
   generation with the same file name (*Append an ascending number to the filename* off) and

@@ -2210,12 +2210,14 @@ def _output_settings():
         suffix = "_clean"
     elif _name_units(suffix) > _MAX_SUFFIX:
         # e.g. a prompt pasted into the box by mistake: no copy name could hold it (see _copy_taken).
-        _log(f"Copy suffix in Settings too long (over {_MAX_SUFFIX} characters): using '_clean'.")
+        _log(f"Copy suffix in Settings too long (over {_MAX_SUFFIX} {_NAME_UNIT}): using '_clean'.")
         suffix = "_clean"
     return mode, suffix
 
 
-_MAX_SUFFIX = 100  # characters of a copy suffix (a file name holds at most 255)
+_MAX_SUFFIX = 100  # _name_units of a copy suffix (a file name holds at most 255)
+# What _name_units counts, for the messages: an accented letter is two bytes, a Chinese one three.
+_NAME_UNIT = "characters" if os.name == "nt" else "bytes"
 
 
 def _name_units(name: str) -> int:
@@ -2260,8 +2262,8 @@ def _extension_dir():
     cannot write outside the images root. On Windows a name it cannot create (a
     character such as «:» or «?», a device name such as «NUL») falls back to the
     default too, and trailing dots and spaces are dropped as Windows does. On every
-    system so does a name longer than 255 characters or the name of a file already
-    in the images root.
+    system so does a name longer than 255 characters (bytes on Linux and macOS) or the name
+    of a file already in the images root.
     """
     raw = getattr(shared.opts, "mr_folder_name", TAB_TITLE)
     if not isinstance(raw, str):
@@ -2375,7 +2377,7 @@ def _copy_taken(dst: str, suffix: str, listed=None):
     is a file not in it: one made after the scan, e.g. by an Image Browser click meanwhile).
     Also why no copy can be written at dst: its name is longer than a file name can be."""
     if _name_units(os.path.basename(dst)) > 255:  # else the system's own error, e.g. "[WinError 123] ..."
-        return ("its clean copy's name would be longer than a file name can be (255 characters): "
+        return (f"its clean copy's name would be longer than a file name can be (255 {_NAME_UNIT}): "
                 "shorten the copy suffix in Settings → Metadata Removal, or the image's name")
     if not os.path.lexists(dst):
         return None
