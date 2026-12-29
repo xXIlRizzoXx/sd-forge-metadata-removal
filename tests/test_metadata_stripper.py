@@ -480,8 +480,8 @@ def repo_text(*parts):
 
 
 def unreleased(changelog):
-    """The part of CHANGELOG.md above the first released version."""
-    return re.split(r"\n## \[\d", changelog)[0]
+    """The part of CHANGELOG.md above 1.0.0: what changed since then, also once it has its number."""
+    return changelog.split("\n## [1.0.0]")[0]
 
 
 def text_blocks(text):
