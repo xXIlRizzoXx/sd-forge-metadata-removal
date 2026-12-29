@@ -6745,8 +6745,11 @@ class BatchFromDirectory(Base):
         for path in failed:
             self.assertIn(path, console.getvalue())
             self.assertIn(SECRET_B, raw(path))
-        for day in ("2026-09-01", "2026-09-02"):
-            self.assertIn(f"<code>{html.escape(os.path.join(day, 'grid-0000.png'))}</code>", report)
+        # The report names 20 of them, in the order the disk lists them (not by name on Linux).
+        named = [path for path in failed
+                 if f"<code>{html.escape(os.path.relpath(path, os.path.join(self.tmp, 'grids')))}</code>" in report]
+        self.assertEqual(len(named), 20)
+        self.assertIn("… and 2 more", report)
         # A name the console cannot show does not stop the run.
         odd = self.path("grids-猫", "a.png")
         with open(odd, "wb") as fh:
@@ -8023,7 +8026,9 @@ class BatchFromDirectory(Base):
         folder = self.make_folder()
         self.opts.mr_output_mode = self.mr.MODE_COPY
         pasted = "_masterpiece, best quality, " + "a red fox in the snow, " * 12
-        for suffix, kept in ((pasted, False), ("x" * 101, False), ("x" * 100, True), ("é" * 100, True)):
+        # The limit counts what the system counts: characters on Windows, bytes elsewhere ("é" is two).
+        for suffix, kept in ((pasted, False), ("x" * 101, False), ("x" * 100, True), ("é" * 101, False),
+                             ("é" * 100, os.name == "nt"), ("é" * 50, True)):
             with self.subTest(length=len(suffix)):
                 self.opts.mr_copy_suffix = suffix
                 with contextlib.redirect_stdout(io.StringIO()) as console:
@@ -8572,6 +8577,7 @@ class UploadsAndButtons(Base):
         # prompt with a weight ("1.2 red flowers") everything after that dot was taken for an
         # extension and lost, so most of the name went and many uploads shared one short name.
         cut = "00012-3456789-一个女孩1.2 红色的花朵在阳光下" + "红色" * 40
+        cut = cut.encode("utf-8")[:200].decode("utf-8", "ignore")
         named = {"a 1.2 b": "a 1.2 b.png", "a 1.2": "a 1.2.png", cut: cut + ".png",
                  "photo.jpg": "photo.png", "photo.JPEG": "photo.png", "photo.avif": "photo.png",
                  "photo.heic": "photo.png", "photo.jxl": "photo.png", "icon.ico": "icon.png",
