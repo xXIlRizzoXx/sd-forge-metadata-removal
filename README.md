@@ -1,3 +1,13 @@
+<div align="center">
+  <img src="docs/img/cover.jpg" alt="Metadata Removal: removes prompt, parameters, seed, EXIF and XMP from Stable Diffusion images, for Forge Neo and AUTOMATIC1111" width="100%" />
+
+  <br /><br />
+
+  [![Forge Neo](https://img.shields.io/badge/Forge-Neo-7c3aed.svg)](https://github.com/Haoming02/sd-webui-forge-classic)
+  [![AUTOMATIC1111](https://img.shields.io/badge/AUTOMATIC1111-1.10-7c3aed.svg)](https://github.com/AUTOMATIC1111/stable-diffusion-webui)
+  [![License: MIT](https://img.shields.io/badge/license-MIT-a855f7.svg)](LICENSE)
+</div>
+
 # Metadata Removal — extension for Stable Diffusion WebUI Forge (Neo)
 
 Removes **all** metadata from images generated with Stable Diffusion: prompt,
@@ -8,6 +18,16 @@ parameters, model, seed, and any other information the **PNG Info** tab could re
 Compatible with **Stable Diffusion WebUI Forge – Neo**
 ([Haoming02/sd-webui-forge-classic](https://github.com/Haoming02/sd-webui-forge-classic), branch `neo`)
 and, in general, with AUTOMATIC1111-derived web UIs.
+
+## ✨ At a glance
+
+<img src="docs/img/01-automatic.jpg" alt="Automatic cleaning: the Metadata Removal section of txt2img with its checkbox on" width="100%" />
+
+<img src="docs/img/02-pnginfo.jpg" alt="The Remove metadata button below an image in the PNG Info tab, next to the parameters it holds" width="100%" />
+
+<img src="docs/img/03-batch.jpg" alt="Batch Process with several files and Batch from Directory with its folder box" width="100%" />
+
+<img src="docs/img/04-settings.jpg" alt="The settings: dedicated folder, clean copy or overwrite, folder name and suffix" width="100%" />
 
 ## What it does
 
